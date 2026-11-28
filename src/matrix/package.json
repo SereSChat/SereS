@@ -10,7 +10,7 @@
   },
   "dependencies": {
     "@matrix-org/matrix-sdk-crypto-wasm": "18.9.2",
-    "matrix-js-sdk": "44.0.0"
+    "matrix-js-sdk": "45.2.0"
   },
   "devDependencies": {
     "esbuild": "0.28.2",
