@@ -9,7 +9,7 @@
     "test": "node --test matrix.regression.test.cjs"
   },
   "dependencies": {
-    "@matrix-org/matrix-sdk-crypto-wasm": "18.9.2",
+    "@matrix-org/matrix-sdk-crypto-wasm": "19.0.1",
     "matrix-js-sdk": "44.0.0"
   },
   "devDependencies": {
