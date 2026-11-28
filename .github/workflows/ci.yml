@@ -56,7 +56,7 @@ jobs:
         run: cargo check --release --locked --manifest-path src/backend-rs/Cargo.toml
 
       - name: Upload Rust coverage to Codecov
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@v7
         with:
           files: lcov-rust.info
           flags: rust-backend
@@ -95,7 +95,7 @@ jobs:
 
       - name: Upload frontend coverage to Codecov
         if: hashFiles('coverage-frontend/lcov.info') != ''
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@v7
         with:
           files: coverage-frontend/lcov.info
           flags: frontend-security
@@ -132,7 +132,7 @@ jobs:
           git diff --exit-code -- src/public/matrix.js src/public/pkg/ src/public/licenses/
 
       - name: Upload Matrix coverage to Codecov
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@v7
         with:
           files: coverage-matrix/lcov.info
           flags: matrix-frontend
@@ -162,7 +162,7 @@ jobs:
         run: pytest --cov=src/backend --cov-report=xml:coverage-python.xml --cov-report=term-missing tests/
 
       - name: Upload Python coverage to Codecov
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@v7
         with:
           files: coverage-python.xml
           flags: python-legacy
