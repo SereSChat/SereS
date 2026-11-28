@@ -2,7 +2,7 @@ use super::{ApiError, ApiResult, b64_field, error, json_ok, json_response, str_f
 use crate::state::AppState;
 use argon2::{
     Algorithm, Argon2, Params, Version,
-    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
+    password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
 };
 use axum::{
     Json, Router,
@@ -12,7 +12,6 @@ use axum::{
     routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use rand::rngs::OsRng;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{Row, sqlite::SqliteRow};
@@ -216,9 +215,8 @@ fn cpu_bound<T>(work: impl FnOnce() -> T) -> T {
 }
 
 fn hash_password_now(password: &str) -> ApiResult<String> {
-    let salt = SaltString::generate(&mut OsRng);
     password_hasher()
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password(password.as_bytes())
         .map(|h| h.to_string())
         .map_err(|_| {
             ApiError::new(
@@ -422,7 +420,7 @@ pub(crate) async fn fake_salt(state: &AppState, identifier: &str) -> ApiResult<S
             .map_err(|_| {
                 ApiError::new("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR)
             })?;
-    let mut mac = <hmac::Hmac<sha2::Sha256> as hmac::Mac>::new_from_slice(secret.as_bytes())
+    let mut mac = <hmac::Hmac<sha2::Sha256> as hmac::KeyInit>::new_from_slice(secret.as_bytes())
         .map_err(|_| ApiError::new("Internal error", StatusCode::INTERNAL_SERVER_ERROR))?;
     hmac::Mac::update(&mut mac, identifier.to_lowercase().as_bytes());
     let digest = hmac::Mac::finalize(mac).into_bytes();

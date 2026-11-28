@@ -9,7 +9,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use data_encoding::BASE32_NOPAD;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use rand::RngCore;
 use serde_json::{Value, json};
 use sha1::Sha1;
@@ -934,7 +934,7 @@ async fn login_second_factor(
                         let selected = value.get("id").and_then(Value::as_str).unwrap_or("");
                         let Some(mut key) = passkeys
                             .into_iter()
-                            .find(|v| URL_SAFE_NO_PAD.encode(v.cred_id().as_ref()) == selected)
+                            .find(|v| URL_SAFE_NO_PAD.encode(v.cred_id().as_slice()) == selected)
                         else {
                             return invalid_second_factor(&state, &pending).await;
                         };
