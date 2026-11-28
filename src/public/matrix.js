@@ -4,6 +4,7 @@ var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
 var __getOwnPropNames = Object.getOwnPropertyNames;
 var __getProtoOf = Object.getPrototypeOf;
 var __hasOwnProp = Object.prototype.hasOwnProperty;
+var __defNormalProp = (obj, key, value) => key in obj ? __defProp(obj, key, { enumerable: true, configurable: true, writable: true, value }) : obj[key] = value;
 var __esm = (fn, res, err) => function __init() {
   if (err) throw err[0];
   try {
@@ -39,6 +40,7 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
   isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
   mod
 ));
+var __publicField = (obj, key, value) => __defNormalProp(obj, typeof key !== "symbol" ? key + "" : key, value);
 
 // node_modules/@babel/runtime/helpers/esm/typeof.js
 function _typeof(o) {
@@ -6524,40 +6526,44 @@ function validateRetries(retries) {
     throw new TypeError("Expected `retries` to be a number or Infinity.");
   }
 }
-function validateNumberOption(name, value, { min = 0, allowInfinity = false } = {}) {
-  if (value === void 0) {
-    return;
-  }
+function validateNumberOption(name, value, { allowInfinity = false } = {}) {
   if (typeof value !== "number" || Number.isNaN(value)) {
     throw new TypeError(`Expected \`${name}\` to be a number${allowInfinity ? " or Infinity" : ""}.`);
   }
   if (!allowInfinity && !Number.isFinite(value)) {
     throw new TypeError(`Expected \`${name}\` to be a finite number.`);
   }
-  if (value < min) {
-    throw new TypeError(`Expected \`${name}\` to be \u2265 ${min}.`);
+  if (value < 0) {
+    throw new TypeError(`Expected \`${name}\` to be \u2265 0.`);
   }
 }
-function validateFunctionOption(name, value) {
-  if (value === void 0) {
+function validateOption(name, value, type) {
+  if (value === void 0 || value === null) {
     return;
   }
-  if (typeof value !== "function") {
-    throw new TypeError(`Expected \`${name}\` to be a function.`);
+  if (typeof value !== type) {
+    throw new TypeError(`Expected \`${name}\` to be a ${type}.`);
+  }
+}
+function validateSignal(value) {
+  if (value === void 0 || value === null) {
+    return;
+  }
+  if (typeof value.throwIfAborted !== "function" || typeof value.addEventListener !== "function" || typeof value.removeEventListener !== "function") {
+    throw new TypeError("Expected `signal` to be an AbortSignal.");
   }
 }
 function calculateDelay(retriesConsumed, options) {
-  const attempt = Math.max(1, retriesConsumed + 1);
+  if (options.minTimeout === 0) {
+    return 0;
+  }
+  const attempt = retriesConsumed + 1;
   const random = options.randomize ? Math.random() + 1 : 1;
-  let timeout = Math.round(random * options.minTimeout * options.factor ** (attempt - 1));
-  timeout = Math.min(timeout, options.maxTimeout);
-  return timeout;
+  const timeout = Math.round(random * options.minTimeout * options.factor ** (attempt - 1));
+  return Math.min(timeout, Math.ceil(options.maxTimeout), maximumDelay);
 }
 function calculateRemainingTime(start2, max) {
-  if (!Number.isFinite(max)) {
-    return max;
-  }
-  return max - (performance.now() - start2);
+  return Number.isFinite(max) ? max - (performance.now() - start2) : max;
 }
 async function delayForRetry(delay, options) {
   if (delay <= 0) {
@@ -6566,7 +6572,6 @@ async function delayForRetry(delay, options) {
   await new Promise((resolve, reject) => {
     const onAbort = () => {
       clearTimeout(timeoutToken);
-      options.signal?.removeEventListener("abort", onAbort);
       reject(options.signal.reason);
     };
     const timeoutToken = setTimeout(() => {
@@ -6579,35 +6584,43 @@ async function delayForRetry(delay, options) {
     options.signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
+function stringifyThrownValue(value) {
+  try {
+    return String(value);
+  } catch {
+    return Object.prototype.toString.call(value);
+  }
+}
+function unwrapAbortError(error) {
+  let cause = error;
+  while (cause instanceof AbortError && cause.originalError instanceof Error) {
+    cause = cause.originalError;
+  }
+  return cause;
+}
 async function onAttemptFailure({ error, attemptNumber, retriesConsumed, startTime, options }) {
-  const normalizedError = error instanceof Error ? error : new TypeError(`Non-error was thrown: "${error}". You should only throw errors.`);
+  const abortIfNeeded = () => {
+    options.signal?.throwIfAborted();
+  };
+  const normalizedError = error instanceof Error ? error : new TypeError(`Non-error was thrown: "${stringifyThrownValue(error)}". You should only throw errors.`);
+  abortIfNeeded();
   if (normalizedError instanceof AbortError) {
-    throw normalizedError.originalError;
+    throw unwrapAbortError(normalizedError);
   }
-  const retriesLeft = Number.isFinite(options.retries) ? Math.max(0, options.retries - retriesConsumed) : options.retries;
-  const maxRetryTime = options.maxRetryTime ?? Number.POSITIVE_INFINITY;
-  const delayTime = calculateDelay(retriesConsumed, options);
-  const remainingTimeBeforeCallbacks = calculateRemainingTime(startTime, maxRetryTime);
-  if (remainingTimeBeforeCallbacks <= 0) {
-    const context2 = Object.freeze({
-      error: normalizedError,
-      attemptNumber,
-      retriesLeft,
-      retriesConsumed,
-      retryDelay: 0
-    });
-    await options.onFailedAttempt(context2);
-    throw normalizedError;
-  }
+  const retriesLeft = options.retries - retriesConsumed;
+  const isRetriableError = !(normalizedError instanceof TypeError) || isNetworkError(normalizedError);
+  const timeLeft = calculateRemainingTime(startTime, options.maxRetryTime);
+  const delayTime = isRetriableError && timeLeft > 0 && retriesLeft > 0 ? calculateDelay(retriesConsumed, options) : 0;
   const consumeRetryContext = Object.freeze({
     error: normalizedError,
     attemptNumber,
     retriesLeft,
     retriesConsumed,
-    retryDelay: retriesLeft > 0 ? delayTime : 0
+    retryDelay: delayTime
   });
-  const consumeRetry = await options.shouldConsumeRetry(consumeRetryContext);
-  const effectiveDelay = consumeRetry && retriesLeft > 0 ? delayTime : 0;
+  const consumeRetry = await options.shouldConsumeRetry(consumeRetryContext) ?? true;
+  abortIfNeeded();
+  const effectiveDelay = consumeRetry ? delayTime : 0;
   const context = Object.freeze({
     error: normalizedError,
     attemptNumber,
@@ -6616,64 +6629,60 @@ async function onAttemptFailure({ error, attemptNumber, retriesConsumed, startTi
     retryDelay: effectiveDelay
   });
   await options.onFailedAttempt(context);
-  if (calculateRemainingTime(startTime, maxRetryTime) <= 0) {
+  abortIfNeeded();
+  const remainingTime = calculateRemainingTime(startTime, options.maxRetryTime);
+  if (!isRetriableError || remainingTime <= 0 || retriesLeft <= 0) {
     throw normalizedError;
   }
-  const remainingTime = calculateRemainingTime(startTime, maxRetryTime);
-  if (remainingTime <= 0 || retriesLeft <= 0) {
+  const shouldRetry = await options.shouldRetry(context);
+  abortIfNeeded();
+  if (!shouldRetry) {
     throw normalizedError;
   }
-  if (normalizedError instanceof TypeError && !isNetworkError(normalizedError)) {
-    throw normalizedError;
-  }
-  if (!await options.shouldRetry(context)) {
-    throw normalizedError;
-  }
-  const remainingTimeAfterShouldRetry = calculateRemainingTime(startTime, maxRetryTime);
+  const remainingTimeAfterShouldRetry = calculateRemainingTime(startTime, options.maxRetryTime);
   if (remainingTimeAfterShouldRetry <= 0) {
     throw normalizedError;
   }
   if (!consumeRetry) {
-    options.signal?.throwIfAborted();
     return false;
   }
-  const finalDelay = Math.min(effectiveDelay, remainingTimeAfterShouldRetry);
-  options.signal?.throwIfAborted();
-  await delayForRetry(finalDelay, options);
-  options.signal?.throwIfAborted();
+  await delayForRetry(Math.min(effectiveDelay, remainingTimeAfterShouldRetry), options);
   return true;
 }
 async function pRetry(input, options = {}) {
   options = { ...options };
+  options.retries ?? (options.retries = 10);
   validateRetries(options.retries);
   if (Object.hasOwn(options, "forever")) {
     throw new Error("The `forever` option is no longer supported. For many use-cases, you can set `retries: Infinity` instead.");
   }
-  options.retries ?? (options.retries = 10);
   options.factor ?? (options.factor = 2);
   options.minTimeout ?? (options.minTimeout = 1e3);
-  options.maxTimeout ?? (options.maxTimeout = Number.POSITIVE_INFINITY);
-  options.maxRetryTime ?? (options.maxRetryTime = Number.POSITIVE_INFINITY);
+  options.maxTimeout ?? (options.maxTimeout = Infinity);
+  options.maxRetryTime ?? (options.maxRetryTime = Infinity);
   options.randomize ?? (options.randomize = false);
   options.onFailedAttempt ?? (options.onFailedAttempt = () => {
   });
   options.shouldRetry ?? (options.shouldRetry = () => true);
   options.shouldConsumeRetry ?? (options.shouldConsumeRetry = () => true);
-  validateFunctionOption("onFailedAttempt", options.onFailedAttempt);
-  validateFunctionOption("shouldRetry", options.shouldRetry);
-  validateFunctionOption("shouldConsumeRetry", options.shouldConsumeRetry);
-  validateNumberOption("factor", options.factor, { min: 0, allowInfinity: false });
-  validateNumberOption("minTimeout", options.minTimeout, { min: 0, allowInfinity: false });
-  validateNumberOption("maxTimeout", options.maxTimeout, { min: 0, allowInfinity: true });
-  validateNumberOption("maxRetryTime", options.maxRetryTime, { min: 0, allowInfinity: true });
-  if (!(options.factor > 0)) {
+  validateOption("onFailedAttempt", options.onFailedAttempt, "function");
+  validateOption("shouldRetry", options.shouldRetry, "function");
+  validateOption("shouldConsumeRetry", options.shouldConsumeRetry, "function");
+  validateOption("randomize", options.randomize, "boolean");
+  validateOption("unref", options.unref, "boolean");
+  validateSignal(options.signal);
+  validateNumberOption("factor", options.factor);
+  validateNumberOption("minTimeout", options.minTimeout);
+  validateNumberOption("maxTimeout", options.maxTimeout, { allowInfinity: true });
+  validateNumberOption("maxRetryTime", options.maxRetryTime, { allowInfinity: true });
+  if (options.factor === 0) {
     options.factor = 1;
   }
   options.signal?.throwIfAborted();
   let attemptNumber = 0;
   let retriesConsumed = 0;
   const startTime = performance.now();
-  while (Number.isFinite(options.retries) ? retriesConsumed <= options.retries : true) {
+  while (retriesConsumed <= options.retries) {
     attemptNumber++;
     try {
       options.signal?.throwIfAborted();
@@ -6694,24 +6703,26 @@ async function pRetry(input, options = {}) {
   }
   throw new Error("Retry attempts exhausted without throwing an error.");
 }
-var AbortError;
+var AbortError, maximumDelay;
 var init_p_retry = __esm({
   "node_modules/p-retry/index.js"() {
     init_is_network_error();
-    AbortError = class extends Error {
+    AbortError = class _AbortError extends Error {
       constructor(message) {
-        super();
+        super(typeof message === "string" ? message : void 0);
+        this.name = "AbortError";
         if (message instanceof Error) {
           this.originalError = message;
           ({ message } = message);
         } else {
           this.originalError = new Error(message);
-          this.originalError.stack = this.stack;
+          ({ message } = this.originalError);
+          Error.captureStackTrace?.(this.originalError, _AbortError);
         }
-        this.name = "AbortError";
         this.message = message;
       }
     };
+    maximumDelay = 2 ** 31 - 1;
   }
 });
 
@@ -6975,6 +6986,9 @@ function removeHiddenChars(str) {
   }
   return "";
 }
+function getServerNameFromUserId(userId) {
+  return userId.substring(userId.indexOf(":") + 1);
+}
 function removeDirectionOverrideChars(str) {
   if (typeof str === "string") {
     return str.replace(/[\u202d-\u202e]/g, "");
@@ -6988,7 +7002,8 @@ function escapeRegExp(string) {
   return string.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 function globToRegexp(glob) {
-  return escapeRegExp(glob).replace(/\\\*/g, ".*").replace(/\?/g, ".");
+  if (glob.length > MAX_GLOB_PATTERN_LENGTH) return "[^\\s\\S]";
+  return escapeRegExp(glob.replace(/\*+/g, "*")).replace(/\\\*/g, ".*").replace(/\\\?/g, ".");
 }
 function ensureNoTrailingSlash(url) {
   if (url?.endsWith("/")) {
@@ -7154,7 +7169,7 @@ function safeSet(obj, prop, value) {
 function noUnsafeEventProps(event) {
   return !(unsafeProp(event.room_id) || unsafeProp(event.sender) || unsafeProp(event.event_id));
 }
-var import_unhomoglyph, interns, removeHiddenCharsRegex, DEFAULT_ALPHABET, MapWithDefault;
+var import_unhomoglyph, interns, removeHiddenCharsRegex, MAX_GLOB_PATTERN_LENGTH, DEFAULT_ALPHABET, MapWithDefault;
 var init_utils = __esm({
   "node_modules/matrix-js-sdk/lib/utils.js"() {
     init_objectSpread2();
@@ -7164,6 +7179,7 @@ var init_utils = __esm({
     init_read_receipts();
     interns = /* @__PURE__ */ new Map();
     removeHiddenCharsRegex = /[\u2000-\u200F\u202A-\u202F\u0300-\u036F\uFEFF\u061C\u2800\u2062-\u2063\s]/g;
+    MAX_GLOB_PATTERN_LENGTH = 255;
     DEFAULT_ALPHABET = (() => {
       let str = "";
       for (let c = 32; c <= 126; c++) {
@@ -12816,12 +12832,20 @@ var init_event_timeline_set = __esm({
        *
        * Will fire "Room.timeline" for each event added.
        *
+       * @param event - the event to insert
+       * @param timeline - the timeline to insert it into
+       * @param roomState - the room state to use for the event's metadata
+       * @param addToState - whether to apply the event to the room state
+       * @param liveEvent - true if this is a new event (e.g. from sync), as opposed to
+       *    one we fetched to fill in the timeline. Only new events inserted into the
+       *    live timeline are reported to listeners as live.
+       *
        * @internal
        *
        * @remarks
        * Fires {@link RoomEvent.Timeline}
        */
-      insertEventIntoTimeline(event, timeline, roomState, addToState) {
+      insertEventIntoTimeline(event, timeline, roomState, addToState, liveEvent = false) {
         if (timeline.getTimelineSet() !== this) {
           throw new Error(`EventTimelineSet.insertEventIntoTimeline: Timeline=${timeline.toString()} does not belong " +
                 "in timelineSet(threadId=${this.thread?.id})`);
@@ -12862,10 +12886,12 @@ var init_event_timeline_set = __esm({
         this._eventIdToTimeline.set(eventId, timeline);
         const data = {
           timeline,
-          // The purpose of this method is inserting events in the middle of the
-          // timeline, so the events are, by definition, not live (whether or not
-          // we're adding them to the live timeline).
-          liveEvent: false
+          // Events we fetched to fill in the timeline are not live, even when we
+          // add them to the live timeline (we don't want notifications for them).
+          // New events are live wherever they land in the live timeline: listeners
+          // that follow its end (e.g. a TimelineWindow) need to know it has grown,
+          // or they lose track of this event and the ones that arrive after it.
+          liveEvent: liveEvent && timeline === this.liveTimeline
         };
         this.emit(RoomEvent.Timeline, event, this.room, false, false, data);
       }
@@ -14524,11 +14550,14 @@ var init_capabilityPoller = __esm({
         _defineProperty(this, "cached", void 0);
         _defineProperty(this, "retryTimeout", void 0);
         _defineProperty(this, "refreshTimeout", void 0);
+        _defineProperty(this, "stopped", true);
         _defineProperty(this, "poll", async () => {
+          if (this.stopped) return;
           this.logger.debug("Checking capabilites");
           try {
             const current = this.cached;
             await this.fetch();
+            if (this.stopped) return;
             this.clearTimeouts();
             this.refreshTimeout = globalThis.setTimeout(this.poll, CAPABILITIES_CACHE_MS);
             this.logger.debug(`Fetched new server ${this.name}`);
@@ -14536,6 +14565,7 @@ var init_capabilityPoller = __esm({
               this.emit("update", this.cached);
             }
           } catch (e) {
+            if (this.stopped) return;
             this.clearTimeouts();
             const howLong = Math.floor(CAPABILITIES_RETRY_MS + Math.random() * 5e3);
             this.retryTimeout = globalThis.setTimeout(this.poll, howLong);
@@ -14550,12 +14580,14 @@ var init_capabilityPoller = __esm({
        * Starts periodically fetching the server capabilities.
        */
       start() {
+        this.stopped = false;
         this.poll().then();
       }
       /**
        * Stops the service
        */
       stop() {
+        this.stopped = true;
         this.clearTimeouts();
       }
       /**
@@ -14902,16 +14934,16 @@ function parseParameters(header, type, index, len, stopFlags) {
           const quotedStart = ++index;
           let escaped = false;
           while (index < len) {
-            const code2 = header.charCodeAt(index);
-            if (code2 === DQUOTE) {
+            const code18 = header.charCodeAt(index);
+            if (code18 === DQUOTE) {
               if (parameters[key] === void 0) {
                 parameters[key] = escaped ? unescapeQuotedPairs(header, quotedStart, index) : header.slice(quotedStart, index);
               }
               index++;
               let stop3 = 0;
               while (index < len) {
-                const code3 = header.charCodeAt(index);
-                const flags2 = CHAR_MAP[code3];
+                const code19 = header.charCodeAt(index);
+                const flags2 = CHAR_MAP[code19];
                 if ((flags2 & stopFlags) !== 0) {
                   stop3 = flags2 & COMMA_FLAG;
                   break;
@@ -14922,7 +14954,7 @@ function parseParameters(header, type, index, len, stopFlags) {
                 break parameter;
               continue parameter;
             }
-            if (code2 === BSLASH && index + 1 < len) {
+            if (code18 === BSLASH && index + 1 < len) {
               escaped = true;
               index += 2;
               continue;
@@ -14935,8 +14967,8 @@ function parseParameters(header, type, index, len, stopFlags) {
         let stop2 = 0;
         let valueWhitespace = -1;
         while (index < len) {
-          const code2 = header.charCodeAt(index);
-          const flags2 = CHAR_MAP[code2];
+          const code18 = header.charCodeAt(index);
+          const flags2 = CHAR_MAP[code18];
           if ((flags2 & stopFlags) !== 0) {
             stop2 = flags2 & COMMA_FLAG;
             break;
@@ -15220,11 +15252,13 @@ var init_tokenRefresher = __esm({
       /**
        * Attempt token refresh using given refresh token
        * @param refreshToken - refresh token to use in request with token issuer
+       * @param opts - optional settings for the request. If a refresh is already in flight, that request's
+       *     settings apply and these are ignored.
        * @throws when token refresh fails
        */
-      async refreshTokens(refreshToken) {
+      async refreshTokens(refreshToken, opts) {
         if (!this.inflightRefreshRequest) {
-          this.inflightRefreshRequest = this.getNewTokens(refreshToken);
+          this.inflightRefreshRequest = this.getNewTokens(refreshToken, opts);
         }
         try {
           const tokens = await this.inflightRefreshRequest;
@@ -15242,17 +15276,18 @@ var init_tokenRefresher = __esm({
        * Revoke a token with the OP, e.g. as part of logging out.
        * @param token - the token to revoke
        * @param type - the type of token, acts as a hint to the OP
+       * @param opts - optional settings for the request
        * @throws when revocation fails
        */
-      async revokeToken(token, type) {
-        await this.auth.revokeToken(token, type);
+      async revokeToken(token, type, opts) {
+        await this.auth.revokeToken(token, type, opts);
       }
       shouldLogoutOnError(error) {
         return error instanceof OAuth2HTTPError && typeof error.httpStatus === "number" && error.httpStatus < 500 && error.httpStatus >= 400;
       }
-      async getNewTokens(refreshToken) {
+      async getNewTokens(refreshToken, opts) {
         const requestStart = Date.now();
-        const response = await this.auth.performRefreshTokenGrant(refreshToken);
+        const response = await this.auth.performRefreshTokenGrant(refreshToken, opts);
         const tokens = {
           accessToken: response.access_token,
           refreshToken: response.refresh_token,
@@ -15273,7 +15308,7 @@ function toBase64(uint8Array, options) {
   }
   let base64 = btoa(uint8Array.reduce((acc, current) => acc + String.fromCharCode(current), ""));
   if (options.omitPadding) {
-    base64 = base64.replace(/={1,2}$/, "");
+    base64 = base64.replace(/[=]{1,2}$/, "");
   }
   if (options.alphabet === "base64url") {
     base64 = base64.replace(/\+/g, "-").replace(/\//g, "_");
@@ -15377,13 +15412,13 @@ var init_register = __esm({
 });
 
 // node_modules/matrix-js-sdk/lib/oauth/fetch.js
-async function fetchWithLogging(logger3, resource, options = {}) {
+async function fetchWithLogging(logger3, resource, options = {}, fetchFn = globalThis.fetch) {
   const method = options.method ?? Method.Get;
   const urlForLogs = sanitizeUrlForLogs(resource);
   logger3.debug(`OAuth2: --> ${method} ${urlForLogs}`);
   const start2 = Date.now();
   try {
-    const res = await globalThis.fetch(resource, options);
+    const res = await fetchFn(resource, options);
     logger3.debug(`OAuth2: <-- ${method} ${urlForLogs} [${Date.now() - start2}ms ${res.status}]`);
     return res;
   } catch (e) {
@@ -15436,7 +15471,8 @@ var init_authorize = __esm({
       clientId,
       scope,
       metadata,
-      logger: logger3 = logger
+      logger: logger3 = logger,
+      fetchFn
     }) => {
       const body = new URLSearchParams({
         client_id: clientId,
@@ -15452,7 +15488,7 @@ var init_authorize = __esm({
           "Content-Type": "application/x-www-form-urlencoded"
         },
         body
-      });
+      }, fetchFn);
       const data = await response.json();
       validateDeviceAuthorizationResponse(data);
       return data;
@@ -15461,7 +15497,8 @@ var init_authorize = __esm({
       session,
       metadata,
       clientId,
-      logger: logger3 = logger
+      logger: logger3 = logger,
+      fetchFn
     }) => {
       let interval = (session.interval ?? 5) * 1e3;
       const expiration = Date.now() + session.expires_in * 1e3;
@@ -15477,7 +15514,7 @@ var init_authorize = __esm({
             "Content-Type": "application/x-www-form-urlencoded"
           },
           body
-        });
+        }, fetchFn);
         const data = await response.json();
         if (response.ok && isValidDeviceAccessTokenResponse(data)) {
           return data;
@@ -15612,11 +15649,13 @@ var init_oauth = __esm({
        * @param context - The persistent context needed for the OAuth flows.
        * @param logger - Optional logger to use for the requests made by this instance,
        *     defaults to the root logger of the js-sdk.
+       * @param httpOptions - Optional settings controlling how this instance makes HTTP requests.
        */
-      constructor(metadata, context, logger3 = logger) {
+      constructor(metadata, context, logger3 = logger, httpOptions = {}) {
         _defineProperty(this, "context", void 0);
         this.metadata = metadata;
         this.logger = logger3;
+        this.httpOptions = httpOptions;
         this.context = {
           clientId: context.clientId,
           deviceId: context.deviceId ?? secureRandomString(10),
@@ -15677,13 +15716,14 @@ var init_oauth = __esm({
       /**
        * Refresh the access token using the given refresh token and the refresh token grant
        * @param refreshToken - the token to use to refresh the access token
+       * @param opts - optional settings for this request
        */
-      async performRefreshTokenGrant(refreshToken) {
+      async performRefreshTokenGrant(refreshToken, opts) {
         const params = new URLSearchParams();
         params.append("grant_type", "refresh_token");
         params.append("client_id", this.context.clientId);
         params.append("refresh_token", refreshToken);
-        const res = await this.fetch("token", params, OAuth2Error.RefreshTokenFailed);
+        const res = await this.fetch("token", params, OAuth2Error.RefreshTokenFailed, opts);
         const tokenResponse = await res.json();
         validateBearerTokenResponse(tokenResponse);
         return normalizeBearerTokenResponseTokenType(tokenResponse);
@@ -15692,15 +15732,16 @@ var init_oauth = __esm({
        * Revokes the given token
        * @param token - the token to remove
        * @param type - the type of token, acts as a hint to the IdP
+       * @param opts - optional settings for this request
        */
-      async revokeToken(token, type) {
+      async revokeToken(token, type, opts) {
         const params = new URLSearchParams();
         params.append("token", token);
         params.append("client_id", this.context.clientId);
         if (type) {
           params.append("token_type_hint", type);
         }
-        await this.fetch("revocation", params, OAuth2Error.RevokeTokenFailed);
+        await this.fetch("revocation", params, OAuth2Error.RevokeTokenFailed, opts);
       }
       /**
        * Begin OAuth2 device authorization flow.
@@ -15713,7 +15754,8 @@ var init_oauth = __esm({
           scope: scope ?? generateScope(this.context.deviceId),
           metadata: this.metadata,
           clientId: this.context.clientId,
-          logger: this.logger
+          logger: this.logger,
+          fetchFn: this.httpOptions.fetchFn
         });
       }
       /**
@@ -15727,14 +15769,18 @@ var init_oauth = __esm({
           session,
           metadata: this.metadata,
           clientId: this.context.clientId,
-          logger: this.logger
+          logger: this.logger,
+          fetchFn: this.httpOptions.fetchFn
         });
       }
       /**
        * Make a request to one of the OAuth 2.0 endpoints, throwing if it responds with an error.
+       *
+       * The request is made using the `fetchFn` given in {@link OAuth2HttpOptions}, and is aborted if
+       * `opts.abortSignal` is aborted.
        * @returns the {@link Response}, for the caller to parse if the endpoint returns a body.
        */
-      async fetch(target, params, error) {
+      async fetch(target, params, error, opts = {}) {
         const url = this.metadata[`${target}_endpoint`];
         const res = await fetchWithLogging(this.logger, url, {
           method: Method.Post,
@@ -15742,8 +15788,9 @@ var init_oauth = __esm({
             "Content-Type": "application/x-www-form-urlencoded",
             "Accept": "application/json"
           },
-          body: params
-        });
+          body: params,
+          signal: opts.abortSignal
+        }, this.httpOptions.fetchFn);
         if (res.status >= 400) {
           let body;
           try {
@@ -15782,12 +15829,18 @@ var init_refresh = __esm({
     REFRESH_IF_TOKEN_EXPIRES_WITHIN_MS = 500;
     REFRESH_ON_ERROR_IF_TOKEN_EXPIRES_WITHIN_MS = 60 * 1e3;
     TokenManager = class {
-      constructor(opts) {
+      /**
+       * @param opts - the HTTP options, which are updated in place as tokens are refreshed.
+       * @param getAbortSignal - optional callback returning the signal which, when aborted, should abort any
+       *     in-flight request. Called at the start of each such request.
+       */
+      constructor(opts, getAbortSignal) {
         _defineProperty(this, "tokenRefreshPromise", void 0);
         _defineProperty(this, "latestTokenRefreshExpiry", void 0);
         _defineProperty(this, "tokenRefresher", void 0);
         _defineProperty(this, "tokenRefresherPromise", void 0);
         this.opts = opts;
+        this.getAbortSignal = getAbortSignal;
       }
       /**
        * This function is called before every request to ensure that the access token is valid.
@@ -15862,14 +15915,16 @@ var init_refresh = __esm({
             accessToken,
             refreshToken,
             expiry
-          } = await tokenRefresher.refreshTokens(this.opts.refreshToken);
+          } = await tokenRefresher.refreshTokens(this.opts.refreshToken, {
+            abortSignal: this.getAbortSignal?.()
+          });
           this.opts.accessToken = accessToken;
           this.opts.refreshToken = refreshToken;
           this.latestTokenRefreshExpiry = expiry;
           this.opts.logger?.debug("... token refresh complete, new token expiry:", expiry);
           return TokenRefreshOutcome.Success;
         } catch (error) {
-          if (error instanceof TokenRefreshLogoutError || error instanceof MatrixError) {
+          if (error instanceof TokenRefreshLogoutError) {
             this.opts.logger?.error("Failed to refresh token", error);
             return TokenRefreshOutcome.Logout;
           }
@@ -15886,7 +15941,10 @@ var init_refresh = __esm({
       async revokeTokens() {
         const tokenRefresher = await this.ensureTokenRefresher();
         if (!tokenRefresher) return;
-        await Promise.all([this.opts.accessToken ? tokenRefresher.revokeToken(this.opts.accessToken, "access_token") : void 0, this.opts.refreshToken ? tokenRefresher.revokeToken(this.opts.refreshToken, "refresh_token") : void 0].filter((p) => p !== void 0));
+        const requestOpts = {
+          abortSignal: this.getAbortSignal?.()
+        };
+        await Promise.all([this.opts.accessToken ? tokenRefresher.revokeToken(this.opts.accessToken, "access_token", requestOpts) : void 0, this.opts.refreshToken ? tokenRefresher.revokeToken(this.opts.refreshToken, "refresh_token", requestOpts) : void 0].filter((p) => p !== void 0));
       }
       /**
        * Lazily constructs (and caches) the {@link TokenRefresher} used to talk to the OAuth2 authorization
@@ -15917,6 +15975,8 @@ var init_refresh = __esm({
         const oauth2 = new OAuth2(metadata, {
           clientId: config.clientId,
           deviceId: config.deviceId
+        }, this.opts.logger, {
+          fetchFn: this.opts.fetchFn
         });
         return new TokenRefresher(oauth2, (tokens) => this.opts.onTokenRefresh?.(tokens));
       }
@@ -15948,7 +16008,7 @@ var init_fetch2 = __esm({
           throw new Error("Constructing FetchHttpApi without `onlyData=true` is no longer supported.");
         }
         opts.useAuthorizationHeader = opts.useAuthorizationHeader ?? true;
-        this.tokenManager = new TokenManager(opts);
+        this.tokenManager = new TokenManager(opts, () => this.abortController.signal);
       }
       abort() {
         this.abortController.abort();
@@ -16015,30 +16075,44 @@ var init_fetch2 = __esm({
        * @throws Error if a problem occurred. This includes network problems and Matrix-specific error JSON.
        */
       authedRequest(method, path, queryParams = {}, body, paramOpts = {}) {
-        return this.doAuthedRequest(1, method, path, queryParams, body, paramOpts);
-      }
-      // Wrapper around public method authedRequest to allow for tracking retry attempt counts
-      async doAuthedRequest(attempt, method, path, queryParams, body, paramOpts = {}) {
-        const opts = deepCopy(paramOpts);
-        opts.abortSignal = paramOpts.abortSignal;
-        const requestSnapshot = await this.tokenManager.prepareForRequest();
-        if (requestSnapshot.accessToken) {
-          if (this.opts.useAuthorizationHeader) {
-            if (!opts.headers) {
-              opts.headers = {};
+        return this.withTokenRefresh((accessToken) => {
+          const opts = deepCopy(paramOpts);
+          opts.abortSignal = paramOpts.abortSignal;
+          if (accessToken) {
+            if (this.opts.useAuthorizationHeader) {
+              if (!opts.headers) {
+                opts.headers = {};
+              }
+              if (!opts.headers.Authorization) {
+                opts.headers.Authorization = `Bearer ${accessToken}`;
+              }
+              if (queryParams.access_token) {
+                delete queryParams.access_token;
+              }
+            } else if (!queryParams.access_token) {
+              queryParams.access_token = accessToken;
             }
-            if (!opts.headers.Authorization) {
-              opts.headers.Authorization = `Bearer ${requestSnapshot.accessToken}`;
-            }
-            if (queryParams.access_token) {
-              delete queryParams.access_token;
-            }
-          } else if (!queryParams.access_token) {
-            queryParams.access_token = requestSnapshot.accessToken;
           }
-        }
+          return this.request(method, path, queryParams, body, opts);
+        }, paramOpts.inhibitLogoutEmit);
+      }
+      /**
+       * Perform an authenticated request, ensuring that the access token is fresh before it is made, and
+       * refreshing the token and retrying the request if it fails with `M_UNKNOWN_TOKEN`.
+       *
+       * Emits {@link HttpApiEvent.SessionLoggedOut} and {@link HttpApiEvent.NoConsent} as appropriate.
+       *
+       * @param request - performs the request using the given access token, and rejects with a
+       *     {@link MatrixError} if the homeserver returns an error. May be called more than once.
+       * @param inhibitLogoutEmit - if true, {@link HttpApiEvent.SessionLoggedOut} will not be emitted.
+       * @param attempt - the number of attempts made so far, including this one. Used to back off between
+       *     token refresh attempts.
+       * @returns the result of `request`.
+       */
+      async withTokenRefresh(request, inhibitLogoutEmit, attempt = 1) {
+        const requestSnapshot = await this.tokenManager.prepareForRequest();
         try {
-          const response = await this.request(method, path, queryParams, body, opts);
+          const response = await request(requestSnapshot.accessToken);
           return response;
         } catch (error) {
           if (!(error instanceof MatrixError)) {
@@ -16047,12 +16121,12 @@ var init_fetch2 = __esm({
           if (error.errcode === "M_UNKNOWN_TOKEN") {
             const outcome = await this.tokenManager.handleUnknownToken(requestSnapshot, attempt);
             if (outcome === TokenRefreshOutcome.Success) {
-              return this.doAuthedRequest(attempt + 1, method, path, queryParams, body, paramOpts);
+              return this.withTokenRefresh(request, inhibitLogoutEmit, attempt + 1);
             }
             if (outcome === TokenRefreshOutcome.Failure) {
               throw new TokenRefreshError(error);
             }
-            if (!opts?.inhibitLogoutEmit) {
+            if (!inhibitLogoutEmit) {
               this.eventEmitter.emit(HttpApiEvent.SessionLoggedOut, error);
             }
           } else if (error.errcode == "M_CONSENT_NOT_GIVEN") {
@@ -16357,66 +16431,13 @@ var init_http_api = __esm({
           total: 0,
           abortController
         };
-        const uploadResolvers = Promise.withResolvers();
+        const {
+          promise,
+          resolve,
+          reject
+        } = Promise.withResolvers();
         if (globalThis.XMLHttpRequest) {
-          const xhr = new globalThis.XMLHttpRequest();
-          const timeoutFn = function() {
-            xhr.abort();
-            uploadResolvers.reject(new Error("Timeout"));
-          };
-          let timeoutTimer = setTimeout2(timeoutFn, 3e4);
-          xhr.onreadystatechange = function() {
-            switch (xhr.readyState) {
-              case globalThis.XMLHttpRequest.DONE:
-                clearTimeout2(timeoutTimer);
-                try {
-                  if (xhr.status === 0) {
-                    throw new DOMException(xhr.statusText, "AbortError");
-                  }
-                  if (!xhr.responseText) {
-                    throw new Error("No response body.");
-                  }
-                  if (xhr.status >= 400) {
-                    uploadResolvers.reject(parseErrorResponse(xhr, xhr.responseText));
-                  } else {
-                    uploadResolvers.resolve(JSON.parse(xhr.responseText));
-                  }
-                } catch (err) {
-                  if (err.name === "AbortError") {
-                    uploadResolvers.reject(err);
-                    return;
-                  }
-                  uploadResolvers.reject(new ConnectionError("request failed", err));
-                }
-                break;
-            }
-          };
-          xhr.upload.onprogress = (ev) => {
-            clearTimeout2(timeoutTimer);
-            upload.loaded = ev.loaded;
-            upload.total = ev.total;
-            timeoutTimer = setTimeout2(timeoutFn, 3e4);
-            opts.progressHandler?.({
-              loaded: ev.loaded,
-              total: ev.total
-            });
-          };
-          const url = this.getUrl("/upload", void 0, MediaPrefix.V3);
-          if (includeFilename && fileName) {
-            url.searchParams.set("filename", encodeURIComponent(fileName));
-          }
-          if (!this.opts.useAuthorizationHeader && this.opts.accessToken) {
-            url.searchParams.set("access_token", encodeURIComponent(this.opts.accessToken));
-          }
-          xhr.open(Method.Post, url.href);
-          if (this.opts.useAuthorizationHeader && this.opts.accessToken) {
-            xhr.setRequestHeader("Authorization", "Bearer " + this.opts.accessToken);
-          }
-          xhr.setRequestHeader("Content-Type", contentType);
-          xhr.send(file);
-          abortController.signal.addEventListener("abort", () => {
-            xhr.abort();
-          });
+          this.withTokenRefresh((accessToken) => this.uploadContentXhr(file, upload, opts, contentType, includeFilename ? fileName : void 0, accessToken)).then(resolve, reject);
         } else {
           const queryParams = {};
           if (includeFilename && fileName) {
@@ -16429,17 +16450,89 @@ var init_http_api = __esm({
             prefix: MediaPrefix.V3,
             headers,
             abortSignal: abortController.signal
-          }).then(uploadResolvers.resolve, uploadResolvers.reject);
+          }).then(resolve, reject);
         }
-        upload.promise = uploadResolvers.promise.finally(() => {
+        upload.promise = promise.finally(() => {
           removeElement(this.uploads, (elem) => elem === upload);
         });
         abortController.signal.addEventListener("abort", () => {
           removeElement(this.uploads, (elem) => elem === upload);
-          uploadResolvers.reject(new DOMException("Aborted", "AbortError"));
+          reject(new DOMException("Aborted", "AbortError"));
         });
         this.uploads.push(upload);
         return upload.promise;
+      }
+      uploadContentXhr(file, upload, opts, contentType, fileName, accessToken) {
+        const signal = upload.abortController.signal;
+        if (signal.aborted) {
+          return Promise.reject(new DOMException("Aborted", "AbortError"));
+        }
+        const {
+          promise,
+          resolve,
+          reject
+        } = Promise.withResolvers();
+        const xhr = new globalThis.XMLHttpRequest();
+        const onAbort = () => {
+          xhr.abort();
+        };
+        const timeoutFn = function() {
+          xhr.abort();
+          reject(new Error("Timeout"));
+        };
+        let timeoutTimer = setTimeout2(timeoutFn, 3e4);
+        xhr.onreadystatechange = function() {
+          switch (xhr.readyState) {
+            case globalThis.XMLHttpRequest.DONE:
+              clearTimeout2(timeoutTimer);
+              signal.removeEventListener("abort", onAbort);
+              try {
+                if (xhr.status === 0) {
+                  throw new DOMException(xhr.statusText, "AbortError");
+                }
+                if (!xhr.responseText) {
+                  throw new Error("No response body.");
+                }
+                if (xhr.status >= 400) {
+                  reject(parseErrorResponse(xhr, xhr.responseText));
+                } else {
+                  resolve(JSON.parse(xhr.responseText));
+                }
+              } catch (err) {
+                if (err.name === "AbortError") {
+                  reject(err);
+                  return;
+                }
+                reject(new ConnectionError("request failed", err));
+              }
+              break;
+          }
+        };
+        xhr.upload.onprogress = (ev) => {
+          clearTimeout2(timeoutTimer);
+          upload.loaded = ev.loaded;
+          upload.total = ev.total;
+          timeoutTimer = setTimeout2(timeoutFn, 3e4);
+          opts.progressHandler?.({
+            loaded: ev.loaded,
+            total: ev.total
+          });
+        };
+        const url = this.getUrl("/upload", void 0, MediaPrefix.V3);
+        if (fileName) {
+          url.searchParams.set("filename", encodeURIComponent(fileName));
+        }
+        if (!this.opts.useAuthorizationHeader && accessToken) {
+          url.searchParams.set("access_token", encodeURIComponent(accessToken));
+        }
+        xhr.open(Method.Post, url.href);
+        if (this.opts.useAuthorizationHeader && accessToken) {
+          xhr.setRequestHeader("Authorization", "Bearer " + accessToken);
+        }
+        xhr.setRequestHeader("Content-Type", contentType);
+        xhr.send(file);
+        signal.addEventListener("abort", onAbort);
+        return promise;
       }
       cancelUpload(promise) {
         const upload = this.uploads.find((u) => u.promise === promise);
@@ -16540,13 +16633,14 @@ var init_room_sticky_events = __esm({
         });
       }
       /**
-       * Sort two sticky events by expiry, tie breaking on the event ID. This assumes the sticky events have the same
-       * `type`, `sticky_key` and `sender`.
-       * @returns A positive value if event A will expire sooner, or a negative value if event B will expire sooner.
+       * Sort two sticky events by intended expiry, tie breaking on the event ID. This assumes the sticky events have
+       * the same `type`, `sticky_key` and `sender`.
+       *
+       * @returns A positive value if event A was intended to expire sooner, or a negative value if event B was.
        */
       static sortStickyEvent(eventA, eventB) {
-        const expiryA = eventA.getTs() + eventA.unstableStickyInfo.duration_ms;
-        const expiryB = eventB.getTs() + eventB.unstableStickyInfo.duration_ms;
+        const expiryA = eventA.unstableStickyIntendedExpiresAt;
+        const expiryB = eventB.unstableStickyIntendedExpiresAt;
         if (expiryB !== expiryA) {
           return expiryB - expiryA;
         }
@@ -16823,7 +16917,11 @@ var init_retention = __esm({
 });
 
 // node_modules/matrix-js-sdk/lib/models/room-retention.js
-var RoomRetentionPolicy;
+function isRetainedUnder(ev, maxRetention) {
+  if (!maxRetention || ev.isState() || ev.isRedaction()) return true;
+  return ev.getTs() > Date.now() - maxRetention;
+}
+var MAX_TIMEOUT_MS, RoomRetentionPolicy;
 var init_room_retention = __esm({
   "node_modules/matrix-js-sdk/lib/models/room-retention.js"() {
     init_defineProperty();
@@ -16833,15 +16931,28 @@ var init_room_retention = __esm({
     init_logger();
     init_event();
     init_retention();
+    MAX_TIMEOUT_MS = 2 ** 31 - 1;
     RoomRetentionPolicy = class {
       constructor(room, retentionService, store) {
         _defineProperty(this, "maxRetention", null);
         _defineProperty(this, "retentionTimeout", void 0);
+        _defineProperty(this, "disposed", false);
         _defineProperty(this, "logger", void 0);
-        _defineProperty(this, "handleRetentionUpdate", async () => {
+        _defineProperty(this, "onRoomStateEvent", (event) => {
+          if (event.getStateKey() !== "" || event.getType() !== "org.matrix.msc1763.retention" && event.getType() !== "m.room.retention") {
+            return;
+          }
+          this.handleRetentionUpdate();
+        });
+        _defineProperty(this, "onRetentionServiceUpdate", () => {
+          this.logger.info("Got global retention policy update!");
+          this.handleRetentionUpdate();
+        });
+        _defineProperty(this, "handleRetentionUpdate", () => {
+          if (this.disposed) return;
           const hadRetentionPeriod = this.maxRetention !== null;
           try {
-            await this.recalculateRetention(this.room.currentState);
+            this.maxRetention = this.computeMaxRetention(this.getRoomStatePolicy());
           } catch (err) {
             this.logger.warn("Failed to recalculate retention policy", err);
             return;
@@ -16854,45 +16965,6 @@ var init_room_retention = __esm({
               this.room.off(RoomEvent.Timeline, this.timelineUpdated);
             }
           }
-        });
-        _defineProperty(this, "recalculateRetention", async (roomState) => {
-          const unstableEvent = roomState.getStateEvents(ROOM_RETENTION_TYPE.name).find((e) => e.getStateKey() === "");
-          const stableEvent = roomState.getStateEvents(ROOM_RETENTION_TYPE.altName).find((e) => e.getStateKey() === "");
-          const serverPolicy = this.retentionService.getCached();
-          const serverRoomPolicy = serverPolicy?.policies?.[this.room.roomId];
-          const roomStatePolicy = unstableEvent?.getContent() ?? stableEvent?.getContent();
-          const content = (
-            // * if the homeserver defines a specific retention policy for this room, then use this policy as the effective retention policy of the room.
-            serverRoomPolicy ?? // * otherwise, if the state of the room includes a `m.room.retention` event with an empty state key:
-            roomStatePolicy ?? // * otherwise, if the state of the room does not include a m.room.retention event with an empty state key:
-            serverPolicy?.policies?.["*"]
-          );
-          if (!content) {
-            this.maxRetention = null;
-            return;
-          }
-          const validatePolicy = !serverRoomPolicy && roomStatePolicy;
-          let {
-            max_lifetime: maxLifetime
-          } = content;
-          if (!maxLifetime && validatePolicy) {
-            maxLifetime = serverPolicy?.limits?.max_lifetime?.min;
-            if (!maxLifetime) {
-              this.maxRetention = null;
-              return;
-            }
-          }
-          if (typeof maxLifetime !== "number") {
-            throw Error(`max_lifetime must be a number, got "${maxLifetime}"`);
-          }
-          if (maxLifetime < 0 || !Number.isInteger(maxLifetime)) {
-            throw Error(`max_lifetime must be >= 0, got ${maxLifetime}`);
-          }
-          this.maxRetention = maxLifetime;
-          if (validatePolicy && serverPolicy?.limits?.max_lifetime) {
-            this.maxRetention = Math.max(this.maxRetention, serverPolicy.limits.max_lifetime.min ?? 0);
-            this.maxRetention = Math.min(this.maxRetention, serverPolicy.limits.max_lifetime.max ?? Number.MAX_SAFE_INTEGER);
-          }
           this.processTimeline();
         });
         _defineProperty(this, "timelineUpdated", () => {
@@ -16904,40 +16976,107 @@ var init_room_retention = __esm({
             clearTimeout(this.retentionTimeout);
           }
           this.retentionTimeout = setTimeout(() => {
-            this.processTimeline();
             this.retentionTimeout = void 0;
-          }, nextTs);
+            this.processTimeline();
+          }, Math.min(nextTs, MAX_TIMEOUT_MS));
         });
         this.room = room;
         this.retentionService = retentionService;
         this.store = store;
         this.logger = logger.getChild(`RetentionPolicy ${room.roomId}`);
-        room.on(RoomStateEvent.Events, (event) => {
-          if (event.getStateKey() !== "" || event.getType() !== "org.matrix.msc1763.retention" && event.getType() !== "m.room.retention") {
-            return;
-          }
-          void this.handleRetentionUpdate();
-        });
-        this.retentionService.on("update", () => {
-          this.logger.info("Got global retention policy update!");
-          void this.handleRetentionUpdate();
-        });
-        void this.handleRetentionUpdate();
+        room.on(RoomStateEvent.Events, this.onRoomStateEvent);
+        this.retentionService.on("update", this.onRetentionServiceUpdate);
+        this.handleRetentionUpdate();
       }
+      /**
+       * Stop applying the retention policy: cancels any pending expiry check and removes all listeners.
+       * The instance must not be used after this is called.
+       */
+      dispose() {
+        this.disposed = true;
+        this.room.off(RoomStateEvent.Events, this.onRoomStateEvent);
+        this.room.off(RoomEvent.Timeline, this.timelineUpdated);
+        this.retentionService.off("update", this.onRetentionServiceUpdate);
+        clearTimeout(this.retentionTimeout);
+        this.retentionTimeout = void 0;
+      }
+      /**
+       * Whether the room's current retention policy keeps an event. State events and redactions are
+       * always kept: only messages expire.
+       */
       shouldEventBeRetained(ev) {
-        if (!this.maxRetention) {
-          return true;
+        return isRetainedUnder(ev, this.maxRetention);
+      }
+      /**
+       * The retention policy set in the room state, preferring `m.room.retention` over the unstable type.
+       */
+      getRoomStatePolicy() {
+        const policyEvent = this.room.currentState.getStateEvents(ROOM_RETENTION_TYPE.name, "") ?? this.room.currentState.getStateEvents(ROOM_RETENTION_TYPE.altName, "");
+        return policyEvent?.getContent();
+      }
+      /**
+       * Work out the effective maximum lifetime of messages in the room, in milliseconds, or `null` when
+       * messages are kept forever.
+       *
+       * @param roomStatePolicy - The policy set in the room state, if any.
+       * @throws If the policy's `max_lifetime` is not a non-negative integer.
+       */
+      computeMaxRetention(roomStatePolicy) {
+        const serverPolicy = this.retentionService.getCached();
+        const serverRoomPolicy = serverPolicy?.policies?.[this.room.roomId];
+        const content = (
+          // * if the homeserver defines a specific retention policy for this room, then use this policy as the effective retention policy of the room.
+          serverRoomPolicy ?? // * otherwise, if the state of the room includes a `m.room.retention` event with an empty state key:
+          roomStatePolicy ?? // * otherwise, if the state of the room does not include a m.room.retention event with an empty state key:
+          serverPolicy?.policies?.["*"]
+        );
+        if (!content) {
+          return null;
         }
-        const expireBefore = Date.now() - this.maxRetention;
-        return ev.getTs() > expireBefore;
+        const validatePolicy = !serverRoomPolicy && roomStatePolicy;
+        let {
+          max_lifetime: maxLifetime
+        } = content;
+        if (!maxLifetime && validatePolicy) {
+          maxLifetime = serverPolicy?.limits?.max_lifetime?.min;
+          if (!maxLifetime) {
+            return null;
+          }
+        }
+        if (typeof maxLifetime !== "number") {
+          throw Error(`max_lifetime must be a number, got "${maxLifetime}"`);
+        }
+        if (maxLifetime < 0 || !Number.isInteger(maxLifetime)) {
+          throw Error(`max_lifetime must be >= 0, got ${maxLifetime}`);
+        }
+        if (validatePolicy && serverPolicy?.limits?.max_lifetime) {
+          maxLifetime = Math.max(maxLifetime, serverPolicy.limits.max_lifetime.min ?? 0);
+          maxLifetime = Math.min(maxLifetime, serverPolicy.limits.max_lifetime.max ?? Number.MAX_SAFE_INTEGER);
+        }
+        return maxLifetime;
+      }
+      /**
+       * Every event the room has loaded: all timelines of every timeline set, including the ones
+       * left behind by a permalink jump, and every thread's timelines. Thread replies only live in
+       * their thread's timelines, so looking at the live timeline alone would never expire them.
+       */
+      getLoadedEvents() {
+        const timelineSets = [...this.room.getTimelineSets(), ...this.room.getThreads().map((thread) => thread.timelineSet)];
+        const events = /* @__PURE__ */ new Set();
+        for (const timelineSet of timelineSets) {
+          for (const timeline of timelineSet.getTimelines()) {
+            for (const event of timeline.getEvents()) events.add(event);
+          }
+        }
+        return [...events];
       }
       processTimeline() {
-        if (!this.maxRetention) {
+        if (this.disposed || !this.maxRetention) {
           return;
         }
         this.logger.info(`Running processTimeline`);
         const expireBefore = Date.now() - this.maxRetention;
-        const events = this.room.getLiveTimeline().getEvents().filter((ev) => ev.getStateKey() === void 0 && !ev.isRedacted() && ev.getType() !== "m.room.redaction");
+        const events = this.getLoadedEvents().filter((ev) => ev.getStateKey() === void 0 && !ev.isRedacted() && ev.getType() !== "m.room.redaction");
         const expiredEvents = events.filter((ev) => ev.getTs() < expireBefore);
         const [earliestExpiringEvent] = events.filter((ev) => ev.getTs() >= expireBefore).sort((a, b) => a.getTs() - b.getTs());
         if (earliestExpiringEvent) {
@@ -17238,6 +17377,13 @@ var init_room = __esm({
         if (this.client?._unstable_shouldApplyMessageRetention) {
           this.retention = new RoomRetentionPolicy(this, client2.retentionPolicyService, client2.store);
         }
+      }
+      /**
+       * Stop any background work owned by this room. Call this when the room is being
+       * discarded; the room should not be used afterwards.
+       */
+      dispose() {
+        this.retention?.dispose();
       }
       async createThreadsTimelineSets() {
         if (this.threadTimelineSetsPromise) {
@@ -19319,6 +19465,9 @@ var init_room = __esm({
        */
       _unstable_addStickyEvents(events) {
         events = events.filter((e) => this.retention?.shouldEventBeRetained(e) ?? true);
+        for (const event of events) {
+          void this.client.decryptEventIfNeeded(event);
+        }
         return this.stickyEvents.addStickyEvents(events);
       }
       /**
@@ -19965,7 +20114,6 @@ var init_sync2 = __esm({
         _defineProperty(this, "connectionReturnedResolvers", void 0);
         _defineProperty(this, "notifEvents", []);
         _defineProperty(this, "failedSyncCount", 0);
-        _defineProperty(this, "storeIsInvalid", false);
         _defineProperty(this, "presence", void 0);
         _defineProperty(this, "getPushRules", async () => {
           try {
@@ -20157,6 +20305,11 @@ var init_sync2 = __esm({
         return this.client.roomInitialSync(roomId, limit).then((response) => {
           if (this._peekRoom?.roomId !== roomId) {
             throw new Error("Peeking aborted");
+          }
+          const existingRoom = client2.getRoom(roomId);
+          if (existingRoom) {
+            this.stopPeeking();
+            return existingRoom;
           }
           response.messages = response.messages || {
             chunk: []
@@ -20390,9 +20543,7 @@ var init_sync2 = __esm({
         } catch (e) {
           this.syncOpts.logger.error("Error processing cached sync", e);
         }
-        if (!this.storeIsInvalid) {
-          this.updateSyncState(SyncState.Prepared, syncEventData);
-        }
+        this.updateSyncState(SyncState.Prepared, syncEventData);
       }
       /**
        * Invoke me to do /sync calls
@@ -20639,7 +20790,7 @@ var init_sync2 = __esm({
           const timelineEvents = this.mapSyncEventsFormat(joinObj.timeline, room, false);
           const ephemeralEvents = this.mapSyncEventsFormat(joinObj.ephemeral);
           const accountDataEvents = this.mapSyncEventsFormat(joinObj.account_data);
-          const stickyEvents = this.mapSyncEventsFormat(joinObj.msc4354_sticky);
+          const stickyEvents = this.mapSyncEventsFormat(joinObj.msc4354_sticky, room);
           const eventsFormingFinalState = joinObj["org.matrix.msc4222.state_after"] ? stateAfterEvents : stateEvents.concat(timelineEvents);
           const encrypted = this.isRoomEncrypted(room, eventsFormingFinalState);
           if (joinObj.unread_notifications) {
@@ -26882,6 +27033,6568 @@ var init_call = __esm({
   }
 });
 
+// node_modules/re2js/build/index.js
+var _a, RE2Flags, PublicFlags, ASCII_SIZE, ASCII_TO_UPPER, ASCII_TO_LOWER, MAX_BMP, _a2, Codepoint, UnicodeRangeTable, B64, B64_MAP, decodeVLQ, decodeRanges, decodeOrbit, LazyMap, _a3, UnicodeTables, _a4, Unicode, RE2JSException, RE2JSSyntaxException, RE2JSCompileException, RE2JSGroupException, RE2JSFlagsException, RE2JSInternalException, FAST_PATH_TABLE_SIZE, WORD_RUNE_TABLE, cachedNativeEncoder, cachedNativeDecoder, _a5, Utils, createEnum, _a6, MatcherInputBase, Utf8MatcherInput, Utf16MatcherInput, MatcherInput, MachineInputBase, _a7, MachineUTF8Input, MachineUTF16Input, MachineInput, _a8, Matcher, _a9, Inst, _a10, Queue, LookbehindState, Machine, hashState, arraysEqual, isState, NO_IDS, END_TEXT, DFAState, _a11, DFA, VISITED_BITS, MAX_BACKTRACK_PROG, INITIAL_JOB_CAPACITY, MAX_BACKTRACK_VECTOR, BitState, bitStatePool, Backtracker, QueueOnePass, mergeRuneSets, OnePassProg, onePassCopy, makeOnePass, cleanupOnePass, OnePass, _a12, Regexp, RegexpWalker, AhoCorasick, _a13, Prefilter, _a14, PrefilterTree, PatchList, Prog, ANY_RUNE_NOT_NL, ANY_RUNE, Frag, Compiler, _a15, Simplify, CharGroup, code1, code2, code3, PERL_GROUPS, code4, code5, code6, code7, code8, code9, code10, code11, code12, code13, code14, code15, code16, code17, POSIX_GROUPS, CharClass, StringIterator, _a16, Parser, RE2, _a17, RE2Set, TranslateRegExpString, execResult, _a18, RE2JS;
+var init_build = __esm({
+  "node_modules/re2js/build/index.js"() {
+    RE2Flags = (_a = class {
+    }, __publicField(_a, "FOLD_CASE", 1), __publicField(_a, "LITERAL", 2), __publicField(_a, "CLASS_NL", 4), __publicField(_a, "DOT_NL", 8), __publicField(_a, "ONE_LINE", 16), __publicField(_a, "NON_GREEDY", 32), __publicField(_a, "PERL_X", 64), __publicField(_a, "UNICODE_GROUPS", 128), __publicField(_a, "WAS_DOLLAR", 256), __publicField(_a, "LOOKBEHIND", 512), __publicField(_a, "MATCH_NL", _a.CLASS_NL | _a.DOT_NL), __publicField(_a, "PERL", _a.CLASS_NL | _a.ONE_LINE | _a.PERL_X | _a.UNICODE_GROUPS), __publicField(_a, "POSIX", 0), __publicField(_a, "UNANCHORED", 0), __publicField(_a, "ANCHOR_START", 1), __publicField(_a, "ANCHOR_BOTH", 2), _a);
+    PublicFlags = {
+      CASE_INSENSITIVE: 1,
+      DOTALL: 2,
+      MULTILINE: 4,
+      DISABLE_UNICODE_GROUPS: 8,
+      LONGEST_MATCH: 16,
+      LOOKBEHINDS: 512
+    };
+    ASCII_SIZE = 128;
+    ASCII_TO_UPPER = new Int32Array(ASCII_SIZE);
+    ASCII_TO_LOWER = new Int32Array(ASCII_SIZE);
+    MAX_BMP = 65535;
+    for (let i = 0; i < ASCII_SIZE; i++) {
+      if (i >= 97 && i <= 122) ASCII_TO_UPPER[i] = i - 32;
+      else ASCII_TO_UPPER[i] = i;
+      if (i >= 65 && i <= 90) ASCII_TO_LOWER[i] = i + 32;
+      else ASCII_TO_LOWER[i] = i;
+    }
+    Codepoint = (_a2 = class {
+      static toUpperCase(codepoint) {
+        if (codepoint < ASCII_SIZE) return ASCII_TO_UPPER[codepoint];
+        const s = String.fromCodePoint(codepoint).toUpperCase();
+        const expectedLen = s.codePointAt(0) > MAX_BMP ? 2 : 1;
+        if (s.length > expectedLen) return codepoint;
+        const sOrigin = String.fromCodePoint(s.codePointAt(0)).toLowerCase();
+        const originExpectedLen = sOrigin.codePointAt(0) > MAX_BMP ? 2 : 1;
+        if (sOrigin.length > originExpectedLen || sOrigin.codePointAt(0) !== codepoint) return codepoint;
+        return s.codePointAt(0);
+      }
+      static toLowerCase(codepoint) {
+        if (codepoint < ASCII_SIZE) return ASCII_TO_LOWER[codepoint];
+        const s = String.fromCodePoint(codepoint).toLowerCase();
+        const expectedLen = s.codePointAt(0) > MAX_BMP ? 2 : 1;
+        if (s.length > expectedLen) return codepoint;
+        const sOrigin = String.fromCodePoint(s.codePointAt(0)).toUpperCase();
+        const originExpectedLen = sOrigin.codePointAt(0) > MAX_BMP ? 2 : 1;
+        if (sOrigin.length > originExpectedLen || sOrigin.codePointAt(0) !== codepoint) return codepoint;
+        return s.codePointAt(0);
+      }
+    }, __publicField(_a2, "CODES", Object.freeze({
+      "\x07": 7,
+      "\b": 8,
+      "	": 9,
+      "\n": 10,
+      "\v": 11,
+      "\f": 12,
+      "\r": 13,
+      " ": 32,
+      '"': 34,
+      $: 36,
+      "&": 38,
+      "'": 39,
+      "(": 40,
+      ")": 41,
+      "*": 42,
+      "+": 43,
+      "-": 45,
+      ".": 46,
+      0: 48,
+      1: 49,
+      2: 50,
+      3: 51,
+      4: 52,
+      5: 53,
+      6: 54,
+      7: 55,
+      8: 56,
+      9: 57,
+      ":": 58,
+      "<": 60,
+      ">": 62,
+      "?": 63,
+      A: 65,
+      B: 66,
+      C: 67,
+      F: 70,
+      P: 80,
+      Q: 81,
+      U: 85,
+      Z: 90,
+      "[": 91,
+      "\\": 92,
+      "]": 93,
+      "^": 94,
+      _: 95,
+      "`": 96,
+      a: 97,
+      b: 98,
+      f: 102,
+      i: 105,
+      m: 109,
+      n: 110,
+      r: 114,
+      s: 115,
+      t: 116,
+      v: 118,
+      x: 120,
+      z: 122,
+      "{": 123,
+      "|": 124,
+      "}": 125
+    })), _a2);
+    UnicodeRangeTable = class {
+      /**
+      * @param {Uint32Array | number[]} data
+      * @param {boolean} isStride1
+      */
+      constructor(data, isStride1 = false) {
+        this.data = data;
+        this.isStride1 = isStride1;
+        this.SIZE = isStride1 ? 2 : 3;
+      }
+      getLo(index) {
+        return this.data[index * this.SIZE];
+      }
+      getHi(index) {
+        return this.data[index * this.SIZE + 1];
+      }
+      getStride(index) {
+        return this.isStride1 ? 1 : this.data[index * this.SIZE + 2];
+      }
+      get length() {
+        return this.data.length / this.SIZE;
+      }
+    };
+    B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-";
+    B64_MAP = /* @__PURE__ */ new Uint8Array(256);
+    for (let i = 0; i < 64; i++) B64_MAP[B64.charCodeAt(i)] = i;
+    decodeVLQ = (str) => {
+      const res = [];
+      let value = 0;
+      let shift = 0;
+      for (let i = 0; i < str.length; i++) {
+        const digit = B64_MAP[str.charCodeAt(i)];
+        value |= (digit & 31) << shift;
+        if ((digit & 32) === 0) {
+          res.push(value);
+          value = 0;
+          shift = 0;
+        } else shift += 5;
+      }
+      return res;
+    };
+    decodeRanges = (str, isStride1) => {
+      const res = decodeVLQ(str);
+      const numRanges = isStride1 ? res.length / 2 : res.length / 3;
+      const out = new Uint32Array(numRanges * 3);
+      let current = 0;
+      let resIdx = 0;
+      for (let i = 0; i < numRanges; i++) {
+        current += res[resIdx++];
+        out[i * 3] = current;
+        current += res[resIdx++];
+        out[i * 3 + 1] = current;
+        out[i * 3 + 2] = isStride1 ? 1 : res[resIdx++];
+      }
+      return out;
+    };
+    decodeOrbit = (str) => {
+      const res = decodeVLQ(str);
+      const map = /* @__PURE__ */ new Map();
+      let currentKey = 0;
+      for (let i = 0; i < res.length; i += 2) {
+        currentKey += res[i];
+        const zz = res[i + 1];
+        const delta = zz >>> 1 ^ -(zz & 1);
+        map.set(currentKey, currentKey + delta);
+      }
+      return map;
+    };
+    LazyMap = class {
+      constructor(initializer) {
+        this.initializer = initializer;
+        this.cache = /* @__PURE__ */ new Map();
+      }
+      has(key) {
+        return Object.hasOwn(this.initializer, key);
+      }
+      get(key) {
+        if (this.cache.has(key)) return this.cache.get(key);
+        const val = this.has(key) ? this.initializer[key]() : null;
+        this.cache.set(key, val);
+        return val;
+      }
+    };
+    UnicodeTables = (_a3 = class {
+      static get CASE_ORBIT() {
+        if (!this._CASE_ORBIT) this._CASE_ORBIT = decodeOrbit("rCgCIgCY+rQI4QiCuuBLgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCCgCBgCBgCBgCBgCBgCBgCB+7OB-BB-BB-BB-BB-BBskQB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BC-BB-BB-BB-BB-BB-BB-BByHBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBDCBBBCBBBCBBCCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBCCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBxHBCBBBCBBBCBBB3SBmMBkNBCBBBCBBB8MBCBBB6MB6MBCBBC+EB0MB2MBCBBB6MB+MBiGBmNBiNBCBBBmKBikzCBmNBqNBkIBsNBCBBBCBBBCBBB0NBCBBB0NDCBBB0NBCBBByNByNBCBBBCBBB2NBCBBDCBBCwDFCBCBDBCBCBDBCBCBDBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBB9EBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBCCBCBDBCBBBhGBvDBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBjICCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBH2iVBCBBBlKBwiVB+jVB+jVBCBBBlMBqEBuEBCBBBCBBBCBBBCBBBCBBB+hVB4hVB8hVBjNB7MC5MB5MCzMC1MB+0yCE5MB20yCC9MBu2yCBwyyCBo0yCChNBlNBo0yCBu-UBi0yCDlNC6-UBpNDrNIu+UDzNCm0yCBzNE0yyCBzNBpEBxNBxNBtEG1NLqxyCBkxyCnFoFrBCBBBCBBDCBBEkIBkIBkICoHHsCCqCBqCBqCCgEC+DB+DBmkOBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCC+BBgCBgCBgCBgCBgCBgCBgCBgCBrCBpCBpCBpCBmjOB-BB8BB-BB-BBgEB-BB-BByBBqgOBsDB-BBtwBB-BB-BB-BBsBBgDBCB-BB-BB-BBeB-BB-BB61OB-BB-BB-DB9DB9DBQB7DBmCE9CBrDBPBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBrFB-EBOBnHB3FB-FCCBBBNBCBBCjIBjIBjIBgFBgFBgFBgFBgFBgFBgFBgFBgFBgFBgFBgFBgFBgFBgFBgFBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCB-BB-BB8kMB-BB6kMB-BB-BB-BB-BB-BB-BB-BB-BB-BBokMB-BB-BBkkMBkkMB-BB-BB-BB-BB-BB-BB-BB4jMB-BB-BB-BB-BB-BB-EB-EB-EB-EB-EB-EB-EB-EB-EB-EB-EB-EB-EB-EB-EB-EBCBBBCBoiMBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBJCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBeBCBBBCBBBCBBBCBBBCBBBCBBBCBBBdBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBCgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDL-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-C64CgmOBgmOBgmOBgmOBgmOBgmOBgmOBgmOBgmOBgmOBgmOBgmOBgmOBgmOBgmOBgmOBgmOBgmOBgmOBgmOBgmOBgmOBgmOBgmOBgmOBgmOBgmOBgmOBgmOBgmOBgmOBgmOBgmOBgmOBgmOBgmOBgmOBgmOCgmOGgmODg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FBg8FDg8FBg8FBg8FhVg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBg9rCBQBQBQBQBQBQDPBPBPBPBPBPjkC7mMB5mMBnmMBjmMBCBlmMB3lMBpiMBk8kCBCBBG-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FB-7FD-7FB-7FB-7F6FoglCEsuHRwjlCyDCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCB0DBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBG1DD97OCCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBQBQBQBQBQBQBQBQBPBPBPBPBPBPBPBPBQBQBQBQBQBQDPBPBPBPBPBPDQBQBQBQBQBQBQBQBPBPBPBPBPBPBPBPBQBQBQBQBQBQBQBQBPBPBPBPBPBPBPBPBQBQBQBQBQBQDPBPBPBPBPBPEQCQCQCQCPCPCPCPBQBQBQBQBQBQBQBQBPBPBPBPBPBPBPBPB0EB0EBsFBsFBsFBsFBoGBoGBgIBgIBgHBgHB8HB8HDQBQBQBQBQBQBQBQBPBPBPBPBPBPBPBPBQBQBQBQBQBQBQBQBPBPBPBPBPBPBPBPBQBQBQBQBQBQBQBQBPBPBPBPBPBPBPBPBQBQCSFPBPBzEBzEBRCxnOFSFrFBrFBrFBrFBREQBQClkOFPBPBnGBnGFQBQCljOCODPBPB-GB-GBNHSF-HB-HB7HB7HBRqJ53OE9tQBrmQH4Bc3BSgBBgBBgBBgBBgBBgBBgBBgBBgBBgBBgBBgBBgBBgBBgBBgBBfBfBfBfBfBfBfBfBfBfBfBfBfBfBfBfECBByZ0BB0BB0BB0BB0BB0BB0BB0BB0BB0BB0BB0BB0BB0BB0BB0BB0BB0BB0BB0BB0BB0BB0BB0BB0BB0BBzBBzBBzBBzBBzBBzBBzBBzBBzBBzBBzBBzBBzBBzBBzBBzBBzBBzBBzBBzBBzBBzBBzBBzBBzBBzB34BgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDBgDB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CB-CBCBBBt-UBruHBt+UB1iVBviVBCBBBCBBBCBBB3hVB5-UB9hVB7hVCCBBCCBBI9jVB9jVBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBICBBBCBBECBBN-lOB-lOB-lOB-lOB-lOB-lOB-lOB-lOB-lOB-lOB-lOB-lOB-lOB-lOB-lOB-lOB-lOB-lOB-lOB-lOB-lOB-lOB-lOB-lOB-lOB-lOB-lOB-lOB-lOB-lOB-lOB-lOB-lOB-lOB-lOB-lOB-lOB-lOC-lOG-lOzoeCBBBCBBBCBBBCBBBCBBBCBl8kCBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBTCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBnECBBBCBBBCBBBCBBBCBBBCBBBCBBDCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBKCBBBCBBBnglCBCBBBCBBBCBBBCBBBCBBECBBBvyyCDCBBBCBBBgDCCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBn0yCB90yCB10yCBh0yCBn0yCCjxyCBzyyCBpxyCBg6BBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBB-CBl0yCBvjlCBCBBBCBBBt2yCBCBBBCBBBCBBBCBBBCBBBCBBBCBBBCBBBhkzCZCBB9a-5Bd-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCB-8rCm6TCBB7gBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCH-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BmlBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvChDwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCBwCFvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvCBvC1DuCBuCBuCBuCBuCBuCBuCBuCBuCBuCBuCCuCBuCBuCBuCBuCBuCBuCBuCBuCBuCBuCBuCBuCBuCBuCCuCBuCBuCBuCBuCBuCBuCCuCBuCCtCBtCBtCBtCBtCBtCBtCBtCBtCBtCBtCCtCBtCBtCBtCBtCBtCBtCBtCBtCBtCBtCBtCBtCBtCBtCCtCBtCBtCBtCBtCBtCBtCCtCBtCk2BgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEBgEO-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-DB-D+CgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCL-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-B74CgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BhrVgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCBgCB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BB-BhB2BB2BB2BB2BB2BB2BB2BB2BB2BB2BB2BB2BB2BB2BB2BB2BB2BB2BB2BB2BB2BB2BB2BB2BB2BD1BB1BB1BB1BB1BB1BB1BB1BB1BB1BB1BB1BB1BB1BB1BB1BB1BB1BB1BB1BB1BB1BB1BB1BB1BtxekCBkCBkCBkCBkCBkCBkCBkCBkCBkCBkCBkCBkCBkCBkCBkCBkCBkCBkCBkCBkCBkCBkCBkCBkCBkCBkCBkCBkCBkCBkCBkCBkCBkCBjCBjCBjCBjCBjCBjCBjCBjCBjCBjCBjCBjCBjCBjCBjCBjCBjCBjCBjCBjCBjCBjCBjCBjCBjCBjCBjCBjCBjCBjCBjCBjCBjCBjC");
+        return this._CASE_ORBIT;
+      }
+      static get Print() {
+        if (!this._Print) this._Print = new UnicodeRangeTable(decodeRanges("hB9CBjBLBCpWBDFBFGBCCCBSBCsMBClBBDxBBDCBC2BBJaBFFBSVBC-FBCvBBD6BBDkDBP6BBDwBBDOBCbBDCCBJBGfBIqCBCgFBCHBDBBDVBCGBCEEBCBDIBDBBDDBJFFBCCBDBDYBDCBCFBFBBDVBCGBCBBCBBCBBDCCBDBFBBDCBEIIBCBCIIBPBLCBCIBCCBCVBCGBCBBCEBDJBCCBCCBDQQBCBDLBIGBCCBCHBDBBDVBCGBCBBCEBDIBDBBDCBICBFBBCEBDRBLBBCFBECBCDBEBBCCCBEEBEEBBBELBFEBECBCDBDHHPUBGMBCCBCWBCPBDIBCCBCDBIBBCCBCBBDDBDJBIVBCCBCWBCJBCEBDIBCCBCDBIBBGCBCDBDJBCCBNMBCCBCyBBCCBCFBFPBDZBCCBCRBEXBCIBCDDBFBEFFBEBCCCBGBHJBDCBN5BBFcBmBBBCCCBDBCXBCCCBVBDEBCCCBFBCJBDDBhBnCBCjBBFmBBCjBBCOBCMBmBlGBCGGD4LBCDBDGBCCCBCBDoBBCDBDgBBCDBDGBCCCBCBDOBC4BBCDBDiCBDfBEZBH1CBDFBD-TBCbBE4CBIVBKXBKTBNMBCCBCBBN9CBDJBHJBHNBCKBH4CBIqBBGlCBLeBCLBFLBFEEBoBBDEBMrBBFZBHKBE9BBDgCBCcBDKBHJBHNBDtBBDLBVsCBClFBJ7BBEOBE9BBGqBBDKBJqBBG1QBDFBDlBBDFBDHBCGCBdBD0BBCOBCNBDFBCSBDCBCIBSXBJuBBSBBDaBCMBEhBBPgBBQrEBF5UBXKBWz4BBD9LBGsBBCGGD3BBIBBPXBKGBCGBCGBCGBCGBCGBCGBCGBC9DBjBZBC4CBN1GBbPBC+BBC1CBDmDBGqBBC9CBC1CBKvBBCszcBE2BBK7KBV3FBJ8GBV7BBEJBH3BBJlCBJLBHzDBMdBEtCBCKBFgBBC2BBKNBDJBDmDBZbBLFBDFBDFBKGBCGBC7BBF9DBDJBHj9KBNWBFwBBloItLBDpDBnBGBNEBGZBCEBCCCBCCBCCBoUBhBpBBHyBBCSBCDBFEBCmEBF9FBEFBDFBDFBDCBEGBCGBOBBDLBCZBCSBCBBCOBDNBjB6DBGCBFsBBE3CBCMBEwBwBBsBBjEcBEwBBQbBFjBBKdBGqBBGdBCkBBFNBrB9EBDJBHjBBFjBBFnBBJzBBMLBCOBCGBCBBCKBCOBCGBCBBEzBBN2JBKVBLHBZFBCpBBCIBmCFBDCCBqBBCBBEDDBVBCnCBJIBxBSBCBBGgBBEaBGaBnB3BBFTBDxBBCBBGHBCCBCcBDCBFJBIIBI-BBhBmBBFLBK1BBEcBDaBGZBIDBNGBxCoCB4ByBBOyBBItBBJJBHlBBEcBJBBxGeBCpBBCCBDBBRFBJIBiBtBBJpBBXZBnBbBVWBKtCBFjBBK9BBCEBOYBIJBH0BBCRBJmBBK-CBCTBMRBCuBB-BGBCCCBCBCOBCKBH6BBGJBHDBCHBDBBDVBCGBCBBCEBCJBDBBDCBDHHGGBDGBEEBMJBCDDClBBCJBCDDCDBCJBCBBJBBe7CBCEBfnCBJJBnF1BBDlBBjBkCBMJBHMBU5BBHJBHTBdaBDOBFWB6F7BBlDyCBNHBDDDBGBCBBCdBCBBDLBKJBnCHBDtBBDKBcnCBJyCBOoCBIJB3CHB5ChBBPJBHIBCsBBCNBLcBEfBDVBCNBqCGBCBBCrBBECCBCCBHBJJBHFBCBBCkBBCBBCFBIJBHrBBFJB3HYBIQBCoBBEcB2CQQBwBBO6cBnDuDBCEBMjGBtyCiDBOvhBBRVBL68DBGmSB61G5BBn2B4RBIeBCJBFwCBCJBHdBDFBLlCBLJBCGBCUBGSBxN5BBnG6CBGYBDYBtBqCBF4BBIQBhCEBMGBK1mHBqBfBiDyDB+vIDBCGBCBBCiJBQeeBBBDPPBCBJrMBloCqDBGMBEIBIJBDDBh7D8HBEzNBHWBQQBQtBBDWBKzDB9B1HBLmBBDpCBJvDBWlCB7DTBNTBN2CBKYBoE0CBCmCBCBBDDDBDDBCBCLBCCCBFBCgCBCDBDHBCGBCbBCDBCEBCEEBFBCzKBDjJBD9VBQEBCOBxiBeBHFB2GGBCQBDGBCBBCEBG9BBiBxDxDBrBBENBDJBFBBhKeBS5BBGxOxOBoBB3GqBBFhGhGBdBCVBJBBhHGBCDBCBBCOBCkGBDPBqBrCBFJBFBByYjCBtC8BBjGDBCaBCBBCDDCJBCDBCCCHFFCECBBBCBBCDDCICBCCDDBCGBCDBCDBCCCBIBCQBGCBCEBCQB1BBBvIrBBFjDBNOBDOBCOBCkBBLtFB5BcBOrBBFIBIBBPFB7E4eBEQBEMBE5GBHLBFQQBKBF3BBJJBHnBBJdBDLBFBBPIBoB3KBJNBDMBEKBE4BBCFFBOBDLBFJBIyEBCmDBmgB-2pBBhB9oEBDt0FBDwpHBQtTBjtC9QBjvBq6EBGppIBnkzVvHB", false));
+        return this._Print;
+      }
+    }, __publicField(_a3, "_CASE_ORBIT", null), __publicField(_a3, "_Print", null), __publicField(_a3, "CATEGORIES", new LazyMap({
+      C: () => new UnicodeRangeTable(decodeRanges("AfBgDgBBOrWrWBHHBCBICCVuMuMnBBBzBBBE4B4BBGBcDBHQBXhGhGxBBB8BBBmDNB8BBByBBBQddBCCMEBhBGBsCiFiFJBBDBBXIICCBFBBKBBDBBFHBCDBDGGBaaBEEHDBDBBXIIDGDBCCGDBDBBECBCGBFCCBFBSJBEKKEXXIDDGBBLIEBCCBNBFBBNGBIEEJBBDBBXIIDGGBKKBDDBEEBFBEDBDGGBTTBIBDHHBBBEFFBBBDCCDCBDCBECBNDBGCBEFFBCCBEBCNBWEBOEEYRRBKKEFFBFBDEEDBBFBBLGBXEEYLLGBBKEEFGBDEBEFFBLLELBOEE0BEEHDBRBBbEETCBZKKCBBICBCDBHCCJFBLBBELB7BDBekBBDCCGZZCYYBGGCIILBBFfBpClBlBBCBoBlBlBQOOBjBBnGCCBDBCBB6LFFBIICFFBqBqBFBBiBFFBIICFFBQQ6BFFBkCkCBhBhBBBBbFB3CBBHBB+UCB6CGBXIBZIBVLBOEEDLB-CBBLFBLFBPMMBEB6CGBsBEBnCJBgBNNBCBNDBCCBrBBBGKBtBDBbFBMCB-BBBiCeeBMMBEBLFBPBBvBBBNTBuCnFnFBGB9BCBQCB-BEBsBBBMHBsBEB3QBBHBBnBBBHBBJGCgBBB2BQQPBBHUUBEEKMMBDBbEByBPBDBBcOOBBBjBNBiBOBtEDB7UVBMUB14BBB-LEBuBCCBDBCBB5BGBDNBZIBI4BI-DhBBb6C6CBKB3GZBxC3C3CBoDoDBDBsB-C-C3CIBxBuzcuzcBBB4BIB9KTB5FHB+GTB9BCBLFB5BHBnCHBNFB1DKBfCBvCMMBCBiB4B4BBHBPBBLBBoDXBdJBHBBHBBHIBIII9BDB-DBBLFBl9KLBYDByBjoIBvLBBrDlBBILBGEBbGGCGDrUfBrBFB0BUUFDBGoEoEBCB-FCBHBBHBBHBBECBIIIBLBDBBNbbUDDQBBPhBB8DEBEDBuBCB5COOBBBCuBBvBhEBeCByBOBdDBlBIBfEBsBEBfmBmBBCBPpBB-EBBLFBlBDBlBDBpBHB1BKBNQQIDDMQQIDDBBB1BLB4JIBXJBJXBHrBrBKkCBHBBCtBtBDCBCBBYpCpCBGBKvBBUDDBDBiBCBcEBclBB5BDBVBBzBDDBDBJEEeBBEDBLGBKGBhCfBoBDBNIB3BCBeBBcEBbGBFLBIvCBqC2BB0BMB0BGBvBHBLFBnBCBeHBDvGBgBrBrBEBBDPBHHBKgBBvBHBrBVBblBBdTBYIBvCDBlBIB-BGGBLBaGBLFB2BTTBGBoBIBhDVVBJBTwBwBB8BBICCFQQMFB8BEBLFBFJJBDDBXXIDDGLLBDDBEEBCCBEBCEBIBBICBGKBLCCBCCnBLLCBBCFFLDDBGBDcB9CGGBcBpCHBLlFB3BBBnBhBBmCKBLFBOSB7BFBLFBVbBcBBQDBY4FB9BjDB0CLBJBBCBBJDDfDDBNNBHBLlCBJBBvBBBMaBpCHB0CMBqCGBL1CBJ3CBjBNBLFBKuBuBPJBeCBhBBBXPPBnCBIDDtBCBCDDKHBLFBHDDmBDDHGBLFBtBDBL1HBaGBSqBqBBBBe0CBCOBzBMB8clDBwDGGBJBlGryCBkDMBxhBPBXJB88DEBoS41GB7Bl2BB6RGBgBLLBCByCLLBEBfBBHJBnCJBLIIWEBUvNB7BlGB8CEBaBBarBBsCDB6BGBS-BBGKBIIB3mHoBBhBgDB0D8vIBFIIDkJkJBNBCcBEBBCNBFHBtMjoCBsDEBOCBKGBLBBF-6DB+HCB1NFBYOBSOBvBBBYIB1D7BB3HJBoBBBrCHBxDUBnC5DBVLBVLB4CIBamEB2CoCoCDBBCBBDBBFNNCIIiCFFBJJIddFGGCCBI1K1KBlJlJB-V-VBNBGQQBuiBBgBFBH0GBISSBIIDGGBDB-BgBBCvDBuBCBPBBLDBD-JBgBQB7BEBCvOBrB1GBsBDBC-FBgBXXBGBD-GBIFFDQQmGBBRoBBtCDBLDBDwYBlCrCB+BhGBFccDCCBCCLFFCCCBEBCDBCECEDDCBBCICDCCBFFIKFCLLSEBEGGSzBBDtIBtBDBlDLBQBBQQQmBJBvF3BBeMBtBDBKGBDNBH5EB6eCBSCBOCB7GFBNDBCOBNDB5BHBLFBpBHBfBBNDBDNBKmBB5KHBPBBOCBMCB6BCCBCBRBBNDBLGB0EoDoDBjgBBh3pBfB-oEBBv0FBBypHOBvThtCB-QhvBBs6EEBrpIlkzVBxHvw-FB", false)),
+      Cc: () => new UnicodeRangeTable(decodeRanges("AfgDgB", true)),
+      Cf: () => new UnicodeRangeTable(decodeRanges("tFzqBzqBBEBXhGhGyBhMhMBxCxCs5D9-B9-BBDBbEByBEBCJBw03B6H6HBBBimEQQj7IPBhjiBDBwmFHBn0rYffB+CB", false)),
+      Cn: () => new UnicodeRangeTable(decodeRanges("4bBBHDBICCVuMuMnBBBzBBBE4B4BBGBcDBHKBvI9B9BBmDmDBMB8BBByBBBQddBCCMEBjBEBuHJJBDDBXXICCBBBFBBKBBDBBFHBCDBDGGBaaBEEHDBDBBXIIDGDBCCGDBDBBECBCGBFCCBFBSJBEKKEXXIDDGBBLIEBCCBNBFBBNGBIEEJBBDBBXIIDGGBKKBDDBEEBFBEDBDGGBTTBIBDHHBBBEFFBBBDCCDCBDCBECBNDBGCBEFFBCCBEBCNBWEBOEEYRRBKKEFFBFBDEEDBBFBBLGBXEEYLLGBBKEEFGBDEBEFFBLLELBOEE0BEEHDBRBBbEETCBZKKCBBICBCDBHCCJFBLBBELB7BDBekBBDCCGZZCYYBGGCIILBBFfBpClBlBBCBoBlBlBQOOBjBBnGCCBDBCBB6LFFBIICFFBqBqBFBBiBFFBIICFFBQQ6BFFBkCkCBhBhBBBBbFB3CBBHBB+UCB6CGBXIBZIBVLBOEEDLB-CBBLFBLFBbFB6CGBsBEBnCJBgBNNBCBNDBCCBrBBBGKBtBDBbFBMCB-BBBiCeeBMMBEBLFBPBBvBBBNTBuCnFnFBGB9BCBQCB-BEBsBBBMHBsBEB3QBBHBBnBBBHBBJGCgBBB2BQQPBBHUUBEEKmDmDNBBcOOBBBjBNBiBOBtEDB7UVBMUB14BBB-LEBuBCCBDBCBB5BGBDNBZIBI4BI-DhBBb6C6CBKB3GZBxC3C3CBoDoDBDBsB-C-C3CIBxBuzcuzcBBB4BIB9KTB5FHB+GTB9BCBLFB5BHBnCHBNFB1DKBfCBvCMMBCBiB4B4BBHBPBBLBBoDXBdJBHBBHBBHIBIII9BDB-DBBLFBl9KLBYDByBDBvzIBBrDlBBILBGEBbGGCGDrUfBrBFB0BUUFDBGoEoEBCC-FCBHBBHBBHBBECBIIIBIBGBBNbbUDDQBBPhBB8DEBEDBuBCB5COOBBBCuBBvBhEBeCByBOBdDBlBIBfEBsBEBfmBmBBCBPpBB-EBBLFBlBDBlBDBpBHB1BKBNQQIDDMQQIDDBBB1BLB4JIBXJBJXBHrBrBKkCBHBBCtBtBDCBCBBYpCpCBGBKvBBUDDBDBiBCBcEBclBB5BDBVBBzBDDBDBJEEeBBEDBLGBKGBhCfBoBDBNIB3BCBeBBcEBbGBFLBIvCBqC2BB0BMB0BGBvBHBLFBnBCBeHBDvGBgBrBrBEBBDPBHHBKgBBvBHBrBVBblBBdTBYIBvCDBlBIBlCJBCBBaGBLFB2BTTBGBoBIBhDVVBJBTwBwBB8BBICCFQQMFB8BEBLFBFJJBDDBXXIDDGLLBDDBEEBCCBEBCEBIBBICBGKBLCCBCCnBLLCBBCFFLDDBGBDcB9CGGBcBpCHBLlFB3BBBnBhBBmCKBLFBOSB7BFBLFBVbBcBBQDBY4FB9BjDB0CLBJBBCBBJDDfDDBNNBHBLlCBJBBvBBBMaBpCHB0CMBqCGBL1CBJ3CBjBNBLFBKuBuBPJBeCBhBBBXPPBnCBIDDtBCBCDDKHBLFBHDDmBDDHGBLFBtBDBL1HBaGBSqBqBBBBe0CBCOBzBMB8clDBwDGGBJBlGryCBkDMB3iBJB88DEBoS41GB7Bl2BB6RGBgBLLBCByCLLBEBfBBHJBnCJBLIIWEBUvNB7BlGB8CEBaBBarBBsCDB6BGBS-BBGKBIIB3mHoBBhBgDB0D8vIBFIIDkJkJBNBCcBEBBCNBFHBtMjoCBsDEBOCBKGBLBBJ76DB+HCB1NFBYOBSOBvBBBYIB1D7BB3HJBoBBBjGUBnC5DBVLBVLB4CIBamEB2CoCoCDBBCBBDBBFNNCIIiCFFBJJIddFGGCCBI1K1KBlJlJB-V-VBNBGQQBuiBBgBFBH0GBISSBIIDGGBDB-BgBBCvDBuBCBPBBLDBD-JBgBQB7BEBCvOBrB1GBsBDBC-FBgBXXBGBD-GBIFFDQQmGBBRoBBtCDBLDBDwYBlCrCB+BhGBFccDCCBCCLFFCCCBEBCDBCECEDDCBBCICDCCBFFIKFCLLSEBEGGSzBBDtIBtBDBlDLBQBBQQQmBJBvF3BBeMBtBDBKGBDNBH5EB6eCBSCBOCB7GFBNDBCOBNDB5BHBLFBpBHBfBBNDBDNBKmBB5KHBPBBOCBMCB6BCCBCBRBBNDBLGB0EoDoDBjgBBh3pBfB-oEBBv0FBBypHOBvThtCB-QhvBBs6EEBrpIm8yVBCdBhD-DBxHvw-BB---BBB---BBB", false)),
+      Co: () => new UnicodeRangeTable(decodeRanges("gg4B-nGh4hc9--BD9--B", true)),
+      Cs: () => new UnicodeRangeTable(decodeRanges("gg2B--B", true)),
+      L: () => new UnicodeRangeTable(decodeRanges("hCZBHZBwBLLFGGBVBCeBCpOBFLBPEBICCiEEBCBBDDBCHHCCBCCCBSBCyCBCqEBJlFBClBBDHHBnBBoCaBFDBuBqBBkBBBCiDBCQQBIIBLLBBBDRRCdBe4CBMZZBfBKBBFGGBUBFKKEYYBXBIKBGXBCGBRpBB7B1BBETTIJBQPBFHBDBBDVBCGBCEEBCBERROBBCCBPBBLJJBEBFBBDVBCGBCBBCBBCBBgBDBCUUBBBRIBCCBCVBCGBCBBCEBETTQBBYMMBGBDBBDVBCGBCBBCEBEffBCCBBBQSSCFBECBCDBEBBCCCBEEBEEBBBELBX1B1BBGBCCBCWBCPBEbbBBBCBBDBBfFFBGBCCBCWBCJBCEBEffBBBCBBQBBSIBCCBCoBBDRRGCBJCBZFBGRBEXBCIBCDDBFB7BvBBCBBNGB7BBBCCCBDBCXBCCCBIBCBBKDDBDBCWWBCBhBgCgCBGBCjBBcEB0DqBBVRRBEBFDBEEEBIIBBBFMBNSSBkBBCGGDqBBCsKBCDBDGBCCCBCBDoBBCDBDgBBCDBDGBCCCBCBDOBC4BBCDBDiCBmBPBR1CBDFBErTBDQBCZBGqCBHHBIRBOSBPRBPMBCCBQzBBkBFFkC4CBIEBDhBBCGGBkCBLeByBdBDEBMrBBFZB3BWBK0BBzC+C+CBtBBSHB3BdBOBBLrBBbjBBqBCBLjBBDKBGqBBDCBqBDBCFBCBBEGGB+FBhC1IBDFBDlBBDFBDHBCGCBdBD0BBCGBCEEBBBCGBEDBDFBFMBGCBCGB1DOORMBmDFFDJBCEEBDBHGCBCBCKBDDBGEBF1B1BB8zC8zCBjHBHDBEBBNlBBCGGD3BBIRRBVBKGBCGBCGBCGBCGBCGBCGBCGBxC2O2OBrBrBBDBGBBF1CBHCBC5CBCDBGqBBC9CBSfBxBPBhQ-tGBhCs0VBkCtBBDsIBEPBLBBVuBBReBDlCByBIBDmDBDxCBVQBCCBCDBCWBezBBPxBB-BFBECCBMMBaBLWBacBIuBBdRRBDBCJBLEBCoBBYCBCHBVWBEEEBwBBCEEBDDBDBDCCZCBDKBICBNFBDFBDFBKGBCGBCqBBCNBHyDBej9KBNWBFwBBloItLBDpDBnBGBNEBGCCBIBCMBCEBCCCBCCBCCBqDBiBqLBT-BBD1BBpBLB1DEBCmEBlBZBHZBM4CBEFBDFBDFBDCBkBLBCZBCSBCBBCOBDNBjB6DBmMcBEwBBwBfBOTBCHBHlBBLdBDjBBFHBxB9EBTjBBFjBBFnBBJzBBNKBCOBCGBCBBCKBCOBCGBCBBEzBBN2JBKVBLHBZFBCpBBCIBmCFBDCCBqBBCBBEDDBVBLWBKeBiCSBCBBLVBLZBHZBnB3BBHBBhCQQBCBCCBCcBrBcBEcBkBHBCbBc1BBLVBLSBORBvDoCB4ByBBOyBBOjBBnBbBKWB7HpBBHBBRFB5BcBLJJBUBrBRBvBUBcWBN0BB6BBBDOOBrBBhBYBbjBBeDDJiBBENNBuBBPDBWCCkBRBCYBUBBgCGBCCCBCBCOBCJBIuBBnBHBDBBDVBCGBCBBCEBETTNEBfJBCDDClBBCaaCtBtBBzBBTDBVCBfvBBVBBC5F5FBtBBqBDBlBvBBV8B8BBpBBOoCoCBZBmBGB6FrBB1D-BBgBHBDDDBGBCBBCXBQCC-CHBDmBBRCCdLLBmBBIWWMtBBUTTBnCBoGgBBgBIBCkBBSyByBBcBxDGBCBBClBBWaaBEBCBBCfBPYYBqBBlISBQCCBLBChBB9DwCwCB4cBnHjGBtyCgDBQvhBBSFBa68DBGmSB61GdBj3B4RBIeBSuCBSdBTvBBRDBgBUBGSBxNsBB0G-BBhBYBDYBtBqCBGjCjCBLBhCBBCPPBNNB0mHBqBfBiDyDB+vIDBCGBCBBCiJBQeeBBBDPPBCBJrMBloCqDBGMBEIBIJBn7F0CBCmCBCBBDDDBDDBCBCLBCCCBFBCgCBCDBDHBCGBCbBCDBCEBCEEBFBCzKBDYBCYBCeBCYBCeBCYBCeBCYBCeBCYBCHB15BeBHFBmI9BBzEsBBLGBRiKiKBcBTrBBlPbBlHdBDwGwGBdBCCBCBBCGBDEBKBBhHGBCDBCBBCOBCkGB8BjCBI1lB1lBBCBCaBCBBCDDCJBCDBCCCHFFCECBBBCBBCDDCICBCCDDBCGBCDBCDBCCCBIBCQBGCBCEBCQBlqE-2pBBhB9oEBDt0FBDwpHBQtTBjtC9QBjvBq6EBGppIB", false)),
+      LC: () => new UnicodeRangeTable(decodeRanges("hCZBHZB7BLLBVBCeBCiGBCDBFvGBDZBhGDBDBBECBCHHCCBCCCBSBCyCBCqEBJlFBClBBKoBB44ClBBCGGDqBBDCBhV1CBDFBjkCKBGqBBDCBhCrBBgCMBChBBmD1IBDFBDlBBDFBDHBCGCBdBD0BBCGBCEEBBBCGBEDBDFBFMBGCBCGBmIFFDJBCEEBDBHGCBCBCFBFDDBCBGEBF1B1BB8zC8zCB6DBDmDBHDBEBBNlBBCGGzoetBBTbBnEtCBCWBEDBCsCBZBBE2Z2ZBpBBGIBIvCBh6TGBNEBqgBZBHZBmlBvCBhDjBBFjBB1DKBCOBCGBCBBCKBCOBCGBCBBk2ByBBOyBB+CVBLVB74C-BBhrV-BBhBYBDYBtpZ0CBCmCBCBBDDDBDDBCBCLBCCCBFBCgCBCDBDHBCGBCbBCDBCEBCEEBFBCzKBDYBCYBCeBCYBCeBCYBCeBCYBCeBCYBCHB15BJBCTBHFB2uCjCB", false)),
+      Ll: () => new UnicodeRangeTable(decodeRanges("hDZB7BqBqBBWBCHBC2BCBQCBuBCDECBBBDCCDEEBFFDEEBBBDDDCCCDCCBCCDEECDDBDDBBBHGDCOCBSCBDDCEEC4BCBFBDDDBCCFICBjCBDZBiGCCEEEBBBTccBhBBCBBECBCWCBDBCGDB0B0BBuBBCgBCK0BCDMCBgDCxBoBBo6CqBBDCB5XFBjkCIBC2D2DBqBBgCMBChBBnD0ECBHBCgDCBHBJFBLHBJHBJFBLHBJHBJNBDHBJHBJHBJEBCBBHEEBBBCBBJDBDBBJHBLCBCBBzIEEBEEcKFDBBJDBF2B2Bs1CvBBCEEBGCFCCBCCBEBGiDCBIICFFNlBBCGG0oesBCUaCoEMCBBBC+BCBGBCCCDICFCCDCCBBBCSCGGGCMCFCCDOCbEE2ZqBBGIBIvCBh6TGBNEBqhBZBumBnBBpEjBB8EKBCOBCGBCBBk4ByBB+DVB75CfBhsVfB8BYBnqZZBbGBCRBbZBbDBCCCBFBCKBbZBbZBbZBbZBbZBbZBbZBbZBbbBdYBCFBbYBCFBbYBCFBbYBCFBbYBCFBC15B15BBIBCTBHFB4vChBB", false)),
+      Lm: () => new UnicodeRangeTable(decodeRanges("wVRBFLBPEBICCmEGG-OnHnHlFBBuIBBFgBgBKEEhFoFoF1mBgEgE2R72B72BsDkTkTxOFBvF+BBOjBjBBjBByVOORMBg-CBByHgGgG2OsBsBBDBGiDiDB+C+CBBB34bjnBjnBBEBvIzDzDdBB6DIBxCYYpDDBEBB2OXXqEtDtDWBBoDDBKngVngVuBBBh-BFBCpBBCIB0sBhBhB2K04D04DnrTDB9PCBpBBBnRMBhCBBCPPB9-P9-PBCBCGBCBByhM9BBqGGBud0Q0QsSAB", false)),
+      Lo: () => new UnicodeRangeTable(decodeRanges("qFQQhIFFBCBxGBB7ZaBFDBuBfBCJBkBBBCiDBCZZBLLBBBDRRCdBe4CBMZZBfBWVBrBYBIKBGXBCGBRoBB8B1BBETTIJBROBFHBDBBDVBCGBCEEBCBERROBBCCBPBBLJJBEBFBBDVBCGBCBBCBBCBBgBDBCUUBBBRIBCCBCVBCGBCBBCEBETTQBBYMMBGBDBBDVBCGBCBBCEBEffBCCBBBQSSCFBECBCDBEBBCCCBEEBEEBBBELBX1B1BBGBCCBCWBCPBEbbBBBCBBDBBfFFBGBCCBCWBCJBCEBEffBBBCBBQBBSIBCCBCoBBDRRGCBJCBZFBGRBEXBCIBCDDBFB7BvBBCBBNFB8BBBCCCBDBCXBCCCBIBCBBKDDBDBYDBhBgCgCBGBCjBBcEB0DqBBVRRBEBFDBEEEBIIBBBFMBNyDyDBnKBCDBDGBCCCBCBDoBBCDBDgBBCDBDGBCCCBCBDOBC4BBCDBDiCBmBPByDrTBDQBCZBGqCBHHBIRBOSBPRBPMBCCBQzBBpBkCkCBhBBC0BBIEBDhBBCGGBkCBLeByBdBDEBMrBBFZB3BWBK0BBxFuBBSHB3BdBOBBLrBBbjBBqBCBLdByDDBCFBCBBE7hB7hBBCB4-C3BBZWBKGBCGBCGBCGBCGBCGBCGBCGBoR2B2BF1CBJCCB4CBFGGBpBBC9CBSfBxBPBhQ-tGBhC0wUBC2jBBkCnBBJrIBFPBLBBjCyByBBkCBqFoDoDEGBCCBCDBCWBezBBPxBB-BFBECCBMMBaBLWBacBIuBBuBEBDIBLEBCoBBYCBCHBVPBCFBEEEBwBBCEEBDDBDBDCCZBBEKBIPPBEBDFBDFBKGBCGByEiBBej9KBNWBFwBBloItLBDpDBkCCCBIBCMBCEBCCCBCCBCCBqDBiBqLBT-BBD1BBpBLB1DEBCmEBqDJBCsBBDeBEFBDFBDFBDCBkBLBCZBCSBCBBCOBDNBjB6DBmMcBEwBBwBfBOTBCHBHlBBLdBDjBBFHBhEtCBjDnBBJzBB9CzBBN2JBKVBLHB5EFBDCCBqBBCBBEDDBVBLWBKeBiCSBCBBLVBLZBHZBnB3BBHBBhCQQBCBCCBCcBrBcBEcBkBHBCbBc1BBLVBLSBORBvDoCB4FjBBnBDBCxJxJBoBBHBBRCBCBB5BcBLJJBUBrBRBvBUBcWBN0BB6BBBDOOBrBBhBYBbjBBeDDJiBBENNBuBBPDBWCCkBRBCYBUBBgCGBCCCBCBCOBCJBIuBBnBHBDBBDVBCGBCBBCEBETTNEBfJBCDDClBBCaaCtBtBBzBBTDBVCBfvBBVBBC5F5FBtBBqBDBlBvBBV8B8BBpBBOoCoCBZBmBGB6FrBB0GHBDDDBGBCBBCXBQCC-CHBDmBBRCCdLLBmBBIWWMtBBUTTBnCBoGgBBgBIBCkBBSyByBBcBxDGBCBBClBBWaaBEBCBBCfBPYYBnBBCBBlISBQCCBLBChBB9DwCwCB4cBnHjGBtyCgDBQvhBBSFBa68DBGmSB61GdBj3B4RBIeBSuCBSdBTvBB0BUBGSB0NnBB2MqCBGwFwFB0mHBqBfBiDyDBuwIiJBQeeBBBDPPBCBJrMBloCqDBGMBEIBIJBxzI2P2PBrBBiBiKiKBcBTrBBlPaBmHdBDwGwGBdBCCBCBBCGBDEBKiHiHBFBCDBCBBCOBCkGB8pBDBCaBCBBCDDCJBCDBCCCHFFCECBBBCBBCDDCICBCCDDBCGBCDBCDBCCCBIBCQBGCBCEBCQBlqE-2pBBhB9oEBDt0FBDwpHBQtTBjtC9QBjvBq6EBGppIB", false)),
+      Lt: () => new UnicodeRangeTable(decodeRanges("lOGDnB2sH2sHBGBJHBJHBNQQwBAB", false)),
+      Lu: () => new UnicodeRangeTable(decodeRanges("hCZBmDWBCGBiB2BCDOCDuBCBECEBBCCCBCCBBBDDBCBBCCBEBBCBBCECBCCDCCBCCBBBCCCBEEIJDCMCDQCDDDCCBC4BCIBBCBBDCCBCBCGCiJCCEJJHCCBBBCCCBCCBPBCIBkBDDBBBEWCGDDCBBDyBBxBgBCK2BCBMCD+CCDlBBq6ClBBCGGzW1CB0kCHHBpBBDCBhK0ECKgDCKHBJFBLHBJHBJFBMGCJHBpCDBNDBNDBNEBMDBnIFFECBDCBDEEBDBHGCBCBDDBLBBG+B+B9zCvBBxBCCBBBDGCBCBCDDJCBCgDCJCCFuqeuqeCqBCUaCoEMCE8BCLECBICFCCDCCEUCBDBCEBCOCBCBCCCBQCZs5Vs5VBYBmmBnBBpEjBB9EKBCOBCGBCBBr3ByBB+EVB75CfBhsVfBhCYBoqZZBbZBbZBbCCBGDBDDBCBCHBbZBbBBCDBDHBCGBcBBCDBCEBCEEBFBcZBbZBbZBbZBbZBbZBfYBiBYBiBYBiBYBiBYBiB2pE2pEBgBB", false)),
+      M: () => new UnicodeRangeTable(decodeRanges("gYvDB0IGBoIsBBCCCBCCBCCpCKBxBUBRmDmDBFBDFBDBBCDBkBffBZB8CKB7BIBKZZBCBCIBCCBCEBsBCB8BIBrBXBCgBB3BCBCRBCGBLBBeCB5BCCBFBDBBDCBKLLBbbDCB5BCCBDBFBBDCBEffBEEMCB5BCCBGBCCBCCBVBBXFBCCB5BCCBFBDBBDCBICBLBBf8B8BBDBECBCDBKpBpBBDB4BCCBFBCCBCDBIBBMBBeCB5BCCBFBCCBCDBIBBMBBQNNBCB4BBBCGBCCBCDBKLLBeeBBBnCFFBEBCCCBGBTBB+BDDBFBNHBjDDDBHBMGBqCBBcECFBByBTBCBBGKBCjBBKlDlDBSBYDBFCBCCBDGBEDBOLBCLLBCBgWCBzdDBdCBeBBfBBhCfBKuBuBBBBC2D2DBjBjB3DLBFLB8GEB6BJBCcBDxBxBBsBBDLBVEBwBQBnBIBNCBfMB5BNBxBTB5ECBCUBFHHDCBnG-BBxWgBB--CCBuEhDhDBeBrRFBqDBB1udDBCJBhBBBxCBBxIEEFYYBDBF0C0CBzBzBBQBbRBOnBnBBGBaMBtBDBwBNBlBkCkCBMBNJJBuBuBBBBzBCCBBBDBBGBBCqBqBBDBGBBtHHBCBBx5TiXiXBOBRPBuejHjH2EEBn0BCBCBBGDBpBCBFmFmFB+R+RBCBiCEB+JBBuCFBnCKByBDB7DCB2BOBqBDDBLLBCBuBKBI+B+BBBBlBNBRBBtBNNBBBxBNBJDBCBB9CLBHDD+ELBWDB4BBBCGBDBBDCBKLLBDDBFBEEBkCIBCDDCDBCEBCPPBzCzCBQBYyCyCBSBsHGBDIBcBBzCQBrDMBmDOBhIOB2HFBCBBDDBCCCBuEuEBFBDGBEddBIBpBGBCDBJKKBJBvBPBnGHBoGHBCHBzCVBCNB7DFBECCBCCBFBCjCjCBDBCBBCEB8KDBKBBCxBxBBFBEEBYmnFmnFHOBpmLRBhuCEB8BGB5gBCCB1BBIDByCMMBslTslTBizEizEBsBBDWB-QEBEFBJHBDGBfDB1ECB89B2BBFxBBJPPXEBCOBxqBGBCQBDGBCBBCEBlDhFhFBFB4L+B+BBCB9PDB-HBB0HDDIBBG7O7OBFBuDGB29lYvHB", false)),
+      Mc: () => new UnicodeRangeTable(decodeRanges("joC4B4BDCBJDBCBBzBBB7BCBHBBDBBLsBsB7BCBjC7B7BBBBJCCB2B2BB7B7BCHHBDDBLLnDBBCBBECBCCBLqBqBBBB+BDB+BBB7BCCBDBDBBCBBKBBdPPB7B7BBBBGCBCCBLrBrBBsCsCBBBHHBTBBrKBBgCsFsFBFFHDDBaaBLLBBBDGBWBBDFBDLLBBB5zBffiEIIBGBCBB7KDBDCBFBBCFBhHBB7BCCKCCBJJBEByExBxBGCCBDBCBB+BffFBBD9B9BDCBCEEBxBxBBGBJBBsFWW35EBB0-dBBD5C5CBzBzBBOBvEBBwBxBxBBFFBDDBBBvDBBDBBZuBuBCuDuDDBBGuHuHBCCBCCBCC0gZCCgEuBuBBBBFBB0DZZB8B8BxBCBKBBO+C+CBBBEBBCrFrFBBBgBBB7BBBCDBDBBDCBKLLB1C1CBBBIDDCDBCBBCmDmDBBBJBBErDrDBBBHCCBCBDuHuHBBBHDBDyDyDBBBJBBCuDuDCBBHoDoDCBBFmImIBBBK4H4HBEBCBBFDDCvEvEBBBJDBF1C1CeBB-BqGqGECCoGPPrDIID2G2GBDBFBBC-K-KBNNxBBBJBBCpvQpvQBBBlxD2BBpDBB0rYBBHFB", false)),
+      Me: () => new UnicodeRangeTable(decodeRanges("okBBB1xF-wB-wBBCBCCBsshBCB", false)),
+      Mn: () => new UnicodeRangeTable(decodeRanges("gYvDB0IEBqIsBBCCCBCCBCCpCKBxBUBRmDmDBFBDFBDBBCDBkBffBZB8CKB7BIBKZZBCBCIBCCBCEBsBCB8BIBrBXBCfB4BCCFHBFEEBFBLBBe7B7BFDBJVVBbbDBB6BFFBFFBDDBBBEffBEEMBB6BFFBDBCBBFVVBXXBEBC7B7BDCCBCBJIIBMMBff+BNNzBEE4BCCBBBGCBCDBIBBMBBe7B7BDHHGBBVBBdBB6BBBFDBJVVBeepCIIBBBC7C7CDGBNHBjDDDBHBMGBqCBBcEC4BNBCEBCBBGKBCjBBKnDnDBCBCFBCBBDBBaBBFCBRDBODDBHHQgWgWBBBzdCBeBBfBBfBBhCBBCGBJDDBJBKuBuBBBBC2D2DBjBjB3DCBFBBKHHBBB8GBBD7B7BCGBCCCDHBHJBDxBxBBMBCeBDLBVDBxBCCBDBCGGpBIBNBBhBDBDBBCCB5BCCBEECCB7BHBDBB5ECBCMBCGBFHHEBBnG-BBxWMBFEEBKB--CCBuEhDhDBeBrRDBsDBB1udFFBIBhBBBxCBBxIEEFaaBGG4EBBbRBOnBnBBGBaKBvBCBxBDDBCBDBBoBkCkCBEBDBBDBBNJJwB0B0BCCBDBBGBBCrBrBBJJvHDDFx5Tx5TiXPBRPBuejHjH2EEBn0BCBCBBGDBpBCBFmFmFB+R+RBCBiCEB+JBBuCFBnCKByBDB8D3B3BBNBqBDDBLLBBByBDBDBBI+B+BBBBlBEBCHB-BNNB1B1BBHBLDBDgDgDBBBDCCBHHD+E+EEHBWBB6BBBEmBmBBFBEEBnCFBOECPBB2CHBDCBCYY1CFBCFFBCCBvHvHBCBHBBCBBcBB2CHBDCCBrDrDCDDBEBCmDmDCDDBCBCEBkIIBCBBhIBBCFFxEDBDBBFhBhBBIBpBFBDDBJKKBEBDCBvBMBCBBnGCCBBBCqGqGBFBCFBCzCzCBUBDGBCBBCBB7DFBECCBCCBFBCpCpCBEEC8K8KBMMB1B1BBDBGCCYmnFmnFHOBpmLLBECBhuCEB8BGB5gBgCgCBCByC5lT5lTBizEizEBsBBDWBhRCBSHBDGBfDB1ECB89B2BBFxBBJPPXEBCOBxqBGBCQBDGBCBBCEBlDhFhFBFB4L+B+BBCB9PDB-HBB0HDDIBBG7O7OBFBuDGB29lYvHB", false)),
+      N: () => new UnicodeRangeTable(decodeRanges("wBJB5DBBGDDBBBitBJBnEJBnGJB9MJB3DJBFFBtDJB3DJB3DJBDFBvDMB0DJBJGBoDJBpDGBISBuDJBhDJB3DJBnCTBtIJBnCJBwWTBybCBwHJBHJBXJBtJJBhEKBmFJBHJB3FJB3CJBnEJBHJB3gBEEBEBHJBnGyBBDEB3W7BBvCVB3TdBqrBqYqYaIBPCB4KDBrEJBfHBCOBhBJBoBOBh7cJB9FJBhKFB7EJBnBJBnGJBXJB3CJB3MJB34UJBuPsBBN4BBSBB2KaBlBDBeJJnEEBrGJBvdHBaGBoBIBsCEBXFBhFBBDPBDtBBhCIB1BBBfCBsCEBpDHBZHBqBGBrKFBxBJBHJB3IeB-EJBrBDBxDGBnEdBhEJB9BJBxEJBITB8HJB3KJB3DJB3LJBnDJBHTBtCLBlNSB+CJB3UJB3CcBkHJBnCJB3BJBnLJBnDUBshBuDBimPJBnpCJB3CJBnEJBCGBvQJBnIWB+KCB6nXJBnuBTBNTBtDYB2iBxBBhqCJBnNJB3PJB4HJBtWIBhEJB4Y6BBCCBCDBtCsBBCOBjeMBk3CJB", false)),
+      Nd: () => new UnicodeRangeTable(decodeRanges("wBJnxBJnEJnGJ9MJ3DJ3DJ3DJ3DJ3DJ3DJ3DJ3DJ3DJhDJ3DJnCJ3IJnCJn6BJnBJtJJhEJnFJHJ3FJ3CJnEJHJnuiBJnVJnBJnGJXJ3CJ3MJ34UJnsBJnkCJHJ9YJhEJ9BJxEJ3IJ3KJ3DJ3LJnDJHTtCJnNJnDJ3UJ3CJ3HJnCJ3BJnLJ3uQJnpCJ3CJnEJ3QJ37XJ12CxBhqCJnNJ3PJ4HJ2aJ30EJ", true)),
+      Nl: () => new UnicodeRangeTable(decodeRanges("u3FCBwzCiBBDDB-zDaaBHBPCBs1dJBxyW0BBtOJJnEEBrhIuDBm8SCB", false)),
+      No: () => new UnicodeRangeTable(decodeRanges("yFBBGDDBBB2pCFB5LFB5DCBmEGB6GGBSIByNJB2hBTB0jBJBhP20B20BEFBHJBnGPBqB3W3WB6BBvCVB3TdBqrB1kB1kBBCBrEJBfHBCOBhBJBoBOBxrdFBymWsBBiCDBSBB2KaBlBDB1pBHBaGBoBIBsCEBXFBhFBBDPBDtBBhCIB1BBBfCBsCEBpDHBZHBqBGBrKFBhLeB-EJBrBDBxDGBnETB8LTBmqBBBvNIBobSB0aUBn8SGB-YWBqhZTBNTBtDYBvqFIBid6BBCCBCDBtCsBBCOBjeMB", false)),
+      P: () => new UnicodeRangeTable(decodeRanges("hBCBCFBCDBLBBEBBbCBCccCkBkBGEELBBEEE-VJJzOFBqBBB0BCCDDDtBBBVBBCBBOCCBBBrCDBnDsBsBBMBqHCB3BOBgBmImIBLLtE5D5D6DnMnMNwLwL7CLLBpFpFBNBCmBmBBCBoCrCrCBDBFBBwDFBsFlTlTBHB4EuTuTtBBBvCCBoCBB+ECBCCBmBKB6JBB5GBBhEGBCFBhFBBLGBdCB9DDB8BEB-BBBhCHBM9Z9ZBWBJTBCMBCLBfBBPBB6TDBeBB+hBNBwCBBgBJB0MVBgCDBhBBB8XDBCBBxDwEwEBtBBCfBDLBkNCBFJBDLBRNNjD7C7CjgdBBuICBkDLL0DFB9LDB3CBBpBCBCyByBBwBwBiDMBRBB9DDB-DBBRBB6HzqUzqUBxGxGBIBXiBBCNBCFFCBB2ECBCFBCDBLBBEBBbCBCccCCCBFB7MCB9UxBxB-MoXoXoGgBgBxIIBnBxDxDBFBjCGB6CDByO-J-JjBlElEBDBtBDB+FGBuDBBCDB-DDBxBBBwCDBFOOCCB5CFBsDrJrJBCCBzDzDBDBLBBCpDpD7HWBqDCBdMBtCjEjEBBB9HpIpIBBB8E9C9CBGB0CCBCEB+CJB4GgDgDBDBrBBBmUBBrCMBwFxjBxjBBDB97CBB8zOBBmEiCiCBDBJpRpRBBBoJDBoK9lT9lTovHEB07C-a-aBAB", false)),
+      Pc: () => new UnicodeRangeTable(decodeRanges("-Cg-Hg-HBUU-u3BBBZCBwHAB", false)),
+      Pd: () => new UnicodeRangeTable(decodeRanges("tB9qB9qB0BiyDiyDmgBqgCqgCBEBiwDDDgBBBFdd-NUUwDxszBxszBBmBmBLqFqFhzD-J-J", false)),
+      Pe: () => new UnicodeRangeTable(decodeRanges("pB0B0BgB+1D+1DC-6B-6BqtC4B4BQ7T7TCff-hBMCxChBhBCGC1MUChCCCiBmhBmhBCECtBGCtNICEGCDBB-ozB6G6GeOCESSCCCrF0B0BgBGD", false)),
+      Pf: () => new UnicodeRangeTable(decodeRanges("7F+6H+6HEddpuDCCFDDQEE", false)),
+      Pi: () => new UnicodeRangeTable(decodeRanges("rFt7Ht7HDBBDaapuDCCFDDQEE", false)),
+      Po: () => new UnicodeRangeTable(decodeRanges("hBCBCCBDECBLLBEEBcclCGGPBBI-V-VJzOzOBEBqB3B3BDDDtBBBVBBCBBOCCBBBrCDBnDsBsBBMBqHCB3BOBgBmImIBLLtE5D5D6DnMnMNwLwL7CLLBpFpFBNBCxDxDrCEBFBBwDFBsFlTlTBHBmY9D9DBBBoCBB+ECBCCBmBFBCDB6JBB5GBBhEGBCFBhFBBLGBdCB9DDB8BEB-BBBhCHBMjajaBJJBGBJIBDDBDCBEKBCCCBIB7kDDBCBBxDwEwEBFFBBBDDDBHBCBBCDDBLLBDBCJBDDBCCCBLBDCBtNCB6B+F+FjgdBBuICBkDLL0DFB9LDB3CBBpBCBCyByBBwBwBiDMBRBB9DDB-DBBRBB6HlxUlxUBFBDXXVBBDDBECBCDBICBHCCB2E2EBBBCCBDECBLLBEEBcclBDDB7M7MBBB9UxBxB-MoXoXoGgBgBxIIBnBxDxDBFBjCGB6CDB0ZlElEBDBtBDB+FGBuDBBCDB-DDBxBBBwCDBFOOCCB5CFBsDrJrJBCCBzDzDBDBLBBCpDpD7HWBqDCBdMBtCjEjEBBB9HpIpIBBB8E9C9CBGB0CCBCEB+CJB4GgDgDBDBrBBBmUBBrCMBwFxjBxjBBDB97CBB8zOBBmEiCiCBDBJpRpRBBBoJDBoK9lT9lTovHEB07C-a-aBAB", false)),
+      Ps: () => new UnicodeRangeTable(decodeRanges("oBzBzBgB-1D-1DC-6B-6B-rCEEnB4B4BQ7T7TCff-hBMCxChBhBCGC1MUChCCCiBmhBmhBCECaTTCECtNICEGCDipzBipzB4GeeCMCESSCCCrFzBzBgBEEDAB", false)),
+      S: () => new UnicodeRangeTable(decodeRanges("kBHHRCBgBCCcCCkBEBCBBDCCBCBDEEfgBgBrODBNNBGGBCCCBPB2DPPBxDxDsErIrIBBB3DCBDDDBvGvGLUUB4H4HIBBpEqLqLBHHB2H2H-DjEjEBGBlEwGwGqBmGmGiGCBQCCBBBDFBVECmEHBCFBCBBGDBmGBBxXJB0WuLuLlL+E+EBgBBiLJBKIBhiBCCBBBMCBOCBOCBOBBmCOOoBCBOCBUhBB-BBBCDBCBBLCCBBBGFBCECFMMBFFBDBGDBC7B7BBFFB2LBFcBD+HBXKByCtCBXnTBtBwBBDeBLyMBX+BBFfBD1LBDpEBmHFBmLBBvBZBC4CBN1GBbPBFOOBNNWBBHBB8CBB0HBBFJBhBlBBKRRBdBMdBJQQBeBLmBBQ-JBhuG-BBx0V2BB6RWBKBBoDBB+EDBLDB+RCBiHPPB+9T+9TpEgBBuLPBhCBB3BHBtBDBjDCCBBBD7E7EHRRBBBgBCCcCCiEGBCGBOBB6JIB6BQBDCBCMBEwBwBBrBB7zBBBwSmWmWBiKiKBGBnjC2kC2kCBbBr6SDBG3qU3qUk7DvHBLCBEzNBHWBQQBgDzDB9B1HBLmBBD7BBGCBXBBIdBF8BBWhCBE7F7FB1CBrbaagBaagBaagBaagBaa9B-PB4BDBzBHBCNBCBBp2BwNwNttCEE+DiOiOBvIvIBqBBFjDBNOBDOBCOBCkBBYgFB5BcBOrBBFIBIBBPFB7E4eBEQBEMBE5GBHLBFQQBKBF3BBJJBHnBBJdBDLBFBBPIBoB3KBJNBDMBEKBE4BBCFFBOBDLBFJBIyEBC7CBLAB", false)),
+      Sc: () => new UnicodeRangeTable(decodeRanges("kB+D+DBCBqnB8D8DzPBBzPBBI2H2HoImSmS8sClmClmCBgBB37hBkuVkuVtD7E7E8GBBEBB3-HDB-4wBxtCxtC", false)),
+      Sk: () => new UnicodeRangeTable(decodeRanges("+CCCoCHHFEEqQDBNNBGGBCCCBPB2DPPBjoBjoB15FCCBBBMCBOCBOCBOBB9kEBBkzdWBKBBoDBBxePPBniUniUBPB8bCCjF4g9B4g9BBDB", false)),
+      Sm: () => new UnicodeRangeTable(decodeRanges("rBRRBBB+BCCuBFFmBgBgB-XwQwQBBB8xGOOoBCBOCBsEoBoBBDBHlClCBDBGBBFGDIgBgBBDDCgBgBBqIBhBBB7CffBXBpBFB2OKK3BHBwDxKxKBDBDeBLPBhIiEBX+BBFfBDhIBxBUBDFB9+zB5Z5ZCCBlFRRBBB+BCCkEHHBCBitDBBhrwBx+Bx+BagBgBagBgBagBgBagBgBat5Ft5FB-uC-uCBHB", false)),
+      So: () => new UnicodeRangeTable(decodeRanges("mFDDFCCyerIrIBgEgEBvGvGLUUB4H4HkQ2L2LjEFBClElEwGqBqBoMCBQCCBBBDFBVECmEHBCFBCBBGDBmGBBxXJB0WzWzW+EhBBiLJBKIBksBBBCDBCBBLCCBHHBEBCECFMMBPPCBBC7B7BBKKBDBDDBCBBCBBCGBCeBDBBCCCBdBtIHBFTBDGBDwCBCdBanBBHnCBXKByCtCBX2FBCIBC1BBJuDBC3HBtBrBBhC-HBhQvBBWBBHmBBDpEBmHFBmLBBvBZBC4CBN1GBbPBFOOBNNWBBHBBxKBBFJBhBlBBKRRBdBMdBJQQBeBLmBBQ-JBhuG-BBx0V2BBibDBLBBC+R+RBBBqqUPBuLPBhCBB3BHBuBCBlPEEFBBOBB6JIB6BQBDCBCMBEwBwBBrBB7zBBBwSpgBpgBBGBnjC2kC2kCBGBFQBr6SDBG3qU3qUk7DvHBLCBEzNBHWBQPBhDzDB9B1HBLmBBD7BBGCBXBBIdBF8BBWhCBE7F7FB1CBqlB-PB4BDBzBHBCNBCBBp2B96C96CiEyWyWBqBBFjDBNOBDOBCOBCkBBYgFB5BcBOrBBFIBIBBPFB7E6HBG4WBEQBEMBE5GBHLBFQQBKBF3BBJJBHnBBJdBDLBFBB-B3KBJNBDMBEKBE4BBCFFBOBDLBFJBIyEBC7CBLAB", false)),
+      Z: () => new UnicodeRangeTable(decodeRanges("gBgEgEgvFgsCgsCBJBeBBGwBwBh9DAB", false)),
+      Zl: () => new UnicodeRangeTable(decodeRanges("ohIA", true)),
+      Zp: () => new UnicodeRangeTable(decodeRanges("phIA", true)),
+      Zs: () => new UnicodeRangeTable(decodeRanges("gBgEgEgvFgsCgsCBJBlBwBwBh9DAB", false)),
+      ASCII_Hex_Digit: () => new UnicodeRangeTable(decodeRanges("wBJIFbF", true)),
+      Alphabetic: () => new UnicodeRangeTable(decodeRanges("hCZBHZBwBLLFGGBVBCeBCpOBFLBPEBICC3CeeBQBCBBDDBCHHCCBCCCBSBCyCBCqEBJlFBClBBDHHBnBBoBNBCCCBCCBCCJaBFDBeKBG3BBCGBPlDBCHBFHBFCBLCBDRRBuBBOkDBZgBBKBBFGGBWBDSBUYBIKBGXBCGBIJJBoBBLLBEGBHrCBCPBCCBFOBOSBCHBDBBDVBCGBCEEBCBEHBDBBDBBCJJFBBCEBNBBLFFBBBCFBFBBDVBCGBCBBCBBCBBFEBFBBDBBFIIBCBCSSBEBMCBCIBCCBCVBCGBCBBCEBEIBCCBCBBEQQBCBWDBFCBCHBDBBDVBCGBCBBCEBEHBDBBDBBKBBFBBCEBORRBCCBEBECBCDBEBBCCCBEEBEEBBBELBFEBECBCCBEHHpBMBCCBCWBCPBEHBCCBCCBJBBCCBCBBDDBdDBCHBCCBCWBCJBCEBEHBCCBCCBJBBGCBCDBOCBNMBCCBCoBBDHBCCBCCBCGGBCBIEBXFBCCBCRBEXBCIBCDDBFBJFBCCCBGBTBBO5BBGGBH0B0BBECBDBCXBCCCBRBCCBDEBCHHPDBhBgCgCBGBCjBBFSBFPBCjBBkC2BBCDDBDBR-BBLDBDlBBCGGDqBBCsKBCDBDGBCCCBCBDoBBCDBDgBBCDBDGBCCCBCBDOBC4BBCDBDiCBmBPBR1CBDFBErTBDQBCZBGqCBEKBITBMUBNTBNMBCCBCBBNzBBDSBPFFkC4CBIqBBGlCBLeBCLBFIBYdBDEBMrBBFZB3BbBF+BBDTBzBYYBMMBBByBzBBCOBCHB0BpBBDDBLrBBCKBP2BBXCBLjBBDKBGqBBDCBqBDBCFBCBBEGGB+FBUhBBM1IBDFBDlBBDFBDHBCGCBdBD0BBCGBCEEBBBCGBEDBDFBFMBGCBCGB1DOORMBmDFFDJBCEEBDBHGCBCBCKBDDBGEBFSSBnBBuZzBB34BkHBHDBEBBNlBBCGGD3BBIRRBVBKGBCGBCGBCGBCGBCGBCGBCGBCfBwB2O2OBBBaIBIEBDEBF1CBHCBC5CBCDBGqBBC9CBSfBxBPBhQ-tGBhCs0VBkCtBBDsIBEPBLBBVuBBGHBEwDBoBIBDmDBDxCBVUBCgBBZzBBNjCBCtBtBBEBECCBBBLgBBGiBBOcBEyBBCLBQRRBOBLEBC2BBKNBTWBEkCBCCCZCBDPBDDBMFBDFBDFBKGBCGBCqBBCNBH6DBWj9KBNWBFwBBloItLBDpDBnBGBNEBGLBCMBCEBCCCBCCBCCBqDBiBqLBT-BBD1BBpBLB1DEBCmEBlBZBHZBM4CBEFBDFBDFBDCBkBLBCZBCSBCBBCOBDNBjB6DBmC0BBsIcBEwBBwBfBOdBGqBBGdBDjBBFHBCEBrB9EBTjBBFjBBFnBBJzBBNKBCOBCGBCBBCKBCOBCGBCBBEzBBN2JBKVBLHBZFBCpBBCIBmCFBDCCBqBBCBBEDDBVBLWBKeBiCSBCBBLVBLZBHZBnB3BBHBBhCDBCBBGHBCCBCcBrBcBEcBkBHBCbBc1BBLVBLSBORBvDoCB4ByBBOyBBOnBBjBbBEGGBVB7HpBBCBBEBBRFBzBCBEcBLJJBUBrBRBvBUBcWBKlCBsBEBL4BBKOOBXBYyBBSDBJiBBEKKB+BBCDBKBBLCCkBRBChBBDHHBCB-BGBCCCBCBCOBCJBI4BBYDBCHBDBBDVBCGBCBBCEBEHBDBBDBBEHHGGBdJBCDDClBBCJBCDDCDBCBBECCtBhCBCCBCDBVCBfhCBDBBC5F5FB0BBDGBaFBjB+BBCEE8B1BBDoCoCBZBDNBWGB6F4BBoD-BBgBHBDDDBGBCBBCdBCBBDBBDDB+CHBDtBBDFBCCCBccBxBBDJBSnCBGTTBnCBoDHB5CgBBgBIBCsBBCGBCyByBBcBDVBCNBqCGBCBBCrBBECCBCCBBBCDDBZZBEBCBBCkBBCBBCDBCYYBqBBlIWBKQBCoBBECBwDwCwCB4cBnDuDBSjGBtyCgDBQvhBBSFBa68DBGmSB61GuBBy2B4RBIeBSuCBSdBTvBBRDBgBUBGSBxNsBB0G-BBhBYBDYBtBqCBF4BBIQBhCBBCNNBFBK1mHBqBfBiDyDB+vIDBCGBCBBCiJBQeeBBBDPPBCBJrMBloCqDBGMBEIBIJBFi7Fi7FBzCBCmCBCBBDDDBDDBCBCLBCCCBFBCgCBCDBDHBCGBCbBCDBCEBCEEBFBCzKBDYBCYBCeBCYBCeBCYBCeBCYBCeBCYBCHB15BeBHFB2GGBCQBDGBCBBCEBG9BBiBxDxDBrBBLGBRiKiKBcBTrBBlPbBlHdBDwGwGBdBCVBJBBhHGBCDBCBBCOBCkGB8BjCBEEE1lBDBCaBCBBCDDCJBCDBCCCHFFCECBBBCBBCDDCICBCCDDBCGBCDBCDBCCCBIBCQBGCBCEBCQB1TZBHZBHZB3zD-2pBBhB9oEBDt0FBDwpHBQtTBjtC9QBjvBq6EBGppIB", false)),
+      Dash: () => new UnicodeRangeTable(decodeRanges("tB9qB9qB0BiyDiyDmgBqgCqgCBEB+BoBoBQnMnMlgDDDgBBBFdd-NUUwDxszBxszBBmBmBLqFqFhzD-J-J", false)),
+      Emoji: () => new UnicodeRangeTable(decodeRanges("jBHHGJBwDFFu8HNN5GXX7CFBQBBwLBBNnFnFaKBFCBoGoHoHBLLK7B7BBCBCEBKGDBDDFDDCBBDIEBJJBBBGCCGLBMBBDCCBCCTDDBTTBEBCCCBEEBGGDBBFBBMBBGBBDGGBECBVVBGGBEBCDBDFFDDDBEBCDDCCCHEEHLLBQQDFFCFFBBBCMMBxBxBBBBKeP1LBBwOCBUBB0BFF7mBNN6SCCrrvDrGrGhFBBNBBPDDBIBsCZBCBBYVVDIBWBBvFhBBDvDBDBBCCBDyCBDCBCmIBC+BBMFBCXBIBBDHBNDDBCBDFFBOOBDDJBBKGGBBBNCBJCBDCCFHHEHHB0CBxBlCBGHBDDBEJBECCBEEDJBkHLBF8I8IBtBBCJBC4FBxDMBEKBE4BBCFFBOBDLBFJB", false)),
+      Emoji_Component: () => new UnicodeRangeTable(decodeRanges("jBHHGJB0+H2G2Gsp3B3+8B3+8BBYB8PEBxtBDBtzhY-CB", false)),
+      Emoji_Modifier: () => new UnicodeRangeTable(decodeRanges("7-8DE", true)),
+      Emoji_Modifier_Base: () => new UnicodeRangeTable(decodeRanges("9wJ8G8GRDB4jzD9B9BBBBDDDBBB2DBBDKBWSBEFFBBBCCBICCZqGqGBFFWFFBvFvFBBBEEB0CRRBBBKMMgSDDJHBHKKBIBDCB5B+B+BBCCBCCSCBCMBmHCBrBIB", false)),
+      Emoji_Presentation: () => new UnicodeRangeTable(decodeRanges("64IBBuGDBEDDqQBBWBBzBLBsBUUOJJBSSBGGBJJGWWIBBCFFDIIFBBdkBkBCFFBBBC+B+BBBBZPP8aBB0BFFvlxDrGrG-FDDBIBsCZBCZZVDDBDBCCBWBBvFgBBNIBClCBCVBNqBBFEBNQBEEEBlCBCCCB5FBD+BBODBCXBTbbBOO3C0CBxBlCBHEEBBBDDBEDBMBBIIBkHLBF8I8IBtBBCJBC4FBxDMBEKBE4BBCFFBOBDLBFJB", false)),
+      Extended_Pictographic: () => new UnicodeRangeTable(decodeRanges("pFFFu8HNN5GXX7CFBQBBwLBBNnFnFaKBFCBoGoHoHBLLK7B7BBCBCEBKGDBDDFDDCBBDIEBJJBBBGCCGLBMBBDCCBCCTDDBTTBEBCCCBEEBGGDBBFBBMBBGBBDGGBECBVVBGGBEBCDBDFFDDDBEBCDDCCCHEEHLLBQQDFFCFFBBBCMMBxBxBBBBKeP1LBBwOCBUBB0BFF7mBNN6SCCrrvDoBoBBCBlDLBQBBQPPBmBmBBIBxDBBNBBPDDBIBU3BBcOBLVVDIBCDBKWBH7FBDvDBDBBCCBDyCBDCBCDBG9HBC+BBMFBCXBIBBDHBNDDBCBDFFBOOBDDJBBKGGBBBNCBJCBDCCFHHEHHB0CBxBlCBGHBDQBECCBEBDMB7GlBBNDB5BHBLFBpBHBfBBNDBDNBKmBBNuBBCJBC4FB5CHBPxEBhI9fB", false)),
+      Hex_Digit: () => new UnicodeRangeTable(decodeRanges("wBJIFbFq1-BJIFbF", true)),
+      Lowercase: () => new UnicodeRangeTable(decodeRanges("hDZBwBLLFlBlBBWBCHBC2BCBQCBuBCDECBBBDCCDEEBFFDEEBBBDDDCCCDCCBCCDEECDDBDDBBBHGDCOCBSCBDDCEEC4BCBFBDDDBCCFICBjCBDiBBIBBfEBhDsBsBCEEDDBTccBhBBCBBECBCWCBDBCGDB0B0BBuBBCgBCK0BCDMCBgDCxBoBBo6CqBBCDB5XFBjkCIBC2D2DB+FBiC0ECBHBCgDCBHBJFBLHBJHBJFBLHBJHBJNBDHBJHBJHBJEBCBBHEEBBBCBBJDBDBBJHBLCBCBB6DOORMBuDEEBEEcKFDBBJDBFiBiBBOBFsasaBYBn6BvBBCEEBGCFCCBCCBGBEiDCBIICFFNlBBCGG0oesBCUaCBBBmEMCBBBC8BCBIBCCCDICFCCDCCBBBCSCGGGCMCFCCDOCWDBCCCBBB2ZqBBCNBHvCBh6TGBNEBqhBZBumBnBBpEjBB8EKBCOBCGBCBBkODDBBBCpBBCIBmoByBB+DVB75CfBhsVfB8BYBnqZZBbGBCRBbZBbDBCCCBFBCKBbZBbZBbZBbZBbZBbZBbZBbZBbbBdYBCFBbYBCFBbYBCFBbYBCFBbYBCFBC15B15BBIBCTBHFBmI9BB1lChBB", false)),
+      Math: () => new UnicodeRangeTable(decodeRanges("rBRRBBBgBeeCuBuBFmBmBgB5W5WBBBDbbBDDBBBwQCBuwGccBBBMEEOPPBCBWEBMEBiCMBFEEBFFBDBTFFDJBCDDBEBHEEBDDBCCBBBCFBENBClClCBWBCFBCBBFBBFfBCHHBPPBqIBJDBVBB7CffBZBCZZMGB+NBBNJBFFBFBBDBBEEBPCCDFBMHBGBB6BCCeDBKCBxK-BBhI-PBxBUBDFB9+zB4Z4ZBEBCjFjFRCBeCCeCCkEHHBCBitDBBhrwBwoBwoBBzCBCmCBCBBDDDBDDBCBCLBCCCBFBCgCBCDBDHBCGBCbBCDBCEBCEEBFBCzKBDjJBDxBBhwFDBCaBCBBCDDCJBCDBCCCHFFCECBBBCBBCDDCICBCCDDBCGBCDBCDBCCCBIBCQBGCBCEBCQB1BBB-uCIB", false)),
+      Quotation_Mark: () => new UnicodeRangeTable(decodeRanges("iBFFkEQQ96HHBaBBowDqOqOBCBOCBixzBDB+FFF7CBB", false)),
+      Terminal_Punctuation: () => new UnicodeRangeTable(decodeRanges("hBLLCMMBEE-ZJJiQ6B6BpCPPCCB1FsBsBBJBCsHsHB3B3BBEBCHBgBmImIB1nB1nBBtFtFFFB4JBB2YHBmY9D9DBBBoCBB+ECBEoBoBBCBDBB7JBBjLDBjFBBLBBCCBeCB8FEB-BBBldYYBKKBBBwlDCBzJOOFLLCBBEBBtNBB8ndBBuICBkHEB-LBB3CBBgD4E4EBBB0ECBgERRB6H6HnxUDDB6B6BBBBCDBqFLLCMMBEEiCDD7hBxBxBnkBoGoG3JBB5EFBlCFB6CDB5dEBtBDB+FGBxDDBgECBiEBBHRRB5C5CBDBtDrJrJB2D2DBBBNBBnLDBEOBqDBB6HCBmQCC8HBB4CBBFBB-MCBuBmUmUBrCrCBspBspBBDB6vRBBmEiCiCBBBLqRqRBoJoJBnwTnwTovHDB", false)),
+      Uppercase: () => new UnicodeRangeTable(decodeRanges("hCZBmDWBCGBiB2BCDOCDuBCBECEBBCCCBCCBBBDDBCBBCCBEBBCBBCECBCCDCCBCCBBBCCCBEEIJDCMCDQCDDDCCBC4BCIBBCBBDCCBCBCGCiJCCEJJHCCBBBCCCBCCBPBCIBkBDDBBBEWCGDDCBBDyBBxBgBCK2BCBMCD+CCDlBBq6ClBBCGGzW1CB0kCHHBpBBDCBhK0ECKgDCKHBJFBLHBJHBJFBMGCJHBpCDBNDBNDBNEBMDBnIFFECBDCBDEEBDBHGCBCBDDBLBBGbbBOBUzZzZBYBx5BvBBxBCCBBBDGCBCBCDDJCBCgDCJCCFuqeuqeCqBCUaCoEMCE8BCLECBICFCCDCCEUCBDBCEBCOCBCBCCCBQCZs5Vs5VBYBmmBnBBpEjBB9EKBCOBCGBCBBr3ByBB+EVB75CfBhsVfBhCYBoqZZBbZBbZBbCCBGDBDDBCBCHBbZBbBBCDBDHBCGBcBBCDBCEBCEEBFBcZBbZBbZBbZBbZBbZBfYBiBYBiBYBiBYBiBYBiB2pE2pEBgBBvgCZBHZBHZB", false)),
+      White_Space: () => new UnicodeRangeTable(decodeRanges("JEBTlDlDbgvFgvFgsCKBeBBGwBwBh9DAB", false))
+    })), __publicField(_a3, "SCRIPTS", new LazyMap({
+      Adlam: () => new UnicodeRangeTable(decodeRanges("go6DrCFJFB", true)),
+      Ahom: () => new UnicodeRangeTable(decodeRanges("g4lCaDOFW", true)),
+      Anatolian_Hieroglyphs: () => new UnicodeRangeTable(decodeRanges("ggxCmS", true)),
+      Arabic: () => new UnicodeRangeTable(decodeRanges("gwBEBCFBCNBCCBCfBCJBMZBCrDBChBBxCvBBxHhBBGqCBCcBxy8BtPBDvEBhBPBxDEBCmEBk7DeBkCFBJIBiBFBh43BDBCaBCBBCDDCJBCDBCCCHFFCECBBBCBBCDDCICBCCDDBCGBCDBCDBCCCBIBCQBGCBCEBCQB1BBB", false)),
+      Armenian: () => new UnicodeRangeTable(decodeRanges("xpBlBDxBDCks9BE", true)),
+      Avestan: () => new UnicodeRangeTable(decodeRanges("g4iC1BEG", true)),
+      Balinese: () => new UnicodeRangeTable(decodeRanges("g4GsCCxB", true)),
+      Bamum: () => new UnicodeRangeTable(decodeRanges("g1pB3CpowB4R", true)),
+      Bassa_Vah: () => new UnicodeRangeTable(decodeRanges("w26CdDF", true)),
+      Batak: () => new UnicodeRangeTable(decodeRanges("g+GzBJD", true)),
+      Bengali: () => new UnicodeRangeTable(decodeRanges("gsCDBCHBDBBDVBCGBCEEBCBDIBDBBDDBJFFBCCBDBDYB", false)),
+      Beria_Erfe: () => new UnicodeRangeTable(decodeRanges("g17CYDY", true)),
+      Bhaiksuki: () => new UnicodeRangeTable(decodeRanges("ggnCICsBCNLc", true)),
+      Bopomofo: () => new UnicodeRangeTable(decodeRanges("qXB6wLqBxDf", true)),
+      Brahmi: () => new UnicodeRangeTable(decodeRanges("ggkCtCFjBKA", true)),
+      Braille: () => new UnicodeRangeTable(decodeRanges("ggK-H", true)),
+      Buginese: () => new UnicodeRangeTable(decodeRanges("gwGbDB", true)),
+      Buhid: () => new UnicodeRangeTable(decodeRanges("g6FT", true)),
+      Canadian_Aboriginal: () => new UnicodeRangeTable(decodeRanges("ggF-TxRlC7tgCP", true)),
+      Carian: () => new UnicodeRangeTable(decodeRanges("g1gCwB", true)),
+      Caucasian_Albanian: () => new UnicodeRangeTable(decodeRanges("wphCzBMA", true)),
+      Chakma: () => new UnicodeRangeTable(decodeRanges("gokC0BCR", true)),
+      Cham: () => new UnicodeRangeTable(decodeRanges("gwqB2BKNDJDD", true)),
+      Cherokee: () => new UnicodeRangeTable(decodeRanges("g9E1CDFz7lBvC", true)),
+      Chorasmian: () => new UnicodeRangeTable(decodeRanges("w9jCb", true)),
+      Common: () => new UnicodeRangeTable(decodeRanges("AgCBbFBbuBBCOBCEBYgBgBiOmBBGEBDTB1DKKHCC+THHPEEhB9E9ElQiEiEB6mB6mB2MDBjJwvBwvBBBBoCBBsGBBCumBumBOIIBCBCFBCCBDmYmYBKBD2CBCKBEKBCOBShBB-BlBBCCBDFBCaBCQBqBCBF5UBXKBW-cBhIzTBDpEBhQ9CBzMUBCCCBXBQHBFDB8CBBE7C7CB0E0EBOBhBlBBKxBxBB+BBgBwCBwB5C5CBmFBhuG-BBhoWhBBnDCBmFJB1HhFhFsMPPBzuUzuUBxGxGBIBXiBBCSBCDB0ECCBeBbFBbKBLuBuBBhChCBFBCGBLEBjICBFsBBEIBxCMB0BsBBlHaBltuBDB96D8HBEzNBHWBQQBgDzDB9B1HBLmBBD9BBEQBJBBIdBF8BB2GTBNTBN2CBKYBoE0CBCmCBCBBDDDBDDBCBCLBCCCBFBCgCBCDBDHBCGBCbBCDBCEBCEEBFBCzKBDjJBDxBByjFjCBtC8BBjWrBBFjDBNOBDOBCOBCkBBLtFB5BZBCBBOrBBFIBIBBPFB7E4eBEQBEMBE5GBHLBFQQBKBF3BBJJBHnBBJdBDLBFBBPIBoB3KBJNBDMBEKBE4BBCFFBOBDLBFJBIyEBCmDBnghYffB+CB", false)),
+      Coptic: () => new UnicodeRangeTable(decodeRanges("ifNxkKzDGG", true)),
+      Cuneiform: () => new UnicodeRangeTable(decodeRanges("ggoC5cnDuDCEMjG", true)),
+      Cypriot: () => new UnicodeRangeTable(decodeRanges("ggiCFBDCCBqBBCBBEDD", false)),
+      Cypro_Minoan: () => new UnicodeRangeTable(decodeRanges("w8rCiD", true)),
+      Cyrillic: () => new UnicodeRangeTable(decodeRanges("ggBkEBDoFBx6FKBhFtCtCojEfBhie-CBv8VBBhw4B9BBiBAB", false)),
+      Deseret: () => new UnicodeRangeTable(decodeRanges("gghCvC", true)),
+      Devanagari: () => new UnicodeRangeTable(decodeRanges("goCwCFODZh7nBfhwcJ", true)),
+      Dives_Akuru: () => new UnicodeRangeTable(decodeRanges("gomCGBDDDBGBCBBCdBCBBDLBKJB", false)),
+      Dogra: () => new UnicodeRangeTable(decodeRanges("ggmC7B", true)),
+      Duployan: () => new UnicodeRangeTable(decodeRanges("ggvDqDGMEIIJDD", true)),
+      Egyptian_Hieroglyphs: () => new UnicodeRangeTable(decodeRanges("ggsC1iBL68D", true)),
+      Elbasan: () => new UnicodeRangeTable(decodeRanges("gohCnB", true)),
+      Elymaic: () => new UnicodeRangeTable(decodeRanges("g-jCW", true)),
+      Ethiopic: () => new UnicodeRangeTable(decodeRanges("gwEoCBCDBDGBCCCBCBDoBBCDBDgBBCDBDGBCCCBCBDOBC4BBCDBDiCBDfBEZBnvGWBKGBCGBCGBCGBCGBCGBCGBCGBjpfFBDFBDFBKGBCGBylvCGBCDBCBBCOB", false)),
+      Garay: () => new UnicodeRangeTable(decodeRanges("gqjClBEcJB", true)),
+      Georgian: () => new UnicodeRangeTable(decodeRanges("glElBBCGGDqBBCDBx8CqBBDCBhiElBBCGG", false)),
+      Glagolitic: () => new UnicodeRangeTable(decodeRanges("ggL-Ch9sDGCQDGCBCE", true)),
+      Gothic: () => new UnicodeRangeTable(decodeRanges("w5gCa", true)),
+      Grantha: () => new UnicodeRangeTable(decodeRanges("g4kCDBCHBDBBDVBCGBCBBCEBDIBDBBDCBDHHGGBDGBEEB", false)),
+      Greek: () => new UnicodeRangeTable(decodeRanges("wbDBCCBDDBCFFCCCBBBCCCBSBC+BBPPBnpGEBzBEBFEB1ChKhKBUBDFBDlBBDFBDHBCGCBdBD0BBCOBCNBDFBCSBDCBCIBoJ-xiB-xiB7uVuCBSgj0Bgj0BBkCB", false)),
+      Gujarati: () => new UnicodeRangeTable(decodeRanges("h0CCBCIBCCBCVBCGBCBBCEBDJBCCBCCBDQQBCBDLBIGB", false)),
+      Gunjala_Gondi: () => new UnicodeRangeTable(decodeRanges("grnCFCBCkBCBCFIJ", true)),
+      Gurmukhi: () => new UnicodeRangeTable(decodeRanges("hwCCBCFBFBBDVBCGBCBBCBBCBBDCCBDBFBBDCBEIIBCBCIIBPB", false)),
+      Gurung_Khema: () => new UnicodeRangeTable(decodeRanges("go4C5B", true)),
+      Han: () => new UnicodeRangeTable(decodeRanges("g0LZBC4CBN1GBwBCCaIBPDBle-tGBhC-vUBhoWtLBDpDBpodBBNGBqgkB-2pBBhB9oEBDt0FBDwpHBQtTBjtC9QBjvBq6EBGppIB", false)),
+      Hangul: () => new UnicodeRangeTable(decodeRanges("goE-HvxHBiI9CyDeiCei3dckUj9KNWFwBl9JeEFDFDFDC", true)),
+      Hanifi_Rohingya: () => new UnicodeRangeTable(decodeRanges("gojCnBJJ", true)),
+      Hanunoo: () => new UnicodeRangeTable(decodeRanges("g5FU", true)),
+      Hatran: () => new UnicodeRangeTable(decodeRanges("gniCSCBGE", true)),
+      Hebrew: () => new UnicodeRangeTable(decodeRanges("xsB2BBJaBFFBpp9BZBCEBCCCBCCBCCBIB", false)),
+      Hiragana: () => new UnicodeRangeTable(decodeRanges("hiM1CBHCBi7-C+IBTeeBBBulQAB", false)),
+      Imperial_Aramaic: () => new UnicodeRangeTable(decodeRanges("giiCVCI", true)),
+      Inherited: () => new UnicodeRangeTable(decodeRanges("gYvDB2IBBlOKBbhXhXBCB8qEtBBDLBlPCBCMBCGBFHHEBBnG-BBtQBBjGgBB65DDBsDBBmrzBPBRNBwejHjH7iEl+uBl+uBBsBBDWBhRCBSHBDGBfDBz6rYvHB", false)),
+      Inscriptional_Pahlavi: () => new UnicodeRangeTable(decodeRanges("g7iCSGH", true)),
+      Inscriptional_Parthian: () => new UnicodeRangeTable(decodeRanges("g6iCVDH", true)),
+      Javanese: () => new UnicodeRangeTable(decodeRanges("gsqBtCDJFB", true)),
+      Kaithi: () => new UnicodeRangeTable(decodeRanges("gkkCiCLA", true)),
+      Kannada: () => new UnicodeRangeTable(decodeRanges("gkDMCCCWCJCEDICCCDIBGCCDDJCC", true)),
+      Katakana: () => new UnicodeRangeTable(decodeRanges("hlM5CBDCBxHPBxGuBBC3CBvgzBJBCsBBzisBDBCGBCBBCgJgJBBBzBPPBCB", false)),
+      Kawi: () => new UnicodeRangeTable(decodeRanges("g4nCQCoBEc", true)),
+      Kayah_Li: () => new UnicodeRangeTable(decodeRanges("goqBtBCA", true)),
+      Kharoshthi: () => new UnicodeRangeTable(decodeRanges("gwiCDCBGHCCCcDCFJII", true)),
+      Khitan_Small_Script: () => new UnicodeRangeTable(decodeRanges("k-7C84G84GB0OBqBAB", false)),
+      Khmer: () => new UnicodeRangeTable(decodeRanges("g8F9CDJHJnPf", true)),
+      Khojki: () => new UnicodeRangeTable(decodeRanges("gwkCRCuB", true)),
+      Khudawadi: () => new UnicodeRangeTable(decodeRanges("w1kC6BGJ", true)),
+      Kirat_Rai: () => new UnicodeRangeTable(decodeRanges("gq7C5B", true)),
+      Lao: () => new UnicodeRangeTable(decodeRanges("h0DBBCCCBDBCXBCCCBVBDEBCCCBFBCJBDDB", false)),
+      Latin: () => new UnicodeRangeTable(decodeRanges("hCZBHZBwBQQGWBCeBCgOBoBEB8wGlBBHwBBGDBGMBClCBiC-HByLOORMBuEBBHccSoBB42CfBj1elDBExCBVOBxZqBBCIBCDB38TGB7gBZBHZBmhCFBCpBBCIBm61BeBHFB", false)),
+      Lepcha: () => new UnicodeRangeTable(decodeRanges("ggH3BEOEC", true)),
+      Limbu: () => new UnicodeRangeTable(decodeRanges("goGeBCLBFLBFEEBKB", false)),
+      Linear_A: () => new UnicodeRangeTable(decodeRanges("gwhC2JKVLH", true)),
+      Linear_B: () => new UnicodeRangeTable(decodeRanges("gggCLCZCSCBCODNjB6D", true)),
+      Lisu: () => new UnicodeRangeTable(decodeRanges("wmpBvBx1eA", true)),
+      Lycian: () => new UnicodeRangeTable(decodeRanges("g0gCc", true)),
+      Lydian: () => new UnicodeRangeTable(decodeRanges("gpiCZGA", true)),
+      Mahajani: () => new UnicodeRangeTable(decodeRanges("wqkCmB", true)),
+      Makasar: () => new UnicodeRangeTable(decodeRanges("g3nCY", true)),
+      Malayalam: () => new UnicodeRangeTable(decodeRanges("goDMCCCyBCCCFFPDZ", true)),
+      Mandaic: () => new UnicodeRangeTable(decodeRanges("giCbDA", true)),
+      Manichaean: () => new UnicodeRangeTable(decodeRanges("g2iCmBFL", true)),
+      Marchen: () => new UnicodeRangeTable(decodeRanges("wjnCfDVCN", true)),
+      Masaram_Gondi: () => new UnicodeRangeTable(decodeRanges("gonCGBCBBCrBBECCBCCBHBJJB", false)),
+      Medefaidrin: () => new UnicodeRangeTable(decodeRanges("gy7C6C", true)),
+      Meetei_Mayek: () => new UnicodeRangeTable(decodeRanges("g3qBWqGtBDJ", true)),
+      Mende_Kikakui: () => new UnicodeRangeTable(decodeRanges("gg6DkGDP", true)),
+      Meroitic_Cursive: () => new UnicodeRangeTable(decodeRanges("gtiCXFTDtB", true)),
+      Meroitic_Hieroglyphs: () => new UnicodeRangeTable(decodeRanges("gsiCf", true)),
+      Miao: () => new UnicodeRangeTable(decodeRanges("g47CqCF4BIQ", true)),
+      Modi: () => new UnicodeRangeTable(decodeRanges("gwlCkCMJ", true)),
+      Mongolian: () => new UnicodeRangeTable(decodeRanges("ggGBBDCCBSBH4CBIqBB2t-BMB", false)),
+      Mro: () => new UnicodeRangeTable(decodeRanges("gy6CeCJFB", true)),
+      Multani: () => new UnicodeRangeTable(decodeRanges("g0kCGBCCCBCBCOBCKB", false)),
+      Myanmar: () => new UnicodeRangeTable(decodeRanges("ggE-EhqmBeiDfxibT", true)),
+      Nabataean: () => new UnicodeRangeTable(decodeRanges("gkiCeJI", true)),
+      Nag_Mundari: () => new UnicodeRangeTable(decodeRanges("wm5DpB", true)),
+      Nandinagari: () => new UnicodeRangeTable(decodeRanges("gtmCHDtBDK", true)),
+      New_Tai_Lue: () => new UnicodeRangeTable(decodeRanges("gsGrBFZHKEB", true)),
+      Newa: () => new UnicodeRangeTable(decodeRanges("gglC7CCE", true)),
+      Nko: () => new UnicodeRangeTable(decodeRanges("g+B6BDC", true)),
+      Nushu: () => new UnicodeRangeTable(decodeRanges("h-7CvsQvsQBqMB", false)),
+      Nyiakeng_Puachue_Hmong: () => new UnicodeRangeTable(decodeRanges("go4DsBENDJFB", true)),
+      Ogham: () => new UnicodeRangeTable(decodeRanges("g0Fc", true)),
+      Ol_Chiki: () => new UnicodeRangeTable(decodeRanges("wiHvB", true)),
+      Ol_Onal: () => new UnicodeRangeTable(decodeRanges("wu5DqBFA", true)),
+      Old_Hungarian: () => new UnicodeRangeTable(decodeRanges("gkjCyBOyBIF", true)),
+      Old_Italic: () => new UnicodeRangeTable(decodeRanges("g4gCjBKC", true)),
+      Old_North_Arabian: () => new UnicodeRangeTable(decodeRanges("g0iCf", true)),
+      Old_Permic: () => new UnicodeRangeTable(decodeRanges("w6gCqB", true)),
+      Old_Persian: () => new UnicodeRangeTable(decodeRanges("g9gCjBFN", true)),
+      Old_Sogdian: () => new UnicodeRangeTable(decodeRanges("g4jCnB", true)),
+      Old_South_Arabian: () => new UnicodeRangeTable(decodeRanges("gziCf", true)),
+      Old_Turkic: () => new UnicodeRangeTable(decodeRanges("ggjCoC", true)),
+      Old_Uyghur: () => new UnicodeRangeTable(decodeRanges("w7jCZ", true)),
+      Oriya: () => new UnicodeRangeTable(decodeRanges("h4CCCHDBDVCGCBCEDIDBDCICFBCEDR", true)),
+      Osage: () => new UnicodeRangeTable(decodeRanges("wlhCjBFjB", true)),
+      Osmanya: () => new UnicodeRangeTable(decodeRanges("gkhCdDJ", true)),
+      Pahawh_Hmong: () => new UnicodeRangeTable(decodeRanges("g46ClCLJCGCUGS", true)),
+      Palmyrene: () => new UnicodeRangeTable(decodeRanges("gjiCf", true)),
+      Pau_Cin_Hau: () => new UnicodeRangeTable(decodeRanges("g2mC4B", true)),
+      Phags_Pa: () => new UnicodeRangeTable(decodeRanges("giqB3B", true)),
+      Phoenician: () => new UnicodeRangeTable(decodeRanges("goiCbEA", true)),
+      Psalter_Pahlavi: () => new UnicodeRangeTable(decodeRanges("g8iCRIDNG", true)),
+      Rejang: () => new UnicodeRangeTable(decodeRanges("wpqBjBMA", true)),
+      Runic: () => new UnicodeRangeTable(decodeRanges("g1FqCEK", true)),
+      Samaritan: () => new UnicodeRangeTable(decodeRanges("ggCtBDO", true)),
+      Saurashtra: () => new UnicodeRangeTable(decodeRanges("gkqBlCJL", true)),
+      Sharada: () => new UnicodeRangeTable(decodeRanges("gskC-ChsCH", true)),
+      Shavian: () => new UnicodeRangeTable(decodeRanges("wihCvB", true)),
+      Siddham: () => new UnicodeRangeTable(decodeRanges("gslC1BDlB", true)),
+      Sidetic: () => new UnicodeRangeTable(decodeRanges("gqiCZ", true)),
+      SignWriting: () => new UnicodeRangeTable(decodeRanges("gg2DrUQECO", true)),
+      Sinhala: () => new UnicodeRangeTable(decodeRanges("hsDCBCRBEXBCIBCDDBFBEFFBEBCCCBGBHJBDCBt-gCTB", false)),
+      Sogdian: () => new UnicodeRangeTable(decodeRanges("w5jCpB", true)),
+      Sora_Sompeng: () => new UnicodeRangeTable(decodeRanges("wmkCYIJ", true)),
+      Soyombo: () => new UnicodeRangeTable(decodeRanges("wymCyC", true)),
+      Sundanese: () => new UnicodeRangeTable(decodeRanges("g8G-BhIH", true)),
+      Sunuwar: () => new UnicodeRangeTable(decodeRanges("g+mChBPJ", true)),
+      Syloti_Nagri: () => new UnicodeRangeTable(decodeRanges("ggqBsB", true)),
+      Syriac: () => new UnicodeRangeTable(decodeRanges("g4BNC7BDCxIK", true)),
+      Tagalog: () => new UnicodeRangeTable(decodeRanges("g4FVKA", true)),
+      Tagbanwa: () => new UnicodeRangeTable(decodeRanges("g7FMCCCB", true)),
+      Tai_Le: () => new UnicodeRangeTable(decodeRanges("wqGdDE", true)),
+      Tai_Tham: () => new UnicodeRangeTable(decodeRanges("gxG+BCcDKHJHN", true)),
+      Tai_Viet: () => new UnicodeRangeTable(decodeRanges("g0qBiCZE", true)),
+      Tai_Yo: () => new UnicodeRangeTable(decodeRanges("g25DeCVJB", true)),
+      Takri: () => new UnicodeRangeTable(decodeRanges("g0lC5BHJ", true)),
+      Tamil: () => new UnicodeRangeTable(decodeRanges("i8CBBCFBECBCDBEBBCCCBEEBEEBBBELBFEBECBCDBDHHPUBm+kCxBBOAB", false)),
+      Tangsa: () => new UnicodeRangeTable(decodeRanges("wz6CuCCJ", true)),
+      Tangut: () => new UnicodeRangeTable(decodeRanges("g-7CgBgBB+3GBhQeBiDyDB", false)),
+      Telugu: () => new UnicodeRangeTable(decodeRanges("ggDMCCCWCPDICCCDIBCCCBDDDJII", true)),
+      Thaana: () => new UnicodeRangeTable(decodeRanges("g8BxB", true)),
+      Thai: () => new UnicodeRangeTable(decodeRanges("hwD5BGb", true)),
+      Tibetan: () => new UnicodeRangeTable(decodeRanges("g4DnCCjBFmBCjBCOCGFB", true)),
+      Tifinagh: () => new UnicodeRangeTable(decodeRanges("wpL3BIBPA", true)),
+      Tirhuta: () => new UnicodeRangeTable(decodeRanges("gklCnCJJ", true)),
+      Todhri: () => new UnicodeRangeTable(decodeRanges("guhCzB", true)),
+      Tolong_Siki: () => new UnicodeRangeTable(decodeRanges("wtnCrBFJ", true)),
+      Toto: () => new UnicodeRangeTable(decodeRanges("w04De", true)),
+      Tulu_Tigalari: () => new UnicodeRangeTable(decodeRanges("g8kCJBCDDClBBCJBCDDCDBCJBCBBJBB", false)),
+      Ugaritic: () => new UnicodeRangeTable(decodeRanges("g8gCdCA", true)),
+      Unknown: () => new UnicodeRangeTable(decodeRanges("4bBBHDBICCVuMuMnBBBzBBBE4B4BBGBcDBHKBvI9B9BBmDmDBMB8BBByBBBQddBCCMEBjBEBuHJJBDDBXXICCBBBFBBKBBDBBFHBCDBDGGBaaBEEHDBDBBXIIDGDBCCGDBDBBECBCGBFCCBFBSJBEKKEXXIDDGBBLIEBCCBNBFBBNGBIEEJBBDBBXIIDGGBKKBDDBEEBFBEDBDGGBTTBIBDHHBBBEFFBBBDCCDCBDCBECBNDBGCBEFFBCCBEBCNBWEBOEEYRRBKKEFFBFBDEEDBBFBBLGBXEEYLLGBBKEEFGBDEBEFFBLLELBOEE0BEEHDBRBBbEETCBZKKCBBICBCDBHCCJFBLBBELB7BDBekBBDCCGZZCYYBGGCIILBBFfBpClBlBBCBoBlBlBQOOBjBBnGCCBDBCBB6LFFBIICFFBqBqBFBBiBFFBIICFFBQQ6BFFBkCkCBhBhBBBBbFB3CBBHBB+UCB6CGBXIBZIBVLBOEEDLB-CBBLFBLFBbFB6CGBsBEBnCJBgBNNBCBNDBCCBrBBBGKBtBDBbFBMCB-BBBiCeeBMMBEBLFBPBBvBBBNTBuCnFnFBGB9BCBQCB-BEBsBBBMHBsBEB3QBBHBBnBBBHBBJGCgBBB2BQQPBBHUUBEEKmDmDNBBcOOBBBjBNBiBOBtEDB7UVBMUB14BBB-LEBuBCCBDBCBB5BGBDNBZIBI4BI-DhBBb6C6CBKB3GZBxC3C3CBoDoDBDBsB-C-C3CIBxBuzcuzcBBB4BIB9KTB5FHB+GTB9BCBLFB5BHBnCHBNFB1DKBfCBvCMMBCBiB4B4BBHBPBBLBBoDXBdJBHBBHBBHIBIII9BDB-DBBLFBl9KLBYDByBjoIBvLBBrDlBBILBGEBbGGCGDrUfBrBFB0BUUFDBGoEoEBCC-FCBHBBHBBHBBECBIIIBIBGBBNbbUDDQBBPhBB8DEBEDBuBCB5COOBBBCuBBvBhEBeCByBOBdDBlBIBfEBsBEBfmBmBBCBPpBB-EBBLFBlBDBlBDBpBHB1BKBNQQIDDMQQIDDBBB1BLB4JIBXJBJXBHrBrBKkCBHBBCtBtBDCBCBBYpCpCBGBKvBBUDDBDBiBCBcEBclBB5BDBVBBzBDDBDBJEEeBBEDBLGBKGBhCfBoBDBNIB3BCBeBBcEBbGBFLBIvCBqC2BB0BMB0BGBvBHBLFBnBCBeHBDvGBgBrBrBEBBDPBHHBKgBBvBHBrBVBblBBdTBYIBvCDBlBIBlCJBCBBaGBLFB2BTTBGBoBIBhDVVBJBTwBwBB8BBICCFQQMFB8BEBLFBFJJBDDBXXIDDGLLBDDBEEBCCBEBCEBIBBICBGKBLCCBCCnBLLCBBCFFLDDBGBDcB9CGGBcBpCHBLlFB3BBBnBhBBmCKBLFBOSB7BFBLFBVbBcBBQDBY4FB9BjDB0CLBJBBCBBJDDfDDBNNBHBLlCBJBBvBBBMaBpCHB0CMBqCGBL1CBJ3CBjBNBLFBKuBuBPJBeCBhBBBXPPBnCBIDDtBCBCDDKHBLFBHDDmBDDHGBLFBtBDBL1HBaGBSqBqBBBBe0CBCOBzBMB8clDBwDGGBJBlGryCBkDMB3iBJB88DEBoS41GB7Bl2BB6RGBgBLLBCByCLLBEBfBBHJBnCJBLIIWEBUvNB7BlGB8CEBaBBarBBsCDB6BGBS-BBGKBIIB3mHoBBhBgDB0D8vIBFIIDkJkJBNBCcBEBBCNBFHBtMjoCBsDEBOCBKGBLBBJ76DB+HCB1NFBYOBSOBvBBBYIB1D7BB3HJBoBBBjGUBnC5DBVLBVLB4CIBamEB2CoCoCDBBCBBDBBFNNCIIiCFFBJJIddFGGCCBI1K1KBlJlJB-V-VBNBGQQBuiBBgBFBH0GBISSBIIDGGBDB-BgBBCvDBuBCBPBBLDBD-JBgBQB7BEBCvOBrB1GBsBDBC-FBgBXXBGBD-GBIFFDQQmGBBRoBBtCDBLDBDwYBlCrCB+BhGBFccDCCBCCLFFCCCBEBCDBCECEDDCBBCICDCCBFFIKFCLLSEBEGGSzBBDtIBtBDBlDLBQBBQQQmBJBvF3BBeMBtBDBKGBDNBH5EB6eCBSCBOCB7GFBNDBCOBNDB5BHBLFBpBHBfBBNDBDNBKmBB5KHBPBBOCBMCB6BCCBCBRBBNDBLGB0EoDoDBjgBBh3pBfB-oEBBv0FBBypHOBvThtCB-QhvBBs6EEBrpIm8yVBCdBhD-DBxHvw-FB", false)),
+      Vai: () => new UnicodeRangeTable(decodeRanges("gopBrJ", true)),
+      Vithkuqi: () => new UnicodeRangeTable(decodeRanges("wrhCKCOCGCBCKCOCGCB", true)),
+      Wancho: () => new UnicodeRangeTable(decodeRanges("g24D5BGA", true)),
+      Warang_Citi: () => new UnicodeRangeTable(decodeRanges("glmCyCNA", true)),
+      Yezidi: () => new UnicodeRangeTable(decodeRanges("g0jCpBCCDB", true)),
+      Yi: () => new UnicodeRangeTable(decodeRanges("ggoBskBE2B", true)),
+      Zanabazar_Square: () => new UnicodeRangeTable(decodeRanges("gwmCnC", true))
+    })), __publicField(_a3, "FOLD_CATEGORIES", new LazyMap({
+      L: () => new UnicodeRangeTable(decodeRanges("laA", true)),
+      LC: () => new UnicodeRangeTable(decodeRanges("laA", true)),
+      Ll: () => new UnicodeRangeTable(decodeRanges("hCZBmDWBCGBiBuBCEECDOCDuBCBECEBBCCCBCCBBBDDBCBBCCBEBBCBBCECBCCDCCBCCBBBCCCBEEIBBCBBCBBCOCDQCDBBCCCBBBC4BCIBBCBBDCCBCBCGC3HrBrBCEEJHHCCBCCCBCCBPBCIBkBJJCUCGDDCBBDyBBxBgBCK2BCBMCD+CCDlBBq6ClBBCGGzW1CB0kCHHBpBBDCBhK0ECKgDCKHBJFBLHBJHBJFBMGCJHBZHBJHBJHBJEBMEBMDBNEBMEBqJEEBHHxC9zC9zCBuBBxBCCBBBDGCBCBCDDJCBCgDCJCCFuqeuqeCqBCUaCoEMCE8BCLECBICFCCDCCEUCBDBCEBCOCBCBCCCBQCZs5Vs5VBYBmmBnBBpEjBB9EKBCOBCGBCBBr3ByBB+EVB75CfBhsVfBhCYBoyehBB", false)),
+      Lt: () => new UnicodeRangeTable(decodeRanges("kOCCBCCBCClBCCtsHHBJHBJHBMQQwBAB", false)),
+      Lu: () => new UnicodeRangeTable(decodeRanges("hDZB7BqBqBBWBCHBCuBCEECDOCDsBCDECBBBDCCDEEGDDECBDDDCCCDFFDEECDDECCGBBCBBCBBCOCBSCDBBCEECkBCEQCJDDBCCFICBEBCBBCCCBEEBCCBCBCEBDCCBDDIDDCBBEFBGLLBnFnFsBCCEEEBBBvBDBCdBCBBECBCWCBDBCGD1BvBBCgBCK0BCDMCBgDCyBlBBq6CqBBDCB5XFBjkCIBCvHvHERRzD0ECGGGC8CCBHBJFBLHBJHBJFBMGCJHBJNBzBBBNSSBPPBEEpL2B2Bs1CvBBCEEBGCHDDLiDCJCCFNNBkBBCGG0oesBCUaCoEMCE8BCLCCDICFFFCBBDSCMOCFCCDOCb9a9advCBi8UZBumBnBBpEjBB8EKBCOBCGBCBBk4ByBB+DVB75CfBhsVfB8BYBvyehBB", false)),
+      M: () => new UnicodeRangeTable(decodeRanges("5cgBgBlgHAB", false)),
+      Mn: () => new UnicodeRangeTable(decodeRanges("5cgBgBlgHAB", false)),
+      Emoji: () => new UnicodeRangeTable(decodeRanges("8mJA", true)),
+      Extended_Pictographic: () => new UnicodeRangeTable(decodeRanges("8mJA", true)),
+      Lowercase: () => new UnicodeRangeTable(decodeRanges("hCZBmDWBCGBiBuBCEECDOCDuBCBECEBBCCCBCCBBBDDBCBBCCBEBBCBBCECBCCDCCBCCBBBCCCBEEIBBCBBCBBCOCDQCDBBCCCBBBC4BCIBBCBBDCCBCBCGCiJCCEJJHCCBBBCCCBCCBPBCIBkBJJCUCGDDCBBDyBBxBgBCK2BCBMCD+CCDlBBq6ClBBCGGzW1CB0kCHHBpBBDCBhK0ECKgDCKHBJFBLHBJHBJFBMGCJHBZHBJHBJHBJEBMEBMDBNEBMEBqJEEBHHuBPBUzZzZBYBx5BvBBxBCCBBBDGCBCBCDDJCBCgDCJCCFuqeuqeCqBCUaCoEMCE8BCLECBICFCCDCCEUCBDBCEBCOCBCBCCCBQCZs5Vs5VBYBmmBnBBpEjBB9EKBCOBCGBCBBr3ByBB+EVB75CfBhsVfBhCYBoyehBB", false)),
+      Math: () => new UnicodeRangeTable(decodeRanges("ycGDCHHFMMDDDCHHFAB", false)),
+      Uppercase: () => new UnicodeRangeTable(decodeRanges("hDZB7BqBqBBWBCHBCuBCEECDOCDsBCDECBBBDCCDEEGDDECBDDDCCCDFFDEECDDECCGBBCBBCBBCOCBSCDBBCEECkBCEQCJDDBCCFICBEBCBBCCCBEEBCCBCBCEBDCCBDDIDDCBBEFBGLLBnFnFsBCCEEEBBBvBDBCdBCBBECBCWCBDBCGD1BvBBCgBCK0BCDMCBgDCyBlBBq6CqBBDCB5XFBjkCIBCvHvHERRzD0ECGGGC8CCBHBJFBLHBJHBJFBMGCJHBJNBzBBBNSSBPPBEEpLiBiBBOBFsasaBYBn6BvBBCEEBGCHDDLiDCJCCFNNBkBBCGG0oesBCUaCoEMCE8BCLCCDICFFFCBBDSCMOCFCCDOCb9a9advCBi8UZBumBnBBpEjBB8EKBCOBCGBCBBk4ByBB+DVB75CfBhsVfB8BYBvyehBB", false))
+    })), __publicField(_a3, "FOLD_SCRIPT", new LazyMap({
+      Common: () => new UnicodeRangeTable(decodeRanges("8cgBgB", false)),
+      Greek: () => new UnicodeRangeTable(decodeRanges("1FwUwU", false)),
+      Inherited: () => new UnicodeRangeTable(decodeRanges("5cgBgBlgHAB", false))
+    })), _a3);
+    Unicode = (_a4 = class {
+      static isUnsearchable(r) {
+        return r === _a4.RUNE_ERROR || r >= _a4.MIN_HIGH_SURROGATE && r <= _a4.MAX_LOW_SURROGATE;
+      }
+      static is32(ranges, r) {
+        let lo = 0;
+        let hi = ranges.length;
+        while (lo < hi) {
+          const m = lo + Math.floor((hi - lo) / 2);
+          const rlo = ranges.getLo(m);
+          const rhi = ranges.getHi(m);
+          if (rlo <= r && r <= rhi) {
+            const stride = ranges.getStride(m);
+            return (r - rlo) % stride === 0;
+          }
+          if (r < rlo) hi = m;
+          else lo = m + 1;
+        }
+        return false;
+      }
+      static is(ranges, r) {
+        if (r <= _a4.MAX_LATIN1) {
+          for (let i = 0; i < ranges.length; i++) {
+            if (r > ranges.getHi(i)) continue;
+            const rlo = ranges.getLo(i);
+            if (r < rlo) return false;
+            const stride = ranges.getStride(i);
+            return (r - rlo) % stride === 0;
+          }
+          return false;
+        }
+        return ranges.length > 0 && r >= ranges.getLo(0) && _a4.is32(ranges, r);
+      }
+      static isPrint(r) {
+        if (r <= _a4.MAX_LATIN1) return r >= 32 && r < _a4.MAX_ASCII || r >= 161 && r !== 173;
+        return _a4.is(UnicodeTables.Print, r);
+      }
+      static simpleFold(r) {
+        if (UnicodeTables.CASE_ORBIT.has(r)) return UnicodeTables.CASE_ORBIT.get(r);
+        if (r <= _a4.MAX_ASCII) {
+          const l = Codepoint.toLowerCase(r);
+          return l !== r ? l : Codepoint.toUpperCase(r);
+        }
+        return r;
+      }
+      static equalsIgnoreCase(r1, r2) {
+        if (r1 === r2) return true;
+        if (r1 < 0 || r2 < 0) return false;
+        if (r1 <= _a4.MAX_ASCII && r2 <= _a4.MAX_ASCII) {
+          if (65 <= r1 && r1 <= 90) r1 |= 32;
+          if (65 <= r2 && r2 <= 90) r2 |= 32;
+          return r1 === r2;
+        }
+        for (let r = _a4.simpleFold(r1); r !== r1; r = _a4.simpleFold(r)) if (r === r2) return true;
+        return false;
+      }
+    }, __publicField(_a4, "MAX_RUNE", 1114111), __publicField(_a4, "RUNE_ERROR", 65533), __publicField(_a4, "MAX_ASCII", 127), __publicField(_a4, "MAX_LATIN1", 255), __publicField(_a4, "MAX_BMP", 65535), __publicField(_a4, "MIN_FOLD", 65), __publicField(_a4, "MAX_FOLD", 125251), __publicField(_a4, "MIN_HIGH_SURROGATE", 55296), __publicField(_a4, "MAX_HIGH_SURROGATE", 56319), __publicField(_a4, "MIN_LOW_SURROGATE", 56320), __publicField(_a4, "MAX_LOW_SURROGATE", 57343), __publicField(_a4, "MIN_SUPPLEMENTARY_CODE_POINT", 65536), _a4);
+    RE2JSException = class extends Error {
+      /** @param {string} message */
+      constructor(message) {
+        super(message);
+        this.name = "RE2JSException";
+      }
+    };
+    RE2JSSyntaxException = class extends RE2JSException {
+      /**
+      * @param {string} error
+      * @param {string|null} [input=null]
+      */
+      constructor(error, input = null) {
+        let message = `error parsing regexp: ${error}`;
+        if (input) message += `: \`${input}\``;
+        super(message);
+        this.name = "RE2JSSyntaxException";
+        this.message = message;
+        this.error = error;
+        this.input = input;
+      }
+      /**
+      * Retrieves the description of the error.
+      * @returns {string}
+      */
+      getDescription() {
+        return this.error;
+      }
+      /**
+      * Retrieves the erroneous regular-expression pattern.
+      * @returns {string|null}
+      */
+      getPattern() {
+        return this.input;
+      }
+    };
+    RE2JSCompileException = class extends RE2JSException {
+      /** @param {string} message */
+      constructor(message) {
+        super(message);
+        this.name = "RE2JSCompileException";
+      }
+    };
+    RE2JSGroupException = class extends RE2JSException {
+      /** @param {string} message */
+      constructor(message) {
+        super(message);
+        this.name = "RE2JSGroupException";
+      }
+    };
+    RE2JSFlagsException = class extends RE2JSException {
+      /** @param {string} message */
+      constructor(message) {
+        super(message);
+        this.name = "RE2JSFlagsException";
+      }
+    };
+    RE2JSInternalException = class extends RE2JSException {
+      /** @param {string} message */
+      constructor(message) {
+        super(message);
+        this.name = "RE2JSInternalException";
+      }
+    };
+    FAST_PATH_TABLE_SIZE = 256;
+    WORD_RUNE_TABLE = new Uint8Array(FAST_PATH_TABLE_SIZE);
+    for (let i = 0; i < FAST_PATH_TABLE_SIZE; i++) WORD_RUNE_TABLE[i] = 97 <= i && i <= 122 || 65 <= i && i <= 90 || 48 <= i && i <= 57 || i === 95 ? 1 : 0;
+    cachedNativeEncoder = null;
+    cachedNativeDecoder = null;
+    Utils = (_a5 = class {
+      static emptyInts() {
+        return [];
+      }
+      static isString(value) {
+        return typeof value === "string" || Object.prototype.toString.call(value) === "[object String]";
+      }
+      static typeName(value) {
+        if (value === null || typeof value !== "object" && typeof value !== "function") return value === null ? "null" : typeof value;
+        return Object.prototype.toString.call(value).slice(8, -1);
+      }
+      static checkPattern(pattern) {
+        if (!_a5.isString(pattern)) throw new TypeError(`The pattern must be a string, not ${_a5.typeName(pattern)} (RE2JS.translateRegExp() converts a RegExp)`);
+      }
+      static checkInput(input) {
+        if (!_a5.isString(input) && !_a5.isByteArray(input)) throw new TypeError(`The input must be a string or a byte array (Uint8Array or number[]), not ${_a5.typeName(input)}`);
+      }
+      static checkFlags(flags) {
+        const known = PublicFlags.MULTILINE | PublicFlags.DOTALL | PublicFlags.CASE_INSENSITIVE | PublicFlags.DISABLE_UNICODE_GROUPS | PublicFlags.LONGEST_MATCH | PublicFlags.LOOKBEHINDS;
+        if (!Number.isInteger(flags) || (flags & ~known) !== 0) throw new RE2JSFlagsException("Flags should only be a combination of MULTILINE, DOTALL, CASE_INSENSITIVE, DISABLE_UNICODE_GROUPS, LONGEST_MATCH, LOOKBEHINDS");
+      }
+      static isByteArray(input) {
+        return Array.isArray(input) || Object.prototype.toString.call(input) === "[object Uint8Array]";
+      }
+      static isalnum(c) {
+        return Codepoint.CODES["0"] <= c && c <= Codepoint.CODES["9"] || Codepoint.CODES["a"] <= c && c <= Codepoint.CODES["z"] || Codepoint.CODES["A"] <= c && c <= Codepoint.CODES["Z"];
+      }
+      static unhex(c) {
+        if (Codepoint.CODES["0"] <= c && c <= Codepoint.CODES["9"]) return c - Codepoint.CODES["0"];
+        if (Codepoint.CODES["a"] <= c && c <= Codepoint.CODES["f"]) return c - Codepoint.CODES["a"] + 10;
+        if (Codepoint.CODES["A"] <= c && c <= Codepoint.CODES["F"]) return c - Codepoint.CODES["A"] + 10;
+        return -1;
+      }
+      static escapeRune(rune) {
+        let out = "";
+        if (Unicode.isPrint(rune)) {
+          if (_a5.METACHARACTERS.indexOf(String.fromCodePoint(rune)) >= 0) out += "\\";
+          out += String.fromCodePoint(rune);
+        } else switch (rune) {
+          case Codepoint.CODES['"']:
+            out += '\\"';
+            break;
+          case Codepoint.CODES["\\"]:
+            out += "\\\\";
+            break;
+          case Codepoint.CODES["	"]:
+            out += "\\t";
+            break;
+          case Codepoint.CODES["\n"]:
+            out += "\\n";
+            break;
+          case Codepoint.CODES["\r"]:
+            out += "\\r";
+            break;
+          case Codepoint.CODES["\b"]:
+            out += "\\b";
+            break;
+          case Codepoint.CODES["\f"]:
+            out += "\\f";
+            break;
+          default: {
+            let s = rune.toString(16);
+            if (rune < 256) {
+              out += "\\x";
+              if (s.length === 1) out += "0";
+              out += s;
+            } else out += `\\x{${s}}`;
+            break;
+          }
+        }
+        return out;
+      }
+      static stringToRunes(str) {
+        const string = String(str);
+        const runes = [];
+        let i = 0;
+        while (i < string.length) {
+          const cp = string.codePointAt(i);
+          runes.push(cp);
+          i += cp > Unicode.MAX_BMP ? 2 : 1;
+        }
+        return new Int32Array(runes);
+      }
+      static runeToString(r) {
+        return String.fromCodePoint(r);
+      }
+      static isWordRune(r) {
+        return r < FAST_PATH_TABLE_SIZE ? WORD_RUNE_TABLE[r] === 1 : false;
+      }
+      static emptyOpContext(r1, r2) {
+        let op = 0;
+        if (r1 < 0) op |= _a5.EMPTY_BEGIN_TEXT | _a5.EMPTY_BEGIN_LINE;
+        if (r1 === 10) op |= _a5.EMPTY_BEGIN_LINE;
+        if (r2 < 0) op |= _a5.EMPTY_END_TEXT | _a5.EMPTY_END_LINE;
+        if (r2 === 10) op |= _a5.EMPTY_END_LINE;
+        if (_a5.isWordRune(r1) !== _a5.isWordRune(r2)) op |= _a5.EMPTY_WORD_BOUNDARY;
+        else op |= _a5.EMPTY_NO_WORD_BOUNDARY;
+        return op;
+      }
+      /**
+      * Returns a string that quotes all regular expression metacharacters inside the argument text;
+      * the returned string is a regular expression matching the literal text. For example,
+      * {@code quoteMeta("[foo]").equals("\\[foo\\]")}.
+      * @param {string} str
+      * @returns {string}
+      */
+      static quoteMeta(str) {
+        return str.split("").map((s) => {
+          if (_a5.METACHARACTERS.indexOf(s) >= 0) return `\\${s}`;
+          return s;
+        }).join("");
+      }
+      static charCount(codePoint) {
+        return codePoint > Unicode.MAX_BMP ? 2 : 1;
+      }
+      /**
+      * High-speed conversion from TypedArrays to standard JS Arrays.
+      * Bypasses the expensive Symbol.iterator overhead of Array.from()
+      */
+      static toArray(typedArray) {
+        const len = typedArray.length;
+        const res = new Array(len);
+        for (let i = 0; i < len; i++) res[i] = typedArray[i];
+        return res;
+      }
+      static stringToUtf8ByteArray(str) {
+        if (globalThis.TextEncoder) {
+          if (!cachedNativeEncoder) cachedNativeEncoder = new TextEncoder();
+          return cachedNativeEncoder.encode(str);
+        } else {
+          let out = [], p = 0;
+          for (let i = 0; i < str.length; i++) {
+            let c = str.charCodeAt(i);
+            if (c < 128) out[p++] = c;
+            else if (c < 2048) {
+              out[p++] = c >> 6 | 192;
+              out[p++] = c & 63 | 128;
+            } else if ((c & 64512) === Unicode.MIN_HIGH_SURROGATE && i + 1 < str.length && (str.charCodeAt(i + 1) & 64512) === Unicode.MIN_LOW_SURROGATE) {
+              c = Unicode.MIN_SUPPLEMENTARY_CODE_POINT + ((c & 1023) << 10) + (str.charCodeAt(++i) & 1023);
+              out[p++] = c >> 18 | 240;
+              out[p++] = c >> 12 & 63 | 128;
+              out[p++] = c >> 6 & 63 | 128;
+              out[p++] = c & 63 | 128;
+            } else {
+              out[p++] = c >> 12 | 224;
+              out[p++] = c >> 6 & 63 | 128;
+              out[p++] = c & 63 | 128;
+            }
+          }
+          return out;
+        }
+      }
+      static utf8ByteArrayToString(bytes) {
+        if (globalThis.TextDecoder) {
+          if (!cachedNativeDecoder) cachedNativeDecoder = new TextDecoder("utf-8");
+          const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+          return cachedNativeDecoder.decode(view);
+        } else {
+          let out = [], pos = 0, c = 0;
+          while (pos < bytes.length) {
+            let c1 = bytes[pos++];
+            if (c1 < 128) out[c++] = String.fromCharCode(c1);
+            else if (c1 > 191 && c1 < 224) {
+              let c2 = bytes[pos++];
+              out[c++] = String.fromCharCode((c1 & 31) << 6 | c2 & 63);
+            } else if (c1 > 239 && c1 < 365) {
+              let c2 = bytes[pos++];
+              let c3 = bytes[pos++];
+              let c4 = bytes[pos++];
+              let u = ((c1 & 7) << 18 | (c2 & 63) << 12 | (c3 & 63) << 6 | c4 & 63) - Unicode.MIN_SUPPLEMENTARY_CODE_POINT;
+              out[c++] = String.fromCharCode(Unicode.MIN_HIGH_SURROGATE + (u >> 10));
+              out[c++] = String.fromCharCode(Unicode.MIN_LOW_SURROGATE + (u & 1023));
+            } else {
+              let c2 = bytes[pos++];
+              let c3 = bytes[pos++];
+              out[c++] = String.fromCharCode((c1 & 15) << 12 | (c2 & 63) << 6 | c3 & 63);
+            }
+          }
+          return out.join("");
+        }
+      }
+    }, __publicField(_a5, "METACHARACTERS", "\\.+*?()|[]{}^$"), __publicField(_a5, "EMPTY_BEGIN_LINE", 1), __publicField(_a5, "EMPTY_END_LINE", 2), __publicField(_a5, "EMPTY_BEGIN_TEXT", 4), __publicField(_a5, "EMPTY_END_TEXT", 8), __publicField(_a5, "EMPTY_WORD_BOUNDARY", 16), __publicField(_a5, "EMPTY_NO_WORD_BOUNDARY", 32), __publicField(_a5, "EMPTY_ALL", -1), _a5);
+    createEnum = (values = [], initNum = 0) => {
+      const enumObject = /* @__PURE__ */ Object.create(null);
+      for (let i = 0; i < values.length; i++) {
+        const val = values[i];
+        const keyVal = initNum + i;
+        enumObject[val] = keyVal;
+        enumObject[keyVal] = val;
+      }
+      return Object.freeze(enumObject);
+    };
+    MatcherInputBase = (_a6 = class {
+      getEncoding() {
+        throw Error("not implemented");
+      }
+      /** @returns {string} */
+      asCharSequence() {
+        throw Error("not implemented");
+      }
+      /** @returns {Uint8Array|number[]|null} */
+      asBytes() {
+        throw Error("not implemented");
+      }
+      /** @returns {number} */
+      length() {
+        throw Error("not implemented");
+      }
+      /**
+      *
+      * @returns {boolean}
+      */
+      isUTF8Encoding() {
+        return this.getEncoding() === _a6.Encoding.UTF_8;
+      }
+      /**
+      *
+      * @returns {boolean}
+      */
+      isUTF16Encoding() {
+        return this.getEncoding() === _a6.Encoding.UTF_16;
+      }
+    }, __publicField(_a6, "Encoding", createEnum(["UTF_16", "UTF_8"])), _a6);
+    Utf8MatcherInput = class extends MatcherInputBase {
+      /** @param {Uint8Array|number[]|null} bytes */
+      constructor(bytes = null) {
+        super();
+        this.bytes = bytes;
+      }
+      getEncoding() {
+        return MatcherInputBase.Encoding.UTF_8;
+      }
+      /**
+      *
+      * @returns {string}
+      */
+      asCharSequence() {
+        return Utils.utf8ByteArrayToString(this.bytes);
+      }
+      /**
+      *
+      * @returns {Uint8Array|number[]|null}
+      */
+      asBytes() {
+        return this.bytes;
+      }
+      /**
+      *
+      * @returns {number}
+      */
+      length() {
+        return this.bytes.length;
+      }
+    };
+    Utf16MatcherInput = class extends MatcherInputBase {
+      /** @param {string|null} charSequence */
+      constructor(charSequence = null) {
+        super();
+        this.charSequence = charSequence;
+      }
+      getEncoding() {
+        return MatcherInputBase.Encoding.UTF_16;
+      }
+      /**
+      *
+      * @returns {string}
+      */
+      asCharSequence() {
+        return this.charSequence;
+      }
+      /**
+      *
+      * @returns {number[]}
+      */
+      asBytes() {
+        return Utils.stringToUtf8ByteArray(this.charSequence.toString());
+      }
+      /**
+      *
+      * @returns {number}
+      */
+      length() {
+        return this.charSequence.length;
+      }
+    };
+    MatcherInput = class {
+      /**
+      * Return the MatcherInput for UTF_16 encoding.
+      * @returns {Utf16MatcherInput}
+      */
+      static utf16(charSequence) {
+        Utils.checkInput(charSequence);
+        return new Utf16MatcherInput(charSequence);
+      }
+      /**
+      * Return the MatcherInput for UTF_8 encoding.
+      * @returns {Utf8MatcherInput}
+      */
+      static utf8(input) {
+        if (Utils.isByteArray(input)) return new Utf8MatcherInput(input);
+        return new Utf8MatcherInput(Utils.stringToUtf8ByteArray(input));
+      }
+    };
+    MachineInputBase = class {
+      static EOF() {
+        return -8;
+      }
+      constructor() {
+        this.start = 0;
+        this.end = 0;
+      }
+      canCheckPrefix() {
+        return true;
+      }
+      endPos() {
+        return this.end - this.start;
+      }
+      hasString() {
+        return false;
+      }
+      hasAnyString() {
+        return false;
+      }
+      prefixLength() {
+        return 0;
+      }
+    };
+    MachineUTF8Input = (_a7 = class extends MachineInputBase {
+      constructor(bytes, start2 = 0, end = bytes.length) {
+        super();
+        this.bytes = bytes;
+        this.start = start2;
+        this.end = end;
+      }
+      hasString(prefilter, pos) {
+        const target = prefilter.bytes;
+        if (target.length === 0) return true;
+        const idx = this.indexOf(this.bytes, target, this.start + pos);
+        return idx !== -1 && idx <= this.end - target.length;
+      }
+      hasAnyString(prefilter, pos) {
+        return prefilter.automaton8().searchUTF8(this.bytes, this.start + pos, this.end);
+      }
+      step(pos) {
+        pos += this.start;
+        if (pos >= this.end) return MachineInputBase.EOF();
+        const c = this.bytes[pos] & 255;
+        if (c < 128) return c << 3 | 1;
+        let size;
+        let rune;
+        let lo = 128;
+        let hi = 191;
+        if (c >= 194 && c <= 223) {
+          size = 2;
+          rune = c & 31;
+        } else if (c >= 224 && c <= 239) {
+          size = 3;
+          rune = c & 15;
+          if (c === 224) lo = 160;
+          else if (c === 237) hi = 159;
+        } else if (c >= 240 && c <= 244) {
+          size = 4;
+          rune = c & 7;
+          if (c === 240) lo = 144;
+          else if (c === 244) hi = 143;
+        } else return _a7.RUNE_ERROR_STEP;
+        if (pos + size > this.end) return _a7.RUNE_ERROR_STEP;
+        const c1 = this.bytes[pos + 1] & 255;
+        if (c1 < lo || c1 > hi) return _a7.RUNE_ERROR_STEP;
+        rune = rune << 6 | c1 & 63;
+        if (size > 2) {
+          const c2 = this.bytes[pos + 2] & 255;
+          if ((c2 & 192) !== 128) return _a7.RUNE_ERROR_STEP;
+          rune = rune << 6 | c2 & 63;
+          if (size > 3) {
+            const c3 = this.bytes[pos + 3] & 255;
+            if ((c3 & 192) !== 128) return _a7.RUNE_ERROR_STEP;
+            rune = rune << 6 | c3 & 63;
+          }
+        }
+        return rune << 3 | size;
+      }
+      index(re2, pos) {
+        pos += this.start;
+        const i = this.indexOf(this.bytes, re2.prefixUTF8, pos);
+        return i < 0 ? i : i - pos;
+      }
+      context(pos) {
+        pos += this.start;
+        let r1 = -1;
+        if (pos > this.start && pos <= this.end) {
+          let start2 = pos - 1;
+          r1 = this.bytes[start2--];
+          if (r1 >= 128) {
+            let lim = pos - 4;
+            if (lim < this.start) lim = this.start;
+            while (start2 >= lim && (this.bytes[start2] & 192) === 128) start2--;
+            if (start2 < this.start) start2 = this.start;
+            const r = this.step(start2 - this.start);
+            r1 = start2 + (r & 7) === pos ? r >> 3 : Unicode.RUNE_ERROR;
+          }
+        }
+        const r2 = pos < this.end ? this.step(pos - this.start) >> 3 : -1;
+        return Utils.emptyOpContext(r1, r2);
+      }
+      indexOf(source, target, fromIndex = 0) {
+        let targetLength = target.length;
+        if (targetLength === 0) return fromIndex <= this.end ? fromIndex : -1;
+        const firstByte = target[0];
+        let limit = this.end - targetLength;
+        const hasNativeIndexOf = typeof source.indexOf === "function";
+        let i = fromIndex;
+        while (i <= limit) {
+          if (hasNativeIndexOf) {
+            i = source.indexOf(firstByte, i);
+            if (i === -1 || i > limit) return -1;
+          } else {
+            while (i <= limit && source[i] !== firstByte) i++;
+            if (i > limit) return -1;
+          }
+          let match = true;
+          for (let j = 1; j < targetLength; j++) if (source[i + j] !== target[j]) {
+            match = false;
+            break;
+          }
+          if (match) return i;
+          i++;
+        }
+        return -1;
+      }
+      prefixLength(re2) {
+        return re2.prefixUTF8.length;
+      }
+    }, __publicField(_a7, "RUNE_ERROR_STEP", Unicode.RUNE_ERROR << 3 | 1), _a7);
+    MachineUTF16Input = class extends MachineInputBase {
+      constructor(charSequence, start2 = 0, end = charSequence.length) {
+        super();
+        this.charSequence = charSequence;
+        this.start = start2;
+        this.end = end;
+      }
+      hasString(prefilter, pos) {
+        const idx = this.charSequence.indexOf(prefilter.str, this.start + pos);
+        return idx !== -1 && idx <= this.end - prefilter.str.length;
+      }
+      hasAnyString(prefilter, pos) {
+        return prefilter.automaton16().searchUTF16(this.charSequence, this.start + pos, this.end);
+      }
+      step(pos) {
+        pos += this.start;
+        if (pos >= this.end) return MachineInputBase.EOF();
+        const c1 = this.charSequence.charCodeAt(pos);
+        if (c1 < Unicode.MIN_HIGH_SURROGATE || c1 > Unicode.MAX_HIGH_SURROGATE || pos + 1 >= this.end) return c1 << 3 | 1;
+        const c2 = this.charSequence.charCodeAt(pos + 1);
+        if (c2 >= Unicode.MIN_LOW_SURROGATE && c2 <= Unicode.MAX_LOW_SURROGATE) return (c1 - Unicode.MIN_HIGH_SURROGATE) * 1024 + (c2 - Unicode.MIN_LOW_SURROGATE) + Unicode.MIN_SUPPLEMENTARY_CODE_POINT << 3 | 2;
+        return c1 << 3 | 1;
+      }
+      index(re2, pos) {
+        pos += this.start;
+        const i = this.charSequence.indexOf(re2.prefix, pos);
+        if (i < 0 || i > this.end - re2.prefix.length) return -1;
+        return i - pos;
+      }
+      context(pos) {
+        pos += this.start;
+        const r1 = pos > this.start && pos <= this.end ? this.charSequence.charCodeAt(pos - 1) : -1;
+        const r2 = pos < this.end ? this.charSequence.charCodeAt(pos) : -1;
+        return Utils.emptyOpContext(r1, r2);
+      }
+      prefixLength(re2) {
+        return re2.prefix.length;
+      }
+    };
+    MachineInput = class {
+      static fromUTF8(bytes, start2 = 0, end = bytes.length) {
+        return new MachineUTF8Input(bytes, start2, end);
+      }
+      static fromUTF16(charSequence, start2 = 0, end = void 0) {
+        Utils.checkInput(charSequence);
+        return new MachineUTF16Input(charSequence, start2, end ?? charSequence.length);
+      }
+    };
+    Matcher = (_a8 = class {
+      /**
+      * Quotes '\' and '$' in {@code s}, so that the returned string could be used in
+      * {@link #appendReplacement} as a literal replacement of {@code s}.
+      *
+      * @param {string} str the string to be quoted
+      * @param {boolean} [javaMode=false] whether the replacement will be used in javaMode
+      * @returns {string} the quoted string
+      */
+      static quoteReplacement(str, javaMode = false) {
+        if (javaMode) {
+          if (str.indexOf("\\") < 0 && str.indexOf("$") < 0) return str;
+          return str.split("").map((s) => {
+            const c = s.codePointAt(0);
+            if (c === Codepoint.CODES["\\"] || c === Codepoint.CODES["$"]) return `\\${s}`;
+            return s;
+          }).join("");
+        }
+        if (str.indexOf("$") < 0) return str;
+        return str.split("").map((s) => {
+          if (s.codePointAt(0) === Codepoint.CODES["$"]) return "$$";
+          return s;
+        }).join("");
+      }
+      /**
+      *
+      * @param {import('./index.js').RE2JS} pattern
+      * @param {string|number[]|Uint8Array|MatcherInputBase} input
+      */
+      constructor(pattern, input) {
+        if (pattern === null) throw new Error("pattern is null");
+        this.patternInput = pattern;
+        const re2 = this.patternInput.re2();
+        this.patternGroupCount = re2.numberOfCapturingGroups();
+        this.groups = [];
+        this.namedGroups = re2.namedGroups;
+        this.hasNamedGroups = Object.keys(this.namedGroups).length > 0;
+        this.numberOfInstructions = re2.numberOfInstructions();
+        this.lookbehindState = null;
+        if (input instanceof MatcherInputBase) this.resetMatcherInput(input);
+        else if (Utils.isByteArray(input)) this.resetMatcherInput(MatcherInput.utf8(input));
+        else this.resetMatcherInput(MatcherInput.utf16(input));
+      }
+      /**
+      * Returns the {@code RE2JS} associated with this {@code Matcher}.
+      * @returns {import('./index.js').RE2JS}
+      */
+      pattern() {
+        return this.patternInput;
+      }
+      /**
+      * Resets the {@code Matcher}, rewinding input and discarding any match information.
+      *
+      * @returns {Matcher} the {@code Matcher} itself, for chained method calls
+      */
+      reset() {
+        this.matcherInputLength = this.matcherInput.length();
+        this.appendPos = 0;
+        this.hasMatch = false;
+        this.hasGroups = false;
+        this.anchorFlag = 0;
+        return this;
+      }
+      /**
+      * Resets the {@code Matcher} and changes the input.
+      * @param {string|number[]|Uint8Array|MatcherInputBase} input
+      * @returns {Matcher} the {@code Matcher} itself, for chained method calls
+      */
+      resetMatcherInput(input) {
+        if (input === null) throw new Error("input is null");
+        if (!(input instanceof MatcherInputBase)) {
+          if (Utils.isByteArray(input)) input = MatcherInput.utf8(input);
+          else input = MatcherInput.utf16(input);
+        }
+        this.matcherInput = input;
+        if (this.lookbehindState !== null) this.lookbehindState.reset();
+        else this.lookbehindState = this.patternInput.re2().createLookbehindState();
+        this.reset();
+        return this;
+      }
+      /**
+      * Returns the start of the named group of the most recent match, or -1 if the group was not
+      * matched.
+      * @param {string|number} [group=0]
+      * @returns {number}
+      */
+      start(group = 0) {
+        if (typeof group === "string") {
+          const groupInt = this.namedGroups[group];
+          if (!Number.isFinite(groupInt)) throw new RE2JSGroupException(`group '${group}' not found`);
+          group = groupInt;
+        }
+        this.loadGroup(group);
+        return this.groups[2 * group];
+      }
+      /**
+      * Returns the end of the named group of the most recent match, or -1 if the group was not
+      * matched.
+      * @param {string|number} [group=0]
+      * @returns {number}
+      */
+      end(group = 0) {
+        if (typeof group === "string") {
+          const groupInt = this.namedGroups[group];
+          if (!Number.isFinite(groupInt)) throw new RE2JSGroupException(`group '${group}' not found`);
+          group = groupInt;
+        }
+        this.loadGroup(group);
+        return this.groups[2 * group + 1];
+      }
+      /**
+      * Returns the program size of this pattern.
+      *
+      * <p>
+      * Similar to the C++ implementation, the program size is a very approximate measure of a regexp's
+      * "cost". Larger numbers are more expensive than smaller numbers.
+      * </p>
+      *
+      * @returns {number} the program size of this pattern
+      */
+      programSize() {
+        return this.numberOfInstructions;
+      }
+      /**
+      * Returns the named group of the most recent match, or {@code null} if the group was not matched.
+      * @param {string|number} [group=0]
+      * @returns {string|null}
+      */
+      group(group = 0) {
+        if (typeof group === "string") {
+          const groupInt = this.namedGroups[group];
+          if (!Number.isFinite(groupInt)) throw new RE2JSGroupException(`group '${group}' not found`);
+          group = groupInt;
+        }
+        const start2 = this.start(group);
+        const end = this.end(group);
+        if (start2 < 0 && end < 0) return null;
+        return this.substring(start2, end);
+      }
+      /**
+      * Returns a dictionary map of all named capturing groups and their matched values.
+      * If a group was not matched, its value will be `null`.
+      * @returns {Record<string, string|null>}
+      */
+      getNamedGroups() {
+        if (!this.hasMatch) throw new RE2JSGroupException("perhaps no match attempted");
+        const result = /* @__PURE__ */ Object.create(null);
+        for (const name of Object.keys(this.namedGroups)) result[name] = this.group(name);
+        return result;
+      }
+      /**
+      * Returns the number of subgroups in this pattern.
+      *
+      * @returns {number} the number of subgroups; the overall match (group 0) does not count
+      */
+      groupCount() {
+        return this.patternGroupCount;
+      }
+      /**
+      * Helper: finds subgroup information if needed for group.
+      * @param {number} group
+      * @private
+      */
+      loadGroup(group) {
+        if (!Number.isInteger(group) || group < 0 || group > this.patternGroupCount) throw new RE2JSGroupException(`Group index out of bounds: ${group}`);
+        if (!this.hasMatch) throw new RE2JSGroupException("perhaps no match attempted");
+        if (group === 0 || this.hasGroups) return;
+        const end = this.matcherInputLength;
+        const res = this.patternInput.re2().matchMachineInput(this.matcherInput, this.groups[0], end, this.anchorFlag, 1 + this.patternGroupCount, this.lookbehindState);
+        if (!res[0]) throw new RE2JSGroupException("inconsistency in matching group data");
+        this.groups = res[1];
+        this.hasGroups = true;
+      }
+      /**
+      * Matches the entire input against the pattern (anchored start and end). If there is a match,
+      * {@code matches} sets the match state to describe it.
+      *
+      * @returns {boolean} true if the entire input matches the pattern
+      */
+      matches() {
+        return this.genMatch(0, RE2Flags.ANCHOR_BOTH);
+      }
+      /**
+      * Matches the beginning of input against the pattern (anchored start). If there is a match,
+      * {@code lookingAt} sets the match state to describe it.
+      *
+      * @returns {boolean} true if the beginning of the input matches the pattern
+      */
+      lookingAt() {
+        return this.genMatch(0, RE2Flags.ANCHOR_START);
+      }
+      /**
+      * Matches the input against the pattern (unanchored), starting at a specified position. If there
+      * is a match, {@code find} sets the match state to describe it.
+      *
+      * @param {number|null} [start=null] the input position where the search begins
+      * @returns {boolean} if it finds a match
+      * @throws IndexOutOfBoundsException if start is not a valid input position
+      */
+      find(start2 = null) {
+        if (start2 !== null) {
+          if (!Number.isInteger(start2) || start2 < 0 || start2 > this.matcherInputLength) throw new RE2JSGroupException(`start index out of bounds: ${start2}`);
+          this.reset();
+          return this.genMatch(start2, 0);
+        }
+        start2 = 0;
+        if (this.hasMatch) {
+          start2 = this.groups[1];
+          if (this.groups[0] === this.groups[1]) {
+            const r = (this.matcherInput.isUTF16Encoding() ? MachineInput.fromUTF16(this.matcherInput.asCharSequence(), 0, this.matcherInputLength) : MachineInput.fromUTF8(this.matcherInput.asBytes(), 0, this.matcherInputLength)).step(start2);
+            if (r < 0) start2++;
+            else start2 += r & 7;
+          }
+        }
+        return this.genMatch(start2, RE2Flags.UNANCHORED);
+      }
+      /**
+      * Helper: does match starting at start, with RE2 anchor flag.
+      * @param {number} startByte
+      * @param {number} anchor
+      * @returns {boolean}
+      * @private
+      */
+      genMatch(startByte, anchor) {
+        const res = this.patternInput.re2().matchMachineInput(this.matcherInput, startByte, this.matcherInputLength, anchor, 1, this.lookbehindState);
+        if (!res[0]) {
+          this.hasMatch = false;
+          return false;
+        }
+        this.groups = res[1];
+        this.hasMatch = true;
+        this.hasGroups = this.patternGroupCount === 0;
+        this.anchorFlag = anchor;
+        return true;
+      }
+      /**
+      * Helper: return substring for [start, end).
+      * @param {number} start
+      * @param {number} end
+      * @returns {string}
+      */
+      substring(start2, end) {
+        if (this.matcherInput.isUTF8Encoding()) return Utils.utf8ByteArrayToString(this.matcherInput.asBytes().slice(start2, end));
+        return this.matcherInput.asCharSequence().substring(start2, end).toString();
+      }
+      /**
+      * Helper for Pattern: return input length.
+      * @returns {number}
+      */
+      inputLength() {
+        return this.matcherInputLength;
+      }
+      /**
+      * Appends to result two strings: the text from the append position up to the beginning of the
+      * most recent match, and then the replacement with submatch groups substituted for references to
+      * them. It advances the append position to where the most recent match ended.
+      *
+      * By default the replacement is expanded as by String.prototype.replace (see
+      * appendReplacementInternalJs). In Java mode it follows re2j / java.util.regex: $n takes as
+      * many digits as still form a valid group number, ${name} is a named group, and a backslash
+      * escapes the next character (so "\\$" in a JS string literal inserts a literal $).
+      *
+      * @param {string} replacement the replacement string
+      * @param {boolean} [javaMode=false] activate java mode (different behaviour for capture groups and special characters)
+      * @returns {string}
+      * @throws IllegalStateException if there was no most recent match
+      * @throws IndexOutOfBoundsException in Java mode, if replacement refers to an invalid group
+      * @private
+      */
+      appendReplacement(replacement, javaMode = false) {
+        let res = "";
+        const s = this.start();
+        const e = this.end();
+        if (this.appendPos < s) res += this.substring(this.appendPos, s);
+        this.appendPos = e;
+        res += javaMode ? this.appendReplacementInternalJava(replacement) : this.appendReplacementInternalJs(replacement);
+        return res;
+      }
+      /**
+      * @param {string} replacement - the replacement string
+      * @returns {string}
+      * @private
+      */
+      appendReplacementInternalJava(replacement) {
+        let res = "";
+        let last = 0;
+        const m = replacement.length;
+        let i = 0;
+        while (i < m) {
+          const cCode = replacement.codePointAt(i);
+          if (cCode === Codepoint.CODES["\\"]) {
+            if (last < i) res += replacement.substring(last, i);
+            i++;
+            if (i >= m) throw new RE2JSGroupException("character to be escaped is missing");
+            last = i;
+            i++;
+            continue;
+          }
+          if (cCode === Codepoint.CODES["$"]) {
+            if (last < i) res += replacement.substring(last, i);
+            if (i + 1 >= m) throw new RE2JSGroupException("Illegal group reference: group index is missing");
+            const nextCode = replacement.codePointAt(i + 1);
+            if (Codepoint.CODES["0"] <= nextCode && nextCode <= Codepoint.CODES["9"]) {
+              let n = nextCode - Codepoint.CODES["0"];
+              let j = i + 2;
+              for (; j < m; j++) {
+                const digit = replacement.codePointAt(j);
+                if (digit < Codepoint.CODES["0"] || digit > Codepoint.CODES["9"] || n * 10 + digit - Codepoint.CODES["0"] > this.patternGroupCount) break;
+                n = n * 10 + digit - Codepoint.CODES["0"];
+              }
+              if (n > this.patternGroupCount) throw new RE2JSGroupException(`n > number of groups: ${n}`);
+              const group = this.group(n);
+              if (group !== null) res += group;
+              i = j;
+              last = i;
+            } else if (nextCode === Codepoint.CODES["{"]) {
+              let j = i + 2;
+              while (j < m && replacement.codePointAt(j) !== Codepoint.CODES["}"]) j++;
+              if (j >= m) throw new RE2JSGroupException("named capture group is missing trailing '}'");
+              const groupName = replacement.substring(i + 2, j);
+              const groupVal = this.group(groupName);
+              if (groupVal !== null) res += groupVal;
+              i = j + 1;
+              last = i;
+            } else throw new RE2JSGroupException("Illegal group reference");
+            continue;
+          }
+          i++;
+        }
+        if (last < m) res += replacement.substring(last, m);
+        return res;
+      }
+      /**
+      * Expands |replacement| for the current match by the rules of String.prototype.replace
+      * (ECMAScript GetSubstitution): $$ is "$", $& the match, $` the text before it, $' the text
+      * after it, $n and $nn a group (two digits only when they form a valid group number, so with
+      * one group "$10" is group 1 then "0"; an unmatched group is empty), and $<name> a named group
+      * (empty when no such group), only when the pattern has named groups. Anything else, such as
+      * "$0" or "$<" without a closing ">", is kept as is.
+      * @param {string} replacement - the replacement string
+      * @returns {string}
+      * @private
+      */
+      appendReplacementInternalJs(replacement) {
+        const isDigit = (c) => c >= 48 && c <= 57;
+        const groupCount = this.patternGroupCount;
+        let res = "";
+        let i = 0;
+        while (i < replacement.length) {
+          const dollar = replacement.indexOf("$", i);
+          if (dollar < 0) break;
+          res += replacement.substring(i, dollar);
+          i = dollar;
+          const c = replacement.charCodeAt(i + 1);
+          if (c === Codepoint.CODES["$"]) {
+            res += "$";
+            i += 2;
+          } else if (c === Codepoint.CODES["&"]) {
+            res += this.group(0);
+            i += 2;
+          } else if (c === Codepoint.CODES["`"]) {
+            res += this.substring(0, this.start(0));
+            i += 2;
+          } else if (c === Codepoint.CODES["'"]) {
+            res += this.substring(this.end(0), this.matcherInputLength);
+            i += 2;
+          } else if (isDigit(c)) {
+            let digits = 1;
+            let index = c - 48;
+            const c2 = replacement.charCodeAt(i + 2);
+            if (isDigit(c2) && index * 10 + c2 - 48 <= groupCount) {
+              digits = 2;
+              index = index * 10 + c2 - 48;
+            }
+            if (index >= 1 && index <= groupCount) {
+              const group = this.group(index);
+              if (group !== null) res += group;
+            } else res += replacement.substring(i, i + 1 + digits);
+            i += 1 + digits;
+          } else if (c === Codepoint.CODES["<"] && this.hasNamedGroups) {
+            const gt = replacement.indexOf(">", i + 2);
+            if (gt < 0) {
+              res += "$<";
+              i += 2;
+            } else {
+              const name = replacement.substring(i + 2, gt);
+              if (Object.hasOwn(this.namedGroups, name)) {
+                const group = this.group(name);
+                if (group !== null) res += group;
+              }
+              i = gt + 1;
+            }
+          } else {
+            res += "$";
+            i += 1;
+          }
+        }
+        return res + replacement.substring(i);
+      }
+      /**
+      * Return the substring of the input from the append position to the end of the
+      * input.
+      * @returns {string}
+      */
+      appendTail() {
+        return this.substring(this.appendPos, this.matcherInputLength);
+      }
+      /**
+      * Returns the input with all matches replaced by {@code replacement}, interpreted as for
+      * {@code appendReplacement}.
+      *
+      * @param {string|((...args: any[]) => string)} replacement - the replacement string or a replacer function
+      * @param {boolean} [javaMode=false] - activate java mode (different behaviour for capture groups and special characters)
+      * @returns {string} the input string with the matches replaced
+      * @throws IndexOutOfBoundsException if replacement refers to an invalid group and javaMode is true
+      */
+      replaceAll(replacement, javaMode = false) {
+        return this.replace(replacement, true, javaMode);
+      }
+      /**
+      * Returns the input with the first match replaced by {@code replacement}, interpreted as for
+      * {@code appendReplacement}.
+      *
+      * @param {string|((...args: any[]) => string)} replacement - the replacement string or a replacer function
+      * @param {boolean} [javaMode=false] - activate java mode (different behaviour for capture groups and special characters)
+      * @returns {string} the input string with the first match replaced
+      * @throws IndexOutOfBoundsException if replacement refers to an invalid group and javaMode is true
+      */
+      replaceFirst(replacement, javaMode = false) {
+        return this.replace(replacement, false, javaMode);
+      }
+      /**
+      * Helper: replaceAll/replaceFirst hybrid.
+      * @param {string|((...args: any[]) => string)} replacement - the replacement string or a replacer function
+      * @param {boolean} [all=true] - replace all matches
+      * @param {boolean} [javaMode=false] - activate java mode (different behaviour for capture groups and special characters)
+      * @returns {string}
+      * @private
+      */
+      replace(replacement, all = true, javaMode = false) {
+        let res = "";
+        this.reset();
+        const isFunc = typeof replacement === "function";
+        let originalInput = null;
+        if (isFunc) {
+          if (this.groupCount() >= _a8.MAX_REPLACER_ARGS) throw new RE2JSGroupException("Too many capture groups to safely invoke replacer function");
+          originalInput = this.matcherInput.isUTF8Encoding() ? this.matcherInput.asBytes() : this.matcherInput.asCharSequence();
+        }
+        while (this.find()) {
+          res += isFunc ? this.appendReplacementFunc(replacement, originalInput) : this.appendReplacement(replacement, javaMode);
+          if (!all) break;
+        }
+        res += this.appendTail();
+        return res;
+      }
+      /**
+      * Evaluates a replacer function for the current match and appends the result,
+      * along with any un-matched preceding text, advancing the append position.
+      * @param {Function} replacer - the replacer function
+      * @param {string|Uint8Array|number[]} originalInput - the cached original input reference
+      * @returns {string} the evaluated string to append
+      * @private
+      */
+      appendReplacementFunc(replacer, originalInput) {
+        let res = "";
+        const s = this.start();
+        const e = this.end();
+        if (this.appendPos < s) res += this.substring(this.appendPos, s);
+        this.appendPos = e;
+        const args = this.matchArray();
+        args.push(s, originalInput);
+        if (this.hasNamedGroups) args.push(this.namedGroupsObject());
+        res += String(replacer(...args));
+        return res;
+      }
+      /**
+      * The match and its groups, as the elements of a JS RegExpExecArray: undefined for a group that
+      * did not take part in the match. Used by exec(), matchAll() and replacer functions.
+      * @returns {Array<string|undefined>}
+      * @private
+      */
+      matchArray() {
+        const result = [this.group(0)];
+        for (let i = 1; i <= this.patternGroupCount; i++) {
+          const group = this.group(i);
+          result.push(group === null ? void 0 : group);
+        }
+        return result;
+      }
+      /**
+      * The named groups, as the groups property of a JS RegExpExecArray: an object without a
+      * prototype mapping each name to its group (undefined when it did not take part in the match),
+      * or undefined when the pattern has no named groups.
+      * @returns {Record<string, string|undefined>|undefined}
+      * @private
+      */
+      namedGroupsObject() {
+        if (!this.hasNamedGroups) return;
+        const result = this.getNamedGroups();
+        for (const name in result) if (result[name] === null) result[name] = void 0;
+        return result;
+      }
+    }, /**
+    * V8 and WebKit have historical hard limits on the number of arguments
+    * that can be passed to a function. We cap replacer arguments to prevent
+    * Call Stack Overflow (DoS) vulnerabilities on massive ASTs.
+    */
+    __publicField(_a8, "MAX_REPLACER_ARGS", 65535), _a8);
+    Inst = (_a9 = class {
+      static isRuneOp(op) {
+        return _a9.RUNE <= op && op <= _a9.RUNE_ANY_NOT_NL;
+      }
+      static escapeRunes(runes) {
+        let out = '"';
+        for (let rune of runes) out += Utils.escapeRune(rune);
+        out += '"';
+        return out;
+      }
+      constructor(op) {
+        this.op = op;
+        this.out = 0;
+        this.arg = 0;
+        this.runes = /* @__PURE__ */ new Int32Array(0);
+        this.next = null;
+      }
+      matchRune(r) {
+        if (this.runes.length === 1) {
+          const r0 = this.runes[0];
+          if ((this.arg & RE2Flags.FOLD_CASE) !== 0) return Unicode.equalsIgnoreCase(r0, r);
+          return r === r0;
+        }
+        const len = this.runes.length;
+        if (len === 0) return false;
+        if (len === 2 || len === 4 || len === 6 || len === 8) {
+          for (let j = 0; j < len; j += 2) {
+            if (r < this.runes[j]) return false;
+            if (r <= this.runes[j + 1]) return true;
+          }
+          return false;
+        }
+        let base2 = 0;
+        let n = len >> 1;
+        while (n > 1) {
+          const half = n >> 1;
+          base2 += this.runes[base2 + half << 1] <= r ? half : 0;
+          n -= half;
+        }
+        base2 += this.runes[base2 << 1] <= r ? 1 : 0;
+        const m = base2 - 1;
+        return m >= 0 && r <= this.runes[m << 1 | 1];
+      }
+      matchRunePos(r) {
+        if (this.runes.length === 1) {
+          const r0 = this.runes[0];
+          if ((this.arg & RE2Flags.FOLD_CASE) !== 0) return Unicode.equalsIgnoreCase(r0, r) ? 0 : -1;
+          return r === r0 ? 0 : -1;
+        }
+        const len = this.runes.length;
+        if (len === 0) return -1;
+        if (len === 2 || len === 4 || len === 6 || len === 8) {
+          for (let j = 0; j < len; j += 2) {
+            if (r < this.runes[j]) return -1;
+            if (r <= this.runes[j + 1]) return Math.floor(j / 2);
+          }
+          return -1;
+        }
+        let base2 = 0;
+        let n = len >> 1;
+        while (n > 1) {
+          const half = n >> 1;
+          base2 += this.runes[base2 + half << 1] <= r ? half : 0;
+          n -= half;
+        }
+        base2 += this.runes[base2 << 1] <= r ? 1 : 0;
+        const m = base2 - 1;
+        return m >= 0 && r <= this.runes[m << 1 | 1] ? m : -1;
+      }
+      /**
+      *
+      * @returns {string}
+      */
+      toString() {
+        switch (this.op) {
+          case _a9.ALT:
+            return `alt -> ${this.out}, ${this.arg}`;
+          case _a9.ALT_MATCH:
+            return `altmatch -> ${this.out}, ${this.arg}`;
+          case _a9.CAPTURE:
+            return `cap ${this.arg} -> ${this.out}`;
+          case _a9.EMPTY_WIDTH:
+            return `empty ${this.arg} -> ${this.out}`;
+          case _a9.MATCH:
+            return `match${this.arg !== 0 ? ` ${this.arg}` : ""}`;
+          case _a9.FAIL:
+            return "fail";
+          case _a9.NOP:
+            return `nop -> ${this.out}`;
+          case _a9.LB_WRITE:
+            return `lbwrite ${this.arg} -> ${this.out}`;
+          case _a9.LB_CHECK:
+            return `lbcheck ${this.arg} -> ${this.out}`;
+          case _a9.RUNE:
+            if (this.runes === null) return "rune <null>";
+            return [
+              "rune ",
+              _a9.escapeRunes(this.runes),
+              (this.arg & RE2Flags.FOLD_CASE) !== 0 ? "/i" : "",
+              " -> ",
+              this.out
+            ].join("");
+          case _a9.RUNE1:
+            return `rune1 ${_a9.escapeRunes(this.runes)} -> ${this.out}`;
+          case _a9.RUNE_ANY:
+            return `any -> ${this.out}`;
+          case _a9.RUNE_ANY_NOT_NL:
+            return `anynotnl -> ${this.out}`;
+          default:
+            throw new Error("unhandled case in Inst.toString");
+        }
+      }
+    }, __publicField(_a9, "ALT", 1), __publicField(_a9, "ALT_MATCH", 2), __publicField(_a9, "CAPTURE", 3), __publicField(_a9, "EMPTY_WIDTH", 4), __publicField(_a9, "FAIL", 5), __publicField(_a9, "MATCH", 6), __publicField(_a9, "NOP", 7), __publicField(_a9, "RUNE", 8), __publicField(_a9, "RUNE1", 9), __publicField(_a9, "RUNE_ANY", 10), __publicField(_a9, "RUNE_ANY_NOT_NL", 11), __publicField(_a9, "LB_WRITE", 12), __publicField(_a9, "LB_CHECK", 13), _a9);
+    Queue = (_a10 = class {
+      constructor(numInst) {
+        this.sparse = new Int32Array(numInst);
+        this.densePcs = new Int32Array(numInst);
+        this.denseCaps = null;
+        this.size = 0;
+        this.ncap = 0;
+        this.mainThreads = 0;
+      }
+      init(ncap) {
+        this.ncap = ncap;
+        const needed = Math.min(this.densePcs.length, _a10.INITIAL_THREADS) * ncap;
+        if (!this.denseCaps || this.denseCaps.length < needed) this.denseCaps = new Int32Array(needed);
+      }
+      growCaps(needed) {
+        const limit = this.densePcs.length * this.ncap;
+        const grown = new Int32Array(Math.min(limit, Math.max(needed, 2 * this.denseCaps.length)));
+        grown.set(this.denseCaps);
+        this.denseCaps = grown;
+      }
+      contains(pc) {
+        const j = this.sparse[pc];
+        return j < this.size && this.densePcs[j] === pc;
+      }
+      isEmpty() {
+        return this.size === 0;
+      }
+      add(pc) {
+        const j = this.size++;
+        this.sparse[pc] = j;
+        this.densePcs[j] = pc;
+        return j;
+      }
+      clear() {
+        this.size = 0;
+        this.mainThreads = 0;
+      }
+      toString() {
+        let out = "{";
+        for (let i = 0; i < this.size; i++) {
+          if (i !== 0) out += ", ";
+          out += this.densePcs[i];
+        }
+        out += "}";
+        return out;
+      }
+    }, __publicField(_a10, "INITIAL_THREADS", 32), _a10);
+    LookbehindState = class {
+      constructor(prog) {
+        this.pos = -1;
+        this.pcs = new Int32Array(prog.numInst());
+        this.size = 0;
+        this.lbTable = new Int32Array(prog.numLb + 1);
+      }
+      reset() {
+        this.pos = -1;
+        this.size = 0;
+      }
+    };
+    Machine = class Machine2 {
+      static fromRE2(re2) {
+        const m = new Machine2();
+        m.prog = re2.prog;
+        m.re2 = re2;
+        m.q0 = new Queue(m.prog.numInst());
+        m.q1 = new Queue(m.prog.numInst());
+        m.addStack = new Int32Array(2 * (m.prog.numInst() + 1));
+        m.matched = false;
+        m.matchcap = new Int32Array(m.prog.numCap < 2 ? 2 : m.prog.numCap);
+        m.ncap = 0;
+        return m;
+      }
+      constructor() {
+        this.prog = null;
+        this.re2 = null;
+        this.q0 = null;
+        this.q1 = null;
+        this.addStack = null;
+        this.matched = false;
+        this.matchcap = null;
+        this.ncap = 0;
+        this.lbTable = null;
+      }
+      init(ncap) {
+        this.ncap = ncap;
+        if (ncap > this.matchcap.length) this.matchcap = new Int32Array(ncap).fill(-1);
+        else this.matchcap.fill(-1);
+        this.q0.init(ncap);
+        this.q1.init(ncap);
+        if (this.prog.numLb > 0) {
+          if (!this.lbTable || this.lbTable.length < this.prog.numLb + 1) this.lbTable = new Int32Array(this.prog.numLb + 1);
+          this.lbTable.fill(-1);
+        }
+      }
+      submatches() {
+        if (this.ncap === 0) return Utils.emptyInts();
+        return Utils.toArray(this.matchcap.subarray(0, this.ncap));
+      }
+      match(input, pos, anchor, lbState = null) {
+        const startCond = this.re2.cond;
+        if (startCond === Utils.EMPTY_ALL) return false;
+        if ((anchor === RE2Flags.ANCHOR_START || anchor === RE2Flags.ANCHOR_BOTH) && pos !== 0) return false;
+        this.matched = false;
+        this.matchcap.fill(-1);
+        const hasLookbehinds = this.prog.numLb > 0;
+        const matchStartPos = pos;
+        let currentPos = pos;
+        let resumeLookbehinds = false;
+        if (hasLookbehinds) {
+          if (lbState !== null && lbState.pos >= 0 && lbState.pos <= pos) {
+            currentPos = lbState.pos;
+            resumeLookbehinds = true;
+          } else currentPos = 0;
+        }
+        let saveLookbehinds = hasLookbehinds && lbState !== null;
+        let runq = this.q0;
+        let nextq = this.q1;
+        let r = input.step(currentPos);
+        let rune = r >> 3;
+        let width = r & 7;
+        let rune1 = -1;
+        let width1 = 0;
+        if (r !== MachineInputBase.EOF()) {
+          r = input.step(currentPos + width);
+          rune1 = r >> 3;
+          width1 = r & 7;
+        }
+        let flag;
+        if (currentPos === 0) flag = Utils.emptyOpContext(-1, rune);
+        else flag = input.context(currentPos);
+        if (hasLookbehinds) {
+          if (resumeLookbehinds) this.restoreLookbehinds(lbState, runq, flag);
+          else this.spawnLookbehinds(runq, currentPos, flag);
+        }
+        while (true) {
+          if (runq.mainThreads === 0) {
+            if ((startCond & Utils.EMPTY_BEGIN_TEXT) !== 0 && currentPos !== 0) break;
+            if ((anchor === RE2Flags.ANCHOR_START || anchor === RE2Flags.ANCHOR_BOTH) && currentPos !== 0) break;
+            if (this.matched) break;
+            if (this.prog.numLb === 0 && runq.isEmpty() && !(this.re2.prefix.length === 0) && rune1 !== this.re2.prefixRune && input.canCheckPrefix()) {
+              const advance = input.index(this.re2, currentPos);
+              if (advance < 0) break;
+              currentPos += advance;
+              r = input.step(currentPos);
+              rune = r >> 3;
+              width = r & 7;
+              r = input.step(currentPos + width);
+              rune1 = r >> 3;
+              width1 = r & 7;
+              flag = input.context(currentPos);
+            }
+          }
+          if (currentPos >= matchStartPos) {
+            if (saveLookbehinds) {
+              this.saveLookbehinds(lbState, runq, currentPos);
+              saveLookbehinds = false;
+            }
+            if (!this.matched && (currentPos === 0 || anchor === RE2Flags.UNANCHORED)) {
+              if (this.ncap > 0) this.matchcap[0] = currentPos;
+              this.add(runq, this.prog.start, currentPos, this.matchcap, 0, flag);
+            }
+          }
+          const nextPos = currentPos + width;
+          flag = input.context(nextPos);
+          this.step(runq, nextq, currentPos, nextPos, rune, flag, anchor, currentPos === input.endPos());
+          if (width === 0) break;
+          if (this.ncap === 0 && this.matched) break;
+          currentPos += width;
+          rune = rune1;
+          width = width1;
+          if (rune !== -1) {
+            r = input.step(currentPos + width);
+            rune1 = r >> 3;
+            width1 = r & 7;
+          }
+          const tmpq = runq;
+          runq = nextq;
+          nextq = tmpq;
+        }
+        runq.clear();
+        nextq.clear();
+        return this.matched;
+      }
+      matchSet(input, pos, anchor) {
+        const startCond = this.re2.cond;
+        if (startCond === Utils.EMPTY_ALL) return [];
+        if ((anchor === RE2Flags.ANCHOR_START || anchor === RE2Flags.ANCHOR_BOTH) && pos !== 0) return [];
+        let currentPos = this.prog.numLb > 0 ? 0 : pos;
+        let matchStartPos = pos;
+        let runq = this.q0;
+        let nextq = this.q1;
+        let r = input.step(currentPos);
+        let rune = r >> 3;
+        let width = r & 7;
+        let rune1 = -1;
+        let width1 = 0;
+        if (r !== MachineInputBase.EOF()) {
+          r = input.step(currentPos + width);
+          rune1 = r >> 3;
+          width1 = r & 7;
+        }
+        let flag = currentPos === 0 ? Utils.emptyOpContext(-1, rune) : input.context(currentPos);
+        const matches = /* @__PURE__ */ new Set();
+        if (this.prog.numLb > 0) this.spawnLookbehinds(runq, currentPos, flag);
+        while (true) {
+          if (runq.mainThreads === 0) {
+            if ((startCond & Utils.EMPTY_BEGIN_TEXT) !== 0 && currentPos !== 0) break;
+            if ((anchor === RE2Flags.ANCHOR_START || anchor === RE2Flags.ANCHOR_BOTH) && currentPos !== 0) break;
+          }
+          if (currentPos === 0 || anchor === RE2Flags.UNANCHORED) {
+            if (currentPos >= matchStartPos) this.add(runq, this.prog.start, currentPos, this.matchcap, 0, flag);
+          }
+          const nextPos = currentPos + width;
+          flag = input.context(nextPos);
+          for (let j = 0; j < runq.size; j++) {
+            const pc = runq.densePcs[j];
+            const i = this.prog.inst[pc];
+            const capOffset = j * this.ncap;
+            let add = false;
+            switch (i.op) {
+              case Inst.MATCH:
+                if (anchor === RE2Flags.ANCHOR_BOTH && currentPos !== input.endPos()) break;
+                matches.add(i.arg);
+                break;
+              case Inst.RUNE:
+                add = i.matchRune(rune);
+                break;
+              case Inst.RUNE1:
+                add = rune === i.runes[0];
+                break;
+              case Inst.RUNE_ANY:
+                add = true;
+                break;
+              case Inst.RUNE_ANY_NOT_NL:
+                add = rune !== 10;
+                break;
+              default:
+                continue;
+            }
+            if (add) this.add(nextq, i.out, nextPos, runq.denseCaps, capOffset, flag);
+          }
+          runq.clear();
+          if (width === 0) break;
+          currentPos += width;
+          rune = rune1;
+          width = width1;
+          if (rune !== -1) {
+            r = input.step(currentPos + width);
+            rune1 = r >> 3;
+            width1 = r & 7;
+          }
+          const tmpq = runq;
+          runq = nextq;
+          nextq = tmpq;
+        }
+        nextq.clear();
+        return Array.from(matches).sort((a, b) => a - b);
+      }
+      step(runq, nextq, pos, nextPos, c, nextCond, anchor, atEnd) {
+        const longest = this.re2.longest;
+        for (let j = 0; j < runq.size; j++) {
+          const pc = runq.densePcs[j];
+          const capOffset = j * this.ncap;
+          if (longest && this.matched && this.ncap > 0 && this.matchcap[0] < runq.denseCaps[capOffset]) continue;
+          const i = this.prog.inst[pc];
+          let add = false;
+          switch (i.op) {
+            case Inst.MATCH:
+              if (anchor === RE2Flags.ANCHOR_BOTH && !atEnd) break;
+              if (this.ncap > 0 && (!longest || !this.matched || this.matchcap[1] < pos)) {
+                runq.denseCaps[capOffset + 1] = pos;
+                for (let k = 0; k < this.ncap; k++) this.matchcap[k] = runq.denseCaps[capOffset + k];
+              }
+              if (!longest) runq.size = 0;
+              this.matched = true;
+              break;
+            case Inst.RUNE:
+              add = i.matchRune(c);
+              break;
+            case Inst.RUNE1:
+              add = c === i.runes[0];
+              break;
+            case Inst.RUNE_ANY:
+              add = true;
+              break;
+            case Inst.RUNE_ANY_NOT_NL:
+              add = c !== 10;
+              break;
+            default:
+              continue;
+          }
+          if (add) this.add(nextq, i.out, nextPos, runq.denseCaps, capOffset, nextCond);
+        }
+        runq.clear();
+      }
+      spawnLookbehinds(q, pos, flag) {
+        for (let i = 0; i < this.prog.lbStarts.length; i++) this.add(q, this.prog.lbStarts[i], pos, this.matchcap, 0, flag);
+      }
+      restoreLookbehinds(lbState, q, flag) {
+        this.lbTable.set(lbState.lbTable);
+        for (let j = 0; j < lbState.size; j++) this.add(q, lbState.pcs[j], lbState.pos, this.matchcap, 0, flag);
+      }
+      saveLookbehinds(lbState, q, pos) {
+        let size = 0;
+        for (let j = 0; j < q.size; j++) {
+          const pc = q.densePcs[j];
+          if (this.prog.lbInst[pc] === 1 && Inst.isRuneOp(this.prog.inst[pc].op)) lbState.pcs[size++] = pc;
+        }
+        lbState.size = size;
+        lbState.pos = pos;
+        lbState.lbTable.set(this.lbTable);
+      }
+      add(q, pc, pos, capArray, capOffset, cond) {
+        const stk = this.addStack;
+        let nstk = 0;
+        for (; ; ) {
+          while (pc !== 0 && !q.contains(pc)) {
+            const d = q.add(pc);
+            const inst = this.prog.inst[pc];
+            switch (inst.op) {
+              case Inst.FAIL:
+                pc = 0;
+                break;
+              case Inst.ALT:
+              case Inst.ALT_MATCH:
+                stk[nstk++] = inst.arg;
+                stk[nstk++] = 0;
+                pc = inst.out;
+                break;
+              case Inst.EMPTY_WIDTH:
+                pc = (inst.arg & ~cond) === 0 ? inst.out : 0;
+                break;
+              case Inst.NOP:
+                pc = inst.out;
+                break;
+              case Inst.CAPTURE:
+                if (inst.arg < this.ncap) {
+                  stk[nstk++] = -inst.arg - 1;
+                  stk[nstk++] = capArray[capOffset + inst.arg];
+                  capArray[capOffset + inst.arg] = pos;
+                }
+                pc = inst.out;
+                break;
+              case Inst.LB_WRITE:
+                this.lbTable[Math.abs(inst.arg)] = pos;
+                pc = inst.out;
+                break;
+              case Inst.LB_CHECK:
+                if (inst.arg > 0) pc = this.lbTable[inst.arg] === pos ? inst.out : 0;
+                else pc = this.lbTable[-inst.arg] !== pos ? inst.out : 0;
+                break;
+              case Inst.MATCH:
+              case Inst.RUNE:
+              case Inst.RUNE1:
+              case Inst.RUNE_ANY:
+              case Inst.RUNE_ANY_NOT_NL:
+                if (this.prog.lbInst[pc] === 0) q.mainThreads++;
+                if (this.ncap > 0) {
+                  const destOffset = d * this.ncap;
+                  if (destOffset + this.ncap > q.denseCaps.length) q.growCaps(destOffset + this.ncap);
+                  for (let c = 0; c < this.ncap; c++) q.denseCaps[destOffset + c] = capArray[capOffset + c];
+                }
+                pc = 0;
+                break;
+              default:
+                throw new RE2JSInternalException("unhandled");
+            }
+          }
+          if (nstk === 0) return;
+          nstk -= 2;
+          const entry = stk[nstk];
+          if (entry < 0) {
+            capArray[capOffset - entry - 1] = stk[nstk + 1];
+            pc = 0;
+          } else pc = entry;
+        }
+      }
+    };
+    hashState = (pcs, flag, ids) => {
+      let h2 = -2128831035;
+      for (let i = 0; i < pcs.length; i++) {
+        h2 ^= pcs[i];
+        h2 = Math.imul(h2, 16777619);
+      }
+      h2 ^= flag;
+      h2 = Math.imul(h2, 16777619);
+      for (let i = 0; i < ids.length; i++) {
+        h2 ^= ids[i];
+        h2 = Math.imul(h2, 16777619);
+      }
+      return h2;
+    };
+    arraysEqual = (a, b) => {
+      if (a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+      return true;
+    };
+    isState = (state, pcs, flag, ids) => state.flag === flag && arraysEqual(state.nfaStates, pcs) && arraysEqual(state.matchIDs, ids);
+    NO_IDS = [];
+    END_TEXT = -1;
+    DFAState = class {
+      constructor(nfaStates, flag, matchIDs) {
+        this.nfaStates = nfaStates;
+        this.flag = flag;
+        this.isMatch = (flag & DFA.FLAG_MATCH) !== 0;
+        this.matchIDs = matchIDs;
+        this.next = null;
+        this.nextAnchored = null;
+      }
+    };
+    DFA = (_a11 = class {
+      constructor(prog, maxMem = 8388608) {
+        this.prog = prog;
+        this.maxMem = maxMem;
+        this.stateCache = /* @__PURE__ */ new Map();
+        this.stateCount = 0;
+        this.startStates = /* @__PURE__ */ new Map();
+        this.failed = false;
+        for (let pc = 0; pc < prog.numInst(); pc++) {
+          const op = prog.getInst(pc).op;
+          if (op === Inst.LB_WRITE || op === Inst.LB_CHECK) {
+            this.failed = true;
+            break;
+          }
+        }
+        this.computeRuneClasses();
+        this.stateBudget = maxMem;
+        this.memBudget = maxMem;
+      }
+      computeRuneClasses() {
+        const bounds = /* @__PURE__ */ new Set();
+        const addRange = (lo, hi) => {
+          bounds.add(lo);
+          bounds.add(hi + 1);
+        };
+        for (let pc = 0; pc < this.prog.numInst(); pc++) {
+          const inst = this.prog.getInst(pc);
+          switch (inst.op) {
+            case Inst.RUNE:
+            case Inst.RUNE1:
+              if (inst.runes.length === 1) {
+                addRange(inst.runes[0], inst.runes[0]);
+                if ((inst.arg & RE2Flags.FOLD_CASE) !== 0) for (let f = Unicode.simpleFold(inst.runes[0]); f !== inst.runes[0]; f = Unicode.simpleFold(f)) addRange(f, f);
+              } else for (let j = 0; j < inst.runes.length; j += 2) addRange(inst.runes[j], inst.runes[j + 1]);
+              break;
+            case Inst.RUNE_ANY_NOT_NL:
+              addRange(10, 10);
+              break;
+            case Inst.EMPTY_WIDTH:
+              if ((inst.arg & (Utils.EMPTY_BEGIN_LINE | Utils.EMPTY_END_LINE)) !== 0) addRange(10, 10);
+              if ((inst.arg & (Utils.EMPTY_WORD_BOUNDARY | Utils.EMPTY_NO_WORD_BOUNDARY)) !== 0) {
+                addRange(48, 57);
+                addRange(65, 90);
+                addRange(95, 95);
+                addRange(97, 122);
+              }
+          }
+        }
+        bounds.delete(0);
+        this.classBounds = Int32Array.from(bounds).sort();
+        this.numClasses = this.classBounds.length + 1;
+        const latin1Class = new Int32Array(Unicode.MAX_LATIN1 + 1);
+        for (let r = 0; r <= Unicode.MAX_LATIN1; r++) latin1Class[r] = this.searchClass(r);
+        this.latin1Class = latin1Class;
+      }
+      runeClass(r) {
+        if (r <= Unicode.MAX_LATIN1) return this.latin1Class[r];
+        return this.searchClass(r);
+      }
+      searchClass(r) {
+        const bounds = this.classBounds;
+        let lo = 0;
+        let hi = bounds.length;
+        while (lo < hi) {
+          const mid = lo + hi >> 1;
+          if (bounds[mid] <= r) lo = mid + 1;
+          else hi = mid;
+        }
+        return lo;
+      }
+      closure(pcs, flag) {
+        const closure = /* @__PURE__ */ new Set();
+        const stack = Array.from(pcs);
+        let needflags = 0;
+        while (stack.length > 0) {
+          const pc = stack.pop();
+          if (pc === 0 || closure.has(pc)) continue;
+          closure.add(pc);
+          const inst = this.prog.getInst(pc);
+          switch (inst.op) {
+            case Inst.ALT:
+            case Inst.ALT_MATCH:
+              stack.push(inst.out);
+              stack.push(inst.arg);
+              break;
+            case Inst.NOP:
+            case Inst.CAPTURE:
+              stack.push(inst.out);
+              break;
+            case Inst.EMPTY_WIDTH:
+              needflags |= inst.arg;
+              if ((inst.arg & ~flag) === 0) stack.push(inst.out);
+          }
+        }
+        return {
+          pcs: Array.from(closure).sort((a, b) => a - b),
+          needflags
+        };
+      }
+      getState(pcs, flag, ids) {
+        const hash = hashState(pcs, flag, ids);
+        const cached = this.stateCache.get(hash);
+        if (cached instanceof DFAState) {
+          if (isState(cached, pcs, flag, ids)) return cached;
+        } else if (cached !== void 0) {
+          for (let i = 0; i < cached.length; i++) if (isState(cached[i], pcs, flag, ids)) return cached[i];
+        }
+        const cost = _a11.stateCost(pcs, ids);
+        if (this.memBudget < cost) return null;
+        this.memBudget -= cost;
+        const state = new DFAState(pcs, flag, ids);
+        if (cached === void 0) this.stateCache.set(hash, state);
+        else if (cached instanceof DFAState) this.stateCache.set(hash, [cached, state]);
+        else cached.push(state);
+        this.stateCount++;
+        return state;
+      }
+      static stateCost(pcs, ids) {
+        const idsCost = ids.length === 0 ? 0 : _a11.ARRAY_OVERHEAD + _a11.ELEMENT_SIZE * ids.length;
+        return _a11.STATE_OVERHEAD + _a11.ELEMENT_SIZE * pcs.length + idsCost;
+      }
+      *cachedStates() {
+        for (const cached of this.stateCache.values()) if (cached instanceof DFAState) yield cached;
+        else yield* cached;
+      }
+      makeState(pcs, flag, ids) {
+        const closure = this.closure(pcs, flag & _a11.FLAG_EMPTY_MASK);
+        let stateFlag = flag;
+        if (closure.needflags === 0) stateFlag &= _a11.FLAG_MATCH;
+        stateFlag |= closure.needflags << _a11.FLAG_NEED_SHIFT;
+        return this.getState(closure.pcs, stateFlag, ids);
+      }
+      allocTable(state, anchor) {
+        const size = this.numClasses + 1;
+        const cost = _a11.TABLE_OVERHEAD + _a11.ELEMENT_SIZE * size;
+        if (this.memBudget < cost) return null;
+        this.memBudget -= cost;
+        const table = new Array(size).fill(null);
+        if (anchor === RE2Flags.UNANCHORED) state.next = table;
+        else state.nextAnchored = table;
+        return table;
+      }
+      clearCache() {
+        this.stateCache.clear();
+        this.stateCount = 0;
+        this.startStates.clear();
+        this.memBudget = this.stateBudget;
+      }
+      resetCache(current) {
+        this.clearCache();
+        return this.getState(current.nfaStates, current.flag, current.matchIDs);
+      }
+      step(state, cls, rune, anchor) {
+        let table = anchor === RE2Flags.UNANCHORED ? state.next : state.nextAnchored;
+        if (table !== null) {
+          const cached = table[cls];
+          if (cached !== null) return cached;
+        } else {
+          table = this.allocTable(state, anchor);
+          if (table === null) return null;
+        }
+        const needflag = state.flag >>> _a11.FLAG_NEED_SHIFT;
+        const oldbeforeflag = state.flag & _a11.FLAG_EMPTY_MASK;
+        let beforeflag = oldbeforeflag;
+        let afterflag = 0;
+        if (rune === 10) {
+          beforeflag |= Utils.EMPTY_END_LINE;
+          afterflag |= Utils.EMPTY_BEGIN_LINE;
+        }
+        if (rune === END_TEXT) beforeflag |= Utils.EMPTY_END_LINE | Utils.EMPTY_END_TEXT;
+        const islastword = (state.flag & _a11.FLAG_LAST_WORD) !== 0;
+        const isword = rune !== END_TEXT && Utils.isWordRune(rune);
+        beforeflag |= isword === islastword ? Utils.EMPTY_NO_WORD_BOUNDARY : Utils.EMPTY_WORD_BOUNDARY;
+        let pcs = state.nfaStates;
+        if ((beforeflag & ~oldbeforeflag & needflag) !== 0) pcs = this.closure(pcs, beforeflag).pcs;
+        const nextPCs = [];
+        let ismatch = false;
+        let ids = NO_IDS;
+        for (let i = 0; i < pcs.length; i++) {
+          const inst = this.prog.getInst(pcs[i]);
+          if (inst.op === Inst.MATCH) {
+            if (!ismatch) {
+              ismatch = true;
+              ids = [];
+            }
+            ids.push(inst.arg);
+          } else if (rune !== END_TEXT && Inst.isRuneOp(inst.op) && inst.matchRune(rune)) nextPCs.push(inst.out);
+        }
+        if (ids.length > 1) ids.sort((a, b) => a - b);
+        if (anchor === RE2Flags.UNANCHORED && rune !== END_TEXT) nextPCs.push(this.prog.start);
+        let flag = afterflag;
+        if (ismatch) flag |= _a11.FLAG_MATCH;
+        if (isword) flag |= _a11.FLAG_LAST_WORD;
+        const nextState = this.makeState(nextPCs, flag, ids);
+        if (nextState === null) return null;
+        table[cls] = nextState;
+        return nextState;
+      }
+      start(input, pos) {
+        const context = input.context(pos);
+        let flags;
+        if ((context & Utils.EMPTY_BEGIN_TEXT) !== 0) flags = Utils.EMPTY_BEGIN_TEXT | Utils.EMPTY_BEGIN_LINE;
+        else if ((context & Utils.EMPTY_BEGIN_LINE) !== 0) flags = Utils.EMPTY_BEGIN_LINE;
+        else {
+          const r = input.step(pos);
+          const nextIsWord = r >= 0 && Utils.isWordRune(r >> 3);
+          flags = (context & Utils.EMPTY_WORD_BOUNDARY) !== 0 !== nextIsWord ? _a11.FLAG_LAST_WORD : 0;
+        }
+        let state = this.startStates.get(flags);
+        if (state === void 0) {
+          state = this.makeState([this.prog.start], flags, NO_IDS);
+          if (state === null) {
+            this.clearCache();
+            state = this.makeState([this.prog.start], flags, NO_IDS);
+            if (state === null) return null;
+          }
+          this.startStates.set(flags, state);
+        }
+        return state;
+      }
+      stepOrReset(state, cls, rune, anchor, pos, search) {
+        let next = this.step(state, cls, rune, anchor);
+        if (next !== null) return next;
+        if (search.resetPos >= 0 && pos - search.resetPos < _a11.PROGRESS_PER_STATE * this.stateCount) return null;
+        search.resetPos = pos;
+        const restored = this.resetCache(state);
+        if (restored === null) return null;
+        next = this.step(restored, cls, rune, anchor);
+        return next;
+      }
+      run(input, pos, anchor, state, onMatch) {
+        const endPos = input.endPos();
+        const latin1Class = this.latin1Class;
+        const unanchored = anchor === RE2Flags.UNANCHORED;
+        const search = { resetPos: -1 };
+        let i = pos;
+        while (i < endPos) {
+          const r = input.step(i);
+          const rune = r >> 3;
+          const width = r & 7;
+          if (width === 0) break;
+          const cls = rune <= Unicode.MAX_LATIN1 ? latin1Class[rune] : this.runeClass(rune);
+          let next = unanchored && state.next !== null ? state.next[cls] : null;
+          if (next === null) {
+            next = this.stepOrReset(state, cls, rune, anchor, i, search);
+            if (next === null) return null;
+          }
+          state = next;
+          if (state.isMatch && onMatch(state, false)) return true;
+          if (!unanchored && state.nfaStates.length === 0) return false;
+          i += width;
+        }
+        state = this.stepOrReset(state, this.numClasses, END_TEXT, anchor, i, search);
+        if (state === null) return null;
+        return state.isMatch && onMatch(state, true);
+      }
+      match(input, pos, anchor) {
+        if (this.failed) return null;
+        if ((anchor === RE2Flags.ANCHOR_START || anchor === RE2Flags.ANCHOR_BOTH) && pos !== 0) return false;
+        const startState = this.start(input, pos);
+        if (startState === null) return null;
+        return this.run(input, pos, anchor, startState, (state, atEnd) => anchor !== RE2Flags.ANCHOR_BOTH || atEnd);
+      }
+      matchSet(input, pos, anchor) {
+        if (this.failed) return null;
+        if ((anchor === RE2Flags.ANCHOR_START || anchor === RE2Flags.ANCHOR_BOTH) && pos !== 0) return [];
+        const startState = this.start(input, pos);
+        if (startState === null) return null;
+        const matches = /* @__PURE__ */ new Set();
+        const collect = (state, atEnd) => {
+          if (anchor !== RE2Flags.ANCHOR_BOTH || atEnd) for (let k = 0; k < state.matchIDs.length; k++) matches.add(state.matchIDs[k]);
+          return false;
+        };
+        if (this.run(input, pos, anchor, startState, collect) === null) return null;
+        return Array.from(matches).sort((a, b) => a - b);
+      }
+    }, __publicField(_a11, "FLAG_EMPTY_MASK", 255), __publicField(_a11, "FLAG_MATCH", 256), __publicField(_a11, "FLAG_LAST_WORD", 512), __publicField(_a11, "FLAG_NEED_SHIFT", 16), __publicField(_a11, "STATE_OVERHEAD", 150), __publicField(_a11, "ARRAY_OVERHEAD", 40), __publicField(_a11, "ELEMENT_SIZE", 8), __publicField(_a11, "TABLE_OVERHEAD", 48), __publicField(_a11, "PROGRESS_PER_STATE", 10), _a11);
+    VISITED_BITS = 32;
+    MAX_BACKTRACK_PROG = 500;
+    INITIAL_JOB_CAPACITY = 256;
+    MAX_BACKTRACK_VECTOR = 262144;
+    BitState = class {
+      constructor() {
+        this.end = 0;
+        this.cap = /* @__PURE__ */ new Int32Array(0);
+        this.matchcap = /* @__PURE__ */ new Int32Array(0);
+        this.ncap = 0;
+        this.jobPc = new Int32Array(INITIAL_JOB_CAPACITY);
+        this.jobArg = new Uint8Array(INITIAL_JOB_CAPACITY);
+        this.jobPos = new Int32Array(INITIAL_JOB_CAPACITY);
+        this.jobLen = 0;
+        this.visited = /* @__PURE__ */ new Uint32Array(0);
+      }
+      reset(prog, end, ncap) {
+        this.end = end;
+        this.jobLen = 0;
+        this.ncap = ncap;
+        const visitedSize = prog.numInst() * (end + 1) + VISITED_BITS - 1 >>> 5;
+        if (this.visited.length < visitedSize) this.visited = new Uint32Array(visitedSize);
+        else this.visited.fill(0, 0, visitedSize);
+        if (this.cap.length < ncap) this.cap = new Int32Array(ncap).fill(-1);
+        else this.cap.fill(-1, 0, ncap);
+        if (this.matchcap.length < ncap) this.matchcap = new Int32Array(ncap).fill(-1);
+        else this.matchcap.fill(-1, 0, ncap);
+      }
+      shouldVisit(pc, pos) {
+        const n = pc * (this.end + 1) + pos;
+        const idx = n >>> 5;
+        const mask = 1 << (n & 31);
+        if ((this.visited[idx] & mask) !== 0) return false;
+        this.visited[idx] |= mask;
+        return true;
+      }
+      push(re2, pc, pos, arg) {
+        if (re2.prog.getInst(pc).op !== Inst.FAIL && (arg || this.shouldVisit(pc, pos))) {
+          if (this.jobLen >= this.jobPc.length) {
+            const newSize = this.jobPc.length * 2;
+            const newPc = new Int32Array(newSize);
+            newPc.set(this.jobPc);
+            this.jobPc = newPc;
+            const newArg = new Uint8Array(newSize);
+            newArg.set(this.jobArg);
+            this.jobArg = newArg;
+            const newPos = new Int32Array(newSize);
+            newPos.set(this.jobPos);
+            this.jobPos = newPos;
+          }
+          this.jobPc[this.jobLen] = pc;
+          this.jobArg[this.jobLen] = arg ? 1 : 0;
+          this.jobPos[this.jobLen] = pos;
+          this.jobLen++;
+        }
+      }
+      tryBacktrack(re2, input, pc, pos, anchor) {
+        const longest = re2.longest;
+        this.push(re2, pc, pos, false);
+        while (this.jobLen > 0) {
+          this.jobLen--;
+          let currentPc = this.jobPc[this.jobLen];
+          let arg = this.jobArg[this.jobLen] === 1;
+          let currentPos = this.jobPos[this.jobLen];
+          let skipShouldVisit = true;
+          while (true) {
+            if (!skipShouldVisit) {
+              if (!this.shouldVisit(currentPc, currentPos)) break;
+            }
+            skipShouldVisit = false;
+            const inst = re2.prog.getInst(currentPc);
+            switch (inst.op) {
+              case Inst.FAIL:
+                break;
+              case Inst.ALT:
+                if (arg) {
+                  arg = false;
+                  currentPc = inst.arg;
+                  continue;
+                } else {
+                  this.push(re2, currentPc, currentPos, true);
+                  currentPc = inst.out;
+                  continue;
+                }
+              case Inst.ALT_MATCH: {
+                const outInst = re2.prog.getInst(inst.out);
+                if (Inst.isRuneOp(outInst.op)) {
+                  this.push(re2, inst.arg, currentPos, false);
+                  currentPc = inst.arg;
+                  currentPos = this.end;
+                  continue;
+                }
+                this.push(re2, inst.out, this.end, false);
+                currentPc = inst.out;
+                continue;
+              }
+              case Inst.RUNE: {
+                const r = input.step(currentPos);
+                if (r === MachineInputBase.EOF()) break;
+                if (!inst.matchRune(r >> 3)) break;
+                currentPos += r & 7;
+                currentPc = inst.out;
+                continue;
+              }
+              case Inst.RUNE1: {
+                const r = input.step(currentPos);
+                if (r === MachineInputBase.EOF()) break;
+                if (r >> 3 !== inst.runes[0]) break;
+                currentPos += r & 7;
+                currentPc = inst.out;
+                continue;
+              }
+              case Inst.RUNE_ANY_NOT_NL: {
+                const r = input.step(currentPos);
+                if (r === MachineInputBase.EOF()) break;
+                if (r >> 3 === 10) break;
+                currentPos += r & 7;
+                currentPc = inst.out;
+                continue;
+              }
+              case Inst.RUNE_ANY: {
+                const r = input.step(currentPos);
+                if (r === MachineInputBase.EOF()) break;
+                currentPos += r & 7;
+                currentPc = inst.out;
+                continue;
+              }
+              case Inst.CAPTURE:
+                if (arg) {
+                  this.cap[inst.arg] = currentPos;
+                  break;
+                } else {
+                  if (inst.arg < this.ncap) {
+                    this.push(re2, currentPc, this.cap[inst.arg], true);
+                    this.cap[inst.arg] = currentPos;
+                  }
+                  currentPc = inst.out;
+                  continue;
+                }
+              case Inst.EMPTY_WIDTH: {
+                const flag = input.context(currentPos);
+                if ((inst.arg & ~flag) !== 0) break;
+                currentPc = inst.out;
+                continue;
+              }
+              case Inst.NOP:
+                currentPc = inst.out;
+                continue;
+              case Inst.MATCH: {
+                if (anchor === RE2Flags.ANCHOR_BOTH && currentPos !== this.end) break;
+                if (this.ncap === 0) return true;
+                if (this.ncap > 1) this.cap[1] = currentPos;
+                const old = this.matchcap[1];
+                if (old === -1 || longest && currentPos > 0 && currentPos > old) this.matchcap.set(this.cap);
+                if (!longest) return true;
+                if (currentPos === this.end) return true;
+                break;
+              }
+              case Inst.LB_WRITE:
+              case Inst.LB_CHECK:
+                throw new RE2JSInternalException("Backtracker cannot evaluate Lookbehind instructions");
+              default:
+                throw new RE2JSInternalException("bad inst");
+            }
+            break;
+          }
+        }
+        return longest && this.matchcap.length > 1 && this.matchcap[1] >= 0;
+      }
+    };
+    bitStatePool = [];
+    Backtracker = class Backtracker2 {
+      static shouldBacktrack(prog) {
+        return prog.numInst() <= MAX_BACKTRACK_PROG;
+      }
+      static maxBitStateLen(prog) {
+        if (!Backtracker2.shouldBacktrack(prog)) return 0;
+        return Math.floor(MAX_BACKTRACK_VECTOR / prog.numInst());
+      }
+      static execute(re2, input, pos, anchor, ncap) {
+        const startCond = re2.cond;
+        if (startCond === Utils.EMPTY_ALL) return null;
+        if ((anchor === RE2Flags.ANCHOR_START || anchor === RE2Flags.ANCHOR_BOTH) && pos !== 0) return null;
+        if ((startCond & Utils.EMPTY_BEGIN_TEXT) !== 0 && pos !== 0) return null;
+        const b = bitStatePool.length > 0 ? bitStatePool.pop() : new BitState();
+        const end = input.endPos();
+        b.reset(re2.prog, end, ncap);
+        let matched = false;
+        if ((startCond & Utils.EMPTY_BEGIN_TEXT) !== 0 || anchor === RE2Flags.ANCHOR_START || anchor === RE2Flags.ANCHOR_BOTH) {
+          if (b.ncap > 0) b.cap[0] = pos;
+          if (b.tryBacktrack(re2, input, re2.prog.start, pos, anchor)) matched = true;
+        } else {
+          let width = -1;
+          for (; pos <= end && width !== 0; pos += width) {
+            if (re2.prefix.length > 0) {
+              const advance = input.index(re2, pos);
+              if (advance < 0) break;
+              pos += advance;
+            }
+            if (b.ncap > 0) b.cap[0] = pos;
+            if (b.tryBacktrack(re2, input, re2.prog.start, pos, anchor)) {
+              matched = true;
+              break;
+            }
+            const r = input.step(pos);
+            width = r === MachineInputBase.EOF() ? 0 : r & 7;
+          }
+        }
+        if (!matched) {
+          bitStatePool.push(b);
+          return null;
+        }
+        const result = ncap === 0 ? [] : Utils.toArray(b.matchcap.subarray(0, ncap));
+        bitStatePool.push(b);
+        return result;
+      }
+    };
+    QueueOnePass = class {
+      constructor(size) {
+        this.sparse = new Uint32Array(size);
+        this.dense = new Uint32Array(size);
+        this.size = 0;
+        this.nextIndex = 0;
+      }
+      empty() {
+        return this.nextIndex >= this.size;
+      }
+      next() {
+        return this.dense[this.nextIndex++];
+      }
+      clear() {
+        this.size = 0;
+        this.nextIndex = 0;
+      }
+      contains(u) {
+        return u < this.sparse.length && this.sparse[u] < this.size && this.dense[this.sparse[u]] === u;
+      }
+      insert(u) {
+        if (!this.contains(u)) this.insertNew(u);
+      }
+      insertNew(u) {
+        if (u >= this.sparse.length) return;
+        this.sparse[u] = this.size;
+        this.dense[this.size] = u;
+        this.size++;
+      }
+    };
+    mergeRuneSets = (leftRunes, rightRunes, leftPC, rightPC) => {
+      const leftLen = leftRunes.length;
+      const rightLen = rightRunes.length;
+      let lx = 0, rx = 0;
+      const merged = [];
+      const next = [];
+      let ok = true;
+      let ix = -1;
+      const extend = (isLeft) => {
+        const newArray = isLeft ? leftRunes : rightRunes;
+        const low = isLeft ? lx : rx;
+        const pc = isLeft ? leftPC : rightPC;
+        if (ix > 0 && newArray[low] <= merged[ix]) return false;
+        merged.push(newArray[low], newArray[low + 1]);
+        if (isLeft) lx += 2;
+        else rx += 2;
+        ix += 2;
+        next.push(pc);
+        return true;
+      };
+      while (lx < leftLen || rx < rightLen) {
+        if (rx >= rightLen) ok = extend(true);
+        else if (lx >= leftLen) ok = extend(false);
+        else if (rightRunes[rx] < leftRunes[lx]) ok = extend(false);
+        else ok = extend(true);
+        if (!ok) return null;
+      }
+      return {
+        merged,
+        next
+      };
+    };
+    OnePassProg = class {
+      constructor(prog) {
+        this.start = prog.start;
+        this.numCap = prog.numCap;
+        this.inst = new Array(prog.inst.length);
+        for (let i = 0; i < prog.inst.length; i++) {
+          const orig = prog.inst[i];
+          const inst = new Inst(orig.op);
+          inst.out = orig.out;
+          inst.arg = orig.arg;
+          inst.runes = orig.runes ? new Int32Array(orig.runes) : /* @__PURE__ */ new Int32Array(0);
+          inst.next = null;
+          this.inst[i] = inst;
+        }
+      }
+    };
+    onePassCopy = (prog) => {
+      const p = new OnePassProg(prog);
+      for (let pc = 0; pc < p.inst.length; pc++) {
+        const inst = p.inst[pc];
+        if (inst.op !== Inst.ALT && inst.op !== Inst.ALT_MATCH) continue;
+        let pAOther = "out";
+        let pAAlt = "arg";
+        let instAlt = p.inst[inst[pAAlt]];
+        if (instAlt.op !== Inst.ALT && instAlt.op !== Inst.ALT_MATCH) {
+          pAOther = "arg";
+          pAAlt = "out";
+          instAlt = p.inst[inst[pAAlt]];
+          if (instAlt.op !== Inst.ALT && instAlt.op !== Inst.ALT_MATCH) continue;
+        }
+        const instOther = p.inst[inst[pAOther]];
+        if (instOther.op === Inst.ALT || instOther.op === Inst.ALT_MATCH) continue;
+        let pBAlt = "out";
+        let pBOther = "arg";
+        let patch = false;
+        if (instAlt.out === pc) patch = true;
+        else if (instAlt.arg === pc) {
+          patch = true;
+          pBAlt = "arg";
+          pBOther = "out";
+        }
+        if (patch) instAlt[pBAlt] = inst[pAOther];
+        if (inst[pAOther] === instAlt[pBAlt]) inst[pAAlt] = instAlt[pBOther];
+      }
+      return p;
+    };
+    makeOnePass = (p) => {
+      if (p.inst.length >= 1e3) return null;
+      const instQueue = new QueueOnePass(p.inst.length);
+      const visitQueue = new QueueOnePass(p.inst.length);
+      const onePassRunes = new Array(p.inst.length);
+      const m = new Array(p.inst.length).fill(false);
+      const check = (pc) => {
+        let ok = true;
+        const inst = p.inst[pc];
+        if (visitQueue.contains(pc)) return true;
+        visitQueue.insert(pc);
+        switch (inst.op) {
+          case Inst.ALT:
+          case Inst.ALT_MATCH: {
+            ok = check(inst.out) && check(inst.arg);
+            let matchOut = m[inst.out];
+            let matchArg = m[inst.arg];
+            if (matchOut && matchArg) return false;
+            if (matchArg) {
+              const tempOut = inst.out;
+              inst.out = inst.arg;
+              inst.arg = tempOut;
+              const tempMatch = matchOut;
+              matchOut = matchArg;
+              matchArg = tempMatch;
+            }
+            if (matchOut) {
+              m[pc] = true;
+              inst.op = Inst.ALT_MATCH;
+            }
+            const leftRunes = onePassRunes[inst.out] || [];
+            const rightRunes = onePassRunes[inst.arg] || [];
+            const mergeRes = mergeRuneSets(leftRunes, rightRunes, inst.out, inst.arg);
+            if (!mergeRes) return false;
+            onePassRunes[pc] = new Int32Array(mergeRes.merged);
+            inst.next = new Uint32Array(mergeRes.next);
+            break;
+          }
+          case Inst.CAPTURE:
+          case Inst.EMPTY_WIDTH:
+          case Inst.NOP:
+            ok = check(inst.out);
+            m[pc] = m[inst.out];
+            onePassRunes[pc] = onePassRunes[inst.out] ? new Int32Array(onePassRunes[inst.out]) : /* @__PURE__ */ new Int32Array(0);
+            inst.next = new Uint32Array(Math.floor(onePassRunes[pc].length / 2) + 1).fill(inst.out);
+            break;
+          case Inst.MATCH:
+          case Inst.FAIL:
+            m[pc] = inst.op === Inst.MATCH;
+            break;
+          case Inst.RUNE: {
+            m[pc] = false;
+            if (inst.next && inst.next.length > 0) break;
+            instQueue.insert(inst.out);
+            if (!inst.runes || inst.runes.length === 0) {
+              onePassRunes[pc] = /* @__PURE__ */ new Int32Array(0);
+              inst.next = new Uint32Array([inst.out]);
+              break;
+            }
+            let runes = [];
+            if (inst.runes.length === 1 && (inst.arg & RE2Flags.FOLD_CASE) !== 0) {
+              const r0 = inst.runes[0];
+              runes.push(r0, r0);
+              for (let r1 = Unicode.simpleFold(r0); r1 !== r0; r1 = Unicode.simpleFold(r1)) runes.push(r1, r1);
+              runes.sort((a, b) => a - b);
+            } else for (let j = 0; j < inst.runes.length; j++) runes.push(inst.runes[j]);
+            onePassRunes[pc] = new Int32Array(runes);
+            inst.next = new Uint32Array(Math.floor(runes.length / 2) + 1).fill(inst.out);
+            inst.op = Inst.RUNE;
+            break;
+          }
+          case Inst.RUNE1: {
+            m[pc] = false;
+            if (inst.next && inst.next.length > 0) break;
+            instQueue.insert(inst.out);
+            let runes = [];
+            if ((inst.arg & RE2Flags.FOLD_CASE) !== 0) {
+              const r0 = inst.runes[0];
+              runes.push(r0, r0);
+              for (let r1 = Unicode.simpleFold(r0); r1 !== r0; r1 = Unicode.simpleFold(r1)) runes.push(r1, r1);
+              runes.sort((a, b) => a - b);
+            } else runes.push(inst.runes[0], inst.runes[0]);
+            onePassRunes[pc] = new Int32Array(runes);
+            inst.next = new Uint32Array(Math.floor(runes.length / 2) + 1).fill(inst.out);
+            inst.op = Inst.RUNE;
+            break;
+          }
+          case Inst.RUNE_ANY:
+            m[pc] = false;
+            if (inst.next && inst.next.length > 0) break;
+            instQueue.insert(inst.out);
+            onePassRunes[pc] = new Int32Array([0, Unicode.MAX_RUNE]);
+            inst.next = new Uint32Array([inst.out]);
+            break;
+          case Inst.RUNE_ANY_NOT_NL:
+            m[pc] = false;
+            if (inst.next && inst.next.length > 0) break;
+            instQueue.insert(inst.out);
+            onePassRunes[pc] = new Int32Array([
+              0,
+              9,
+              11,
+              Unicode.MAX_RUNE
+            ]);
+            inst.next = new Uint32Array(Math.floor(onePassRunes[pc].length / 2) + 1).fill(inst.out);
+        }
+        return ok;
+      };
+      instQueue.clear();
+      instQueue.insert(p.start);
+      while (!instQueue.empty()) {
+        visitQueue.clear();
+        if (!check(instQueue.next())) return null;
+      }
+      for (let i = 0; i < p.inst.length; i++) if (onePassRunes[i]) p.inst[i].runes = onePassRunes[i];
+      return p;
+    };
+    cleanupOnePass = (p, original) => {
+      for (let ix = 0; ix < original.inst.length; ix++) {
+        const instOriginal = original.inst[ix];
+        switch (instOriginal.op) {
+          case Inst.ALT:
+          case Inst.ALT_MATCH:
+          case Inst.RUNE:
+            break;
+          case Inst.CAPTURE:
+          case Inst.EMPTY_WIDTH:
+          case Inst.NOP:
+          case Inst.MATCH:
+          case Inst.FAIL:
+            p.inst[ix].next = null;
+            break;
+          case Inst.RUNE1:
+          case Inst.RUNE_ANY:
+          case Inst.RUNE_ANY_NOT_NL:
+            p.inst[ix].next = null;
+            p.inst[ix].op = instOriginal.op;
+            p.inst[ix].runes = instOriginal.runes ? new Int32Array(instOriginal.runes) : /* @__PURE__ */ new Int32Array(0);
+        }
+      }
+    };
+    OnePass = class OnePass2 {
+      static compile(prog) {
+        if (prog.start === 0) return null;
+        if (prog.numLb > 0) return null;
+        const startInst = prog.inst[prog.start];
+        if (startInst.op !== Inst.EMPTY_WIDTH || (startInst.arg & Utils.EMPTY_BEGIN_TEXT) === 0) return null;
+        let hasAlt = false;
+        for (let i = 0; i < prog.inst.length; i++) if (prog.inst[i].op === Inst.ALT || prog.inst[i].op === Inst.ALT_MATCH) {
+          hasAlt = true;
+          break;
+        }
+        for (let i = 0; i < prog.inst.length; i++) {
+          const inst = prog.inst[i];
+          const opOut = prog.inst[inst.out].op;
+          switch (inst.op) {
+            case Inst.ALT:
+            case Inst.ALT_MATCH:
+              if (opOut === Inst.MATCH || prog.inst[inst.arg].op === Inst.MATCH) return null;
+              break;
+            case Inst.EMPTY_WIDTH:
+              if (opOut === Inst.MATCH) {
+                if ((inst.arg & Utils.EMPTY_END_TEXT) === Utils.EMPTY_END_TEXT) continue;
+                return null;
+              }
+              break;
+            default:
+              if (opOut === Inst.MATCH && hasAlt) return null;
+          }
+        }
+        let p = onePassCopy(prog);
+        p = makeOnePass(p);
+        if (p !== null) cleanupOnePass(p, prog);
+        return p;
+      }
+      static next(inst, r) {
+        const nextIdx = inst.matchRunePos(r);
+        if (nextIdx >= 0) return inst.next[nextIdx];
+        if (inst.op === Inst.ALT_MATCH) return inst.out;
+        return 0;
+      }
+      static execute(re2, input, pos, anchor, ncap) {
+        const onepass = re2.onepass;
+        if (!onepass) return null;
+        const matchcap = new Int32Array(ncap).fill(-1);
+        let matched = false;
+        let r = input.step(pos);
+        let rune = r >> 3;
+        let width = r & 7;
+        let r1 = MachineInputBase.EOF();
+        let rune1 = -1;
+        let width1 = 0;
+        if (r !== MachineInputBase.EOF()) {
+          r1 = input.step(pos + width);
+          if (r1 !== MachineInputBase.EOF()) {
+            rune1 = r1 >> 3;
+            width1 = r1 & 7;
+          }
+        }
+        let flag = pos === 0 ? Utils.emptyOpContext(-1, rune) : input.context(pos);
+        let pc = onepass.start;
+        let inst;
+        while (true) {
+          inst = onepass.inst[pc];
+          pc = inst.out;
+          switch (inst.op) {
+            case Inst.MATCH:
+              if (anchor === RE2Flags.ANCHOR_BOTH && pos !== input.endPos()) return null;
+              matched = true;
+              if (matchcap.length > 0) {
+                matchcap[0] = 0;
+                matchcap[1] = pos;
+              }
+              return ncap === 0 ? [] : Utils.toArray(matchcap);
+            case Inst.RUNE:
+              if (!inst.matchRune(rune)) return null;
+              break;
+            case Inst.RUNE1:
+              if (rune !== inst.runes[0]) return null;
+              break;
+            case Inst.RUNE_ANY:
+              break;
+            case Inst.RUNE_ANY_NOT_NL:
+              if (rune === 10) return null;
+              break;
+            case Inst.ALT:
+            case Inst.ALT_MATCH:
+              pc = OnePass2.next(inst, rune);
+              continue;
+            case Inst.FAIL:
+              return null;
+            case Inst.NOP:
+              continue;
+            case Inst.EMPTY_WIDTH:
+              if ((inst.arg & ~flag) !== 0) return null;
+              continue;
+            case Inst.CAPTURE:
+              if (inst.arg < matchcap.length) matchcap[inst.arg] = pos;
+              continue;
+            default:
+              throw new RE2JSInternalException("bad inst");
+          }
+          if (width === 0) break;
+          flag = Utils.emptyOpContext(rune, rune1);
+          pos += width;
+          rune = rune1;
+          width = width1;
+          if (rune !== -1) {
+            r1 = input.step(pos + width);
+            if (r1 !== MachineInputBase.EOF()) {
+              rune1 = r1 >> 3;
+              width1 = r1 & 7;
+            } else {
+              rune1 = -1;
+              width1 = 0;
+            }
+          }
+        }
+        if (!matched) return null;
+        return ncap === 0 ? [] : Utils.toArray(matchcap);
+      }
+    };
+    Regexp = (_a12 = class {
+      static isPseudoOp(op) {
+        return op >= _a12.Op.LEFT_PAREN;
+      }
+      static emptySubs() {
+        return [];
+      }
+      static quoteIfHyphen(rune) {
+        if (rune === Codepoint.CODES["-"]) return "\\";
+        return "";
+      }
+      static fromRegexp(re) {
+        const regex = new _a12(re.op);
+        regex.flags = re.flags;
+        regex.subs = re.subs;
+        regex.runes = re.runes;
+        regex.cap = re.cap;
+        regex.min = re.min;
+        regex.max = re.max;
+        regex.name = re.name;
+        regex.namedGroups = re.namedGroups;
+        regex.lb = re.lb;
+        return regex;
+      }
+      constructor(op) {
+        this.op = op;
+        this.flags = 0;
+        this.subs = _a12.emptySubs();
+        this.runes = /* @__PURE__ */ new Int32Array(0);
+        this.min = 0;
+        this.max = 0;
+        this.cap = 0;
+        this.name = null;
+        this.namedGroups = /* @__PURE__ */ Object.create(null);
+        this.lb = 0;
+      }
+      reinit() {
+        this.flags = 0;
+        this.subs = _a12.emptySubs();
+        this.runes = /* @__PURE__ */ new Int32Array(0);
+        this.cap = 0;
+        this.min = 0;
+        this.max = 0;
+        this.name = null;
+        this.namedGroups = /* @__PURE__ */ Object.create(null);
+        this.lb = 0;
+      }
+      toString() {
+        return this.appendTo();
+      }
+      appendTo() {
+        let out = "";
+        switch (this.op) {
+          case _a12.Op.NO_MATCH:
+            out += "[^\\x00-\\x{10FFFF}]";
+            break;
+          case _a12.Op.EMPTY_MATCH:
+            out += "(?:)";
+            break;
+          case _a12.Op.STAR:
+          case _a12.Op.PLUS:
+          case _a12.Op.QUEST:
+          case _a12.Op.REPEAT: {
+            const sub = this.subs[0];
+            if (sub.op > _a12.Op.CAPTURE || sub.op === _a12.Op.LITERAL && sub.runes.length > 1) out += `(?:${sub.appendTo()})`;
+            else out += sub.appendTo();
+            switch (this.op) {
+              case _a12.Op.STAR:
+                out += "*";
+                break;
+              case _a12.Op.PLUS:
+                out += "+";
+                break;
+              case _a12.Op.QUEST:
+                out += "?";
+                break;
+              case _a12.Op.REPEAT:
+                out += `{${this.min}`;
+                if (this.min !== this.max) {
+                  out += ",";
+                  if (this.max >= 0) out += this.max;
+                }
+                out += "}";
+            }
+            if ((this.flags & RE2Flags.NON_GREEDY) !== 0) out += "?";
+            break;
+          }
+          case _a12.Op.CONCAT:
+            for (let sub of this.subs) if (sub.op === _a12.Op.ALTERNATE) out += `(?:${sub.appendTo()})`;
+            else out += sub.appendTo();
+            break;
+          case _a12.Op.ALTERNATE: {
+            let sep = "";
+            for (let sub of this.subs) {
+              out += sep;
+              sep = "|";
+              out += sub.appendTo();
+            }
+            break;
+          }
+          case _a12.Op.LITERAL:
+            if ((this.flags & RE2Flags.FOLD_CASE) !== 0) out += "(?i:";
+            for (let rune of this.runes) out += Utils.escapeRune(rune);
+            if ((this.flags & RE2Flags.FOLD_CASE) !== 0) out += ")";
+            break;
+          case _a12.Op.ANY_CHAR_NOT_NL:
+            out += "(?-s:.)";
+            break;
+          case _a12.Op.ANY_CHAR:
+            out += "(?s:.)";
+            break;
+          case _a12.Op.PLB:
+            out += `(?<=${this.subs[0].appendTo()})`;
+            break;
+          case _a12.Op.NLB:
+            out += `(?<!${this.subs[0].appendTo()})`;
+            break;
+          case _a12.Op.CAPTURE:
+            if (this.name === null || this.name.length === 0) out += "(";
+            else out += `(?P<${this.name}>`;
+            if (this.subs[0].op !== _a12.Op.EMPTY_MATCH) out += this.subs[0].appendTo();
+            out += ")";
+            break;
+          case _a12.Op.BEGIN_TEXT:
+            out += "\\A";
+            break;
+          case _a12.Op.END_TEXT:
+            if ((this.flags & RE2Flags.WAS_DOLLAR) !== 0) out += "(?-m:$)";
+            else out += "\\z";
+            break;
+          case _a12.Op.BEGIN_LINE:
+            out += "^";
+            break;
+          case _a12.Op.END_LINE:
+            out += "$";
+            break;
+          case _a12.Op.WORD_BOUNDARY:
+            out += "\\b";
+            break;
+          case _a12.Op.NO_WORD_BOUNDARY:
+            out += "\\B";
+            break;
+          case _a12.Op.CHAR_CLASS:
+            if (this.runes.length % 2 !== 0) {
+              out += "[invalid char class]";
+              break;
+            }
+            out += "[";
+            if (this.runes.length === 0) out += "^\\x00-\\x{10FFFF}";
+            else if (this.runes[0] === 0 && this.runes[this.runes.length - 1] === Unicode.MAX_RUNE) {
+              out += "^";
+              for (let i = 1; i < this.runes.length - 1; i += 2) {
+                const lo = this.runes[i] + 1;
+                const hi = this.runes[i + 1] - 1;
+                out += _a12.quoteIfHyphen(lo);
+                out += Utils.escapeRune(lo);
+                if (lo !== hi) {
+                  out += "-";
+                  out += _a12.quoteIfHyphen(hi);
+                  out += Utils.escapeRune(hi);
+                }
+              }
+            } else for (let i = 0; i < this.runes.length; i += 2) {
+              const lo = this.runes[i];
+              const hi = this.runes[i + 1];
+              out += _a12.quoteIfHyphen(lo);
+              out += Utils.escapeRune(lo);
+              if (lo !== hi) {
+                out += "-";
+                out += _a12.quoteIfHyphen(hi);
+                out += Utils.escapeRune(hi);
+              }
+            }
+            out += "]";
+            break;
+          default:
+            out += this.op;
+        }
+        return out;
+      }
+      maxCap() {
+        let m = 0;
+        if (this.op === _a12.Op.CAPTURE) m = this.cap;
+        if (this.subs !== null) for (let sub of this.subs) {
+          const n = sub.maxCap();
+          if (m < n) m = n;
+        }
+        return m;
+      }
+      equals(that) {
+        if (!(that !== null && that instanceof _a12)) return false;
+        if (this.op !== that.op) return false;
+        switch (this.op) {
+          case _a12.Op.END_TEXT:
+            if ((this.flags & RE2Flags.WAS_DOLLAR) !== (that.flags & RE2Flags.WAS_DOLLAR)) return false;
+            break;
+          case _a12.Op.LITERAL:
+          case _a12.Op.CHAR_CLASS:
+            if ((this.flags & RE2Flags.FOLD_CASE) !== (that.flags & RE2Flags.FOLD_CASE)) return false;
+            if (this.runes === null && that.runes === null) break;
+            if (this.runes === null || that.runes === null) return false;
+            if (this.runes.length !== that.runes.length) return false;
+            for (let i = 0; i < this.runes.length; i++) if (this.runes[i] !== that.runes[i]) return false;
+            break;
+          case _a12.Op.ALTERNATE:
+          case _a12.Op.CONCAT:
+            if (this.subs.length !== that.subs.length) return false;
+            for (let i = 0; i < this.subs.length; ++i) if (!this.subs[i].equals(that.subs[i])) return false;
+            break;
+          case _a12.Op.STAR:
+          case _a12.Op.PLUS:
+          case _a12.Op.QUEST:
+            if ((this.flags & RE2Flags.NON_GREEDY) !== (that.flags & RE2Flags.NON_GREEDY) || !this.subs[0].equals(that.subs[0])) return false;
+            break;
+          case _a12.Op.REPEAT:
+            if ((this.flags & RE2Flags.NON_GREEDY) !== (that.flags & RE2Flags.NON_GREEDY) || this.min !== that.min || this.max !== that.max || !this.subs[0].equals(that.subs[0])) return false;
+            break;
+          case _a12.Op.CAPTURE:
+            if (this.cap !== that.cap || (this.name === null ? that.name !== null : this.name !== that.name) || !this.subs[0].equals(that.subs[0])) return false;
+            break;
+          case _a12.Op.PLB:
+          case _a12.Op.NLB:
+            if (this.lb !== that.lb || !this.subs[0].equals(that.subs[0])) return false;
+        }
+        return true;
+      }
+    }, __publicField(_a12, "Op", createEnum([
+      "NO_MATCH",
+      "EMPTY_MATCH",
+      "LITERAL",
+      "CHAR_CLASS",
+      "ANY_CHAR_NOT_NL",
+      "ANY_CHAR",
+      "BEGIN_LINE",
+      "END_LINE",
+      "BEGIN_TEXT",
+      "END_TEXT",
+      "WORD_BOUNDARY",
+      "NO_WORD_BOUNDARY",
+      "CAPTURE",
+      "STAR",
+      "PLUS",
+      "QUEST",
+      "REPEAT",
+      "CONCAT",
+      "ALTERNATE",
+      "PLB",
+      "NLB",
+      "LEFT_PAREN",
+      "VERTICAL_BAR"
+    ])), _a12);
+    RegexpWalker = class {
+      static walk(root2, handler) {
+        const stack = [];
+        let re = root2;
+        let result;
+        for (; ; ) {
+          if (re.subs.length === 0) result = handler.leaf(re);
+          else {
+            const state = handler.enter(re);
+            if (state.result === void 0) {
+              stack.push({
+                re,
+                state,
+                i: 0
+              });
+              re = re.subs[0];
+              continue;
+            }
+            result = state.result;
+          }
+          for (; ; ) {
+            if (stack.length === 0) return result;
+            const frame = stack[stack.length - 1];
+            handler.child(frame.re, frame.state, result, frame.i);
+            frame.i++;
+            if (frame.state.result === void 0 && frame.i < frame.re.subs.length) {
+              re = frame.re.subs[frame.i];
+              break;
+            }
+            stack.pop();
+            result = frame.state.result !== void 0 ? frame.state.result : handler.leave(frame.re, frame.state);
+          }
+        }
+      }
+    };
+    AhoCorasick = class {
+      constructor(words, alphabetSize) {
+        const edges = /* @__PURE__ */ new Map();
+        const parent = [0];
+        const unit = [0];
+        const depth = [0];
+        const terminal = [0];
+        for (const word of words) {
+          let node = 0;
+          for (let i = 0; i < word.length; i++) {
+            const key = node * alphabetSize + word[i];
+            let child = edges.get(key);
+            if (child === void 0) {
+              child = parent.length;
+              edges.set(key, child);
+              parent.push(node);
+              unit.push(word[i]);
+              depth.push(depth[node] + 1);
+              terminal.push(0);
+            }
+            node = child;
+          }
+          terminal[node] = 1;
+        }
+        const numNodes = parent.length;
+        const children = new Int32Array(numNodes - 1);
+        for (let c = 1; c < numNodes; c++) children[c - 1] = c;
+        children.sort((a, b) => parent[a] - parent[b] || unit[a] - unit[b]);
+        const childStart = new Int32Array(numNodes + 1);
+        for (let c = 1; c < numNodes; c++) childStart[parent[c] + 1]++;
+        for (let n = 0; n < numNodes; n++) childStart[n + 1] += childStart[n];
+        const childUnit = new Int32Array(numNodes - 1);
+        for (let k = 0; k < children.length; k++) childUnit[k] = unit[children[k]];
+        this.childStart = childStart;
+        this.childUnit = childUnit;
+        this.childNode = children;
+        const byDepth = new Int32Array(numNodes);
+        for (let n = 0; n < numNodes; n++) byDepth[n] = n;
+        byDepth.sort((a, b) => depth[a] - depth[b]);
+        const fail = new Int32Array(numNodes);
+        const match = Uint8Array.from(terminal);
+        for (let k = 1; k < numNodes; k++) {
+          const c = byDepth[k];
+          const p = parent[c];
+          if (p !== 0) {
+            let f = fail[p];
+            let next = this.next(f, unit[c]);
+            while (next < 0 && f !== 0) {
+              f = fail[f];
+              next = this.next(f, unit[c]);
+            }
+            fail[c] = next >= 0 ? next : 0;
+          }
+          match[c] |= match[fail[c]];
+        }
+        this.fail = fail;
+        this.match = match;
+      }
+      next(node, u) {
+        let lo = this.childStart[node];
+        let hi = this.childStart[node + 1];
+        const units = this.childUnit;
+        while (lo < hi) {
+          const mid = lo + hi >> 1;
+          const m = units[mid];
+          if (m === u) return this.childNode[mid];
+          if (m < u) lo = mid + 1;
+          else hi = mid;
+        }
+        return -1;
+      }
+      advance(node, u) {
+        for (; ; ) {
+          const next = this.next(node, u);
+          if (next >= 0) return next;
+          if (node === 0) return 0;
+          node = this.fail[node];
+        }
+      }
+      searchUTF16(charSeq, start2, end) {
+        let node = 0;
+        for (let i = start2; i < end; i++) {
+          node = this.advance(node, charSeq.charCodeAt(i));
+          if (this.match[node] === 1) return true;
+        }
+        return false;
+      }
+      searchUTF8(bytes, start2, end) {
+        let node = 0;
+        for (let i = start2; i < end; i++) {
+          node = this.advance(node, bytes[i]);
+          if (this.match[node] === 1) return true;
+        }
+        return false;
+      }
+    };
+    Prefilter = (_a13 = class {
+      constructor(type) {
+        this.type = type;
+        this.subs = [];
+        this.str = "";
+        this.bytes = null;
+        this.cost = type === _a13.Type.EXACT ? 1 : 0;
+        this.allExact = false;
+        this.ac16 = null;
+        this.ac8 = null;
+      }
+      automaton16() {
+        if (this.ac16 === null) {
+          const words = this.subs.map((s) => {
+            const arr = new Array(s.str.length);
+            for (let i = 0; i < s.str.length; i++) arr[i] = s.str.charCodeAt(i);
+            return arr;
+          });
+          this.ac16 = new AhoCorasick(words, 65536);
+        }
+        return this.ac16;
+      }
+      automaton8() {
+        if (this.ac8 === null) this.ac8 = new AhoCorasick(this.subs.map((s) => s.bytes), 256);
+        return this.ac8;
+      }
+      eval(input, pos) {
+        switch (this.type) {
+          case _a13.Type.NONE:
+            return true;
+          case _a13.Type.EXACT:
+            return input.hasString(this, pos);
+          case _a13.Type.AND:
+            for (let i = 0; i < this.subs.length; i++) if (!this.subs[i].eval(input, pos)) return false;
+            return true;
+          case _a13.Type.OR:
+            if (this.allExact) return input.hasAnyString(this, pos);
+            for (let i = 0; i < this.subs.length; i++) if (this.subs[i].eval(input, pos)) return true;
+            return false;
+          default:
+            return true;
+        }
+      }
+    }, __publicField(_a13, "Type", {
+      NONE: 0,
+      EXACT: 1,
+      AND: 2,
+      OR: 3
+    }), __publicField(_a13, "MAX_SCANS", 32), __publicField(_a13, "MAX_AC_UNITS", 1 << 18), _a13);
+    PrefilterTree = (_a14 = class {
+      static build(re) {
+        if (!re) return new Prefilter(Prefilter.Type.NONE);
+        return RegexpWalker.walk(re, _a14.WALKER);
+      }
+      static leaf(re) {
+        if (re.op !== Regexp.Op.LITERAL) return new Prefilter(Prefilter.Type.NONE);
+        if (re.runes.length === 0 || (re.flags & RE2Flags.FOLD_CASE) !== 0) return new Prefilter(Prefilter.Type.NONE);
+        let str = "";
+        for (let i = 0; i < re.runes.length; i++) {
+          if (Unicode.isUnsearchable(re.runes[i])) return new Prefilter(Prefilter.Type.NONE);
+          str += String.fromCodePoint(re.runes[i]);
+        }
+        const pf = new Prefilter(Prefilter.Type.EXACT);
+        pf.str = str;
+        pf.bytes = Utils.stringToUtf8ByteArray(pf.str);
+        return pf;
+      }
+      static enter(re) {
+        switch (re.op) {
+          case Regexp.Op.CAPTURE:
+          case Regexp.Op.PLUS:
+            return { sub: null };
+          case Regexp.Op.REPEAT:
+            if (re.min >= 1) return { sub: null };
+            return { result: new Prefilter(Prefilter.Type.NONE) };
+          case Regexp.Op.CONCAT:
+            return {
+              pf: new Prefilter(Prefilter.Type.AND),
+              subs: []
+            };
+          case Regexp.Op.ALTERNATE:
+            return {
+              pf: new Prefilter(Prefilter.Type.OR),
+              subs: []
+            };
+          default:
+            return { result: new Prefilter(Prefilter.Type.NONE) };
+        }
+      }
+      static child(re, state, s) {
+        if (state.subs === void 0) {
+          state.sub = s;
+          return;
+        }
+        if (state.pf.type === Prefilter.Type.AND) {
+          if (s.type === Prefilter.Type.NONE) return;
+          if (s.type === Prefilter.Type.AND) {
+            for (let j = 0; j < s.subs.length; j++) state.subs.push(s.subs[j]);
+            return;
+          }
+          state.subs.push(s);
+          return;
+        }
+        if (s.type === Prefilter.Type.NONE) {
+          state.result = new Prefilter(Prefilter.Type.NONE);
+          return;
+        }
+        if (s.type === Prefilter.Type.OR) {
+          for (let j = 0; j < s.subs.length; j++) state.subs.push(s.subs[j]);
+          return;
+        }
+        state.subs.push(s);
+      }
+      static leave(re, state) {
+        if (state.subs === void 0) return state.sub;
+        const pf = state.pf;
+        const seen = /* @__PURE__ */ new Set();
+        const subs = [];
+        for (const sub of state.subs) {
+          if (sub.type === Prefilter.Type.EXACT) {
+            if (seen.has(sub.str)) continue;
+            seen.add(sub.str);
+          }
+          subs.push(sub);
+        }
+        if (pf.type === Prefilter.Type.AND) {
+          const kept = [];
+          let cost2 = 0;
+          for (const sub of subs) {
+            if (cost2 + sub.cost > Prefilter.MAX_SCANS) continue;
+            kept.push(sub);
+            cost2 += sub.cost;
+          }
+          if (kept.length === 0) return new Prefilter(Prefilter.Type.NONE);
+          if (kept.length === 1) return kept[0];
+          pf.subs = kept;
+          pf.cost = cost2;
+          return pf;
+        }
+        if (subs.length === 0) return new Prefilter(Prefilter.Type.NONE);
+        if (subs.length === 1) return subs[0];
+        pf.subs = subs;
+        let allExact = true;
+        let cost = 0;
+        let units = 0;
+        for (const sub of subs) {
+          if (sub.type !== Prefilter.Type.EXACT) allExact = false;
+          else units += sub.bytes.length;
+          cost += sub.cost;
+        }
+        if (allExact) {
+          if (units > Prefilter.MAX_AC_UNITS) return new Prefilter(Prefilter.Type.NONE);
+          pf.allExact = true;
+          pf.cost = 1;
+          return pf;
+        }
+        if (cost > Prefilter.MAX_SCANS) return new Prefilter(Prefilter.Type.NONE);
+        pf.cost = cost;
+        return pf;
+      }
+    }, __publicField(_a14, "WALKER", {
+      leaf: (re) => _a14.leaf(re),
+      enter: (re) => _a14.enter(re),
+      child: (re, state, result) => _a14.child(re, state, result),
+      leave: (re, state) => _a14.leave(re, state)
+    }), _a14);
+    PatchList = class {
+      /**
+      * @param {number} head - Encoded pointer to the start of the patch list.
+      * @param {number} tail - Encoded pointer to the end of the patch list.
+      */
+      constructor(head = 0, tail = 0) {
+        this.head = head;
+        this.tail = tail;
+      }
+    };
+    Prog = class {
+      constructor() {
+        this.inst = [];
+        this.start = 0;
+        this.numCap = 2;
+        this.lbStarts = [];
+        this.numLb = 0;
+        this.lbInst = null;
+      }
+      getInst(pc) {
+        return this.inst[pc];
+      }
+      numInst() {
+        return this.inst.length;
+      }
+      addInst(op) {
+        this.inst.push(new Inst(op));
+      }
+      markLookbehindInsts() {
+        const lbInst = new Uint8Array(this.inst.length);
+        const pending = this.lbStarts.slice();
+        while (pending.length > 0) {
+          const pc = pending.pop();
+          if (pc === 0 || lbInst[pc] === 1) continue;
+          lbInst[pc] = 1;
+          const i = this.inst[pc];
+          switch (i.op) {
+            case Inst.ALT:
+            case Inst.ALT_MATCH:
+              pending.push(i.out, i.arg);
+              break;
+            case Inst.MATCH:
+            case Inst.FAIL:
+              break;
+            default:
+              pending.push(i.out);
+          }
+        }
+        this.lbInst = lbInst;
+      }
+      skipNop(pc) {
+        let i = this.inst[pc];
+        while (i.op === Inst.NOP || i.op === Inst.CAPTURE) {
+          i = this.inst[pc];
+          pc = i.out;
+        }
+        return i;
+      }
+      /** @returns {[boolean, string]} */
+      prefix() {
+        let prefix = "";
+        let i = this.skipNop(this.start);
+        if (!Inst.isRuneOp(i.op) || i.runes.length !== 1) return [i.op === Inst.MATCH, prefix];
+        while (Inst.isRuneOp(i.op) && i.runes.length === 1 && (i.arg & RE2Flags.FOLD_CASE) === 0 && !Unicode.isUnsearchable(i.runes[0])) {
+          prefix += String.fromCodePoint(i.runes[0]);
+          i = this.skipNop(i.out);
+        }
+        return [i.op === Inst.MATCH, prefix];
+      }
+      startCond() {
+        let flag = 0;
+        let pc = this.start;
+        loop: for (; ; ) {
+          const i = this.inst[pc];
+          switch (i.op) {
+            case Inst.EMPTY_WIDTH:
+              flag |= i.arg;
+              break;
+            case Inst.FAIL:
+              return -1;
+            case Inst.CAPTURE:
+            case Inst.NOP:
+              break;
+            default:
+              break loop;
+          }
+          pc = i.out;
+        }
+        return flag;
+      }
+      patch(l, val) {
+        let head = l.head;
+        while (head !== 0) {
+          const i = this.inst[head >> 1];
+          if ((head & 1) === 0) {
+            head = i.out;
+            i.out = val;
+          } else {
+            head = i.arg;
+            i.arg = val;
+          }
+        }
+      }
+      append(l1, l2) {
+        if (l1.head === 0) return l2;
+        if (l2.head === 0) return l1;
+        const i = this.inst[l1.tail >> 1];
+        if ((l1.tail & 1) === 0) i.out = l2.head;
+        else i.arg = l2.head;
+        return new PatchList(l1.head, l2.tail);
+      }
+      /**
+      *
+      * @returns {string}
+      */
+      toString() {
+        let out = "";
+        for (let pc = 0; pc < this.inst.length; pc++) {
+          const len = out.length;
+          out += pc;
+          if (pc === this.start) out += "*";
+          out += "        ".substring(out.length - len);
+          out += this.inst[pc];
+          out += "\n";
+        }
+        return out;
+      }
+    };
+    ANY_RUNE_NOT_NL = new Int32Array([
+      0,
+      Codepoint.CODES["\n"] - 1,
+      Codepoint.CODES["\n"] + 1,
+      Unicode.MAX_RUNE
+    ]);
+    ANY_RUNE = new Int32Array([0, Unicode.MAX_RUNE]);
+    Frag = class {
+      constructor(i = 0, out = new PatchList(), nullable = false) {
+        this.i = i;
+        this.out = out;
+        this.nullable = nullable;
+      }
+    };
+    Compiler = class Compiler2 {
+      static compileRegexp(re) {
+        const c = new Compiler2();
+        const f = c.compile(re);
+        c.prog.patch(f.out, c.newInst(Inst.MATCH).i);
+        c.prog.start = f.i;
+        c.prog.markLookbehindInsts();
+        return c.prog;
+      }
+      static compileSet(regexps) {
+        const c = new Compiler2();
+        if (regexps.length === 0) {
+          c.prog.start = c.newInst(Inst.FAIL).i;
+          c.prog.markLookbehindInsts();
+          return c.prog;
+        }
+        let starts = [];
+        for (let i = 0; i < regexps.length; i++) {
+          c.lbOffset = c.prog.numLb;
+          const f = c.compile(regexps[i]);
+          const m = c.newInst(Inst.MATCH);
+          c.prog.getInst(m.i).arg = i;
+          c.prog.patch(f.out, m.i);
+          starts.push(f.i);
+        }
+        let start2 = starts[0];
+        for (let i = 1; i < starts.length; i++) {
+          const f = c.newInst(Inst.ALT);
+          const inst = c.prog.getInst(f.i);
+          inst.out = start2;
+          inst.arg = starts[i];
+          start2 = f.i;
+        }
+        c.prog.start = start2;
+        c.prog.markLookbehindInsts();
+        return c.prog;
+      }
+      constructor() {
+        this.prog = new Prog();
+        this.newInst(Inst.FAIL);
+        this.lbOffset = 0;
+        this.runeCache = /* @__PURE__ */ new Map();
+        this.walker = {
+          leaf: (re) => this.leaf(re),
+          enter: (re) => this.enter(re),
+          child: (re, state, result) => this.child(re, state, result),
+          leave: (re, state) => this.leave(re, state)
+        };
+      }
+      newInst(op) {
+        this.prog.addInst(op);
+        return new Frag(this.prog.numInst() - 1, new PatchList(), true);
+      }
+      nop() {
+        const f = this.newInst(Inst.NOP);
+        f.out = new PatchList(f.i << 1, f.i << 1);
+        return f;
+      }
+      fail() {
+        return new Frag();
+      }
+      cap(arg) {
+        const f = this.newInst(Inst.CAPTURE);
+        f.out = new PatchList(f.i << 1, f.i << 1);
+        this.prog.getInst(f.i).arg = arg;
+        if (this.prog.numCap < arg + 1) this.prog.numCap = arg + 1;
+        return f;
+      }
+      cat(f1, f2) {
+        if (f1.i === 0 || f2.i === 0) {
+          this.prog.patch(f1.out, 0);
+          this.prog.patch(f2.out, 0);
+          return this.fail();
+        }
+        this.prog.patch(f1.out, f2.i);
+        return new Frag(f1.i, f2.out, f1.nullable && f2.nullable);
+      }
+      alt(f1, f2) {
+        if (f1.i === 0) return f2;
+        if (f2.i === 0) return f1;
+        const f = this.newInst(Inst.ALT);
+        const i = this.prog.getInst(f.i);
+        i.out = f1.i;
+        i.arg = f2.i;
+        f.out = this.prog.append(f1.out, f2.out);
+        f.nullable = f1.nullable || f2.nullable;
+        return f;
+      }
+      loop(f1, nongreedy) {
+        const f = this.newInst(Inst.ALT);
+        const i = this.prog.getInst(f.i);
+        if (nongreedy) {
+          i.arg = f1.i;
+          f.out = new PatchList(f.i << 1, f.i << 1);
+        } else {
+          i.out = f1.i;
+          f.out = new PatchList(f.i << 1 | 1, f.i << 1 | 1);
+        }
+        this.prog.patch(f1.out, f.i);
+        return f;
+      }
+      quest(f1, nongreedy) {
+        if (f1.i === 0) return this.nop();
+        const f = this.newInst(Inst.ALT);
+        const i = this.prog.getInst(f.i);
+        if (nongreedy) {
+          i.arg = f1.i;
+          f.out = new PatchList(f.i << 1, f.i << 1);
+        } else {
+          i.out = f1.i;
+          f.out = new PatchList(f.i << 1 | 1, f.i << 1 | 1);
+        }
+        f.out = this.prog.append(f.out, f1.out);
+        return f;
+      }
+      star(f1, nongreedy) {
+        if (f1.i === 0) return this.nop();
+        if (f1.nullable) return this.quest(this.plus(f1, nongreedy), nongreedy);
+        return this.loop(f1, nongreedy);
+      }
+      plus(f1, nongreedy) {
+        if (f1.i === 0) return this.fail();
+        return new Frag(f1.i, this.loop(f1, nongreedy).out, f1.nullable);
+      }
+      empty(op) {
+        const f = this.newInst(Inst.EMPTY_WIDTH);
+        this.prog.getInst(f.i).arg = op;
+        f.out = new PatchList(f.i << 1, f.i << 1);
+        return f;
+      }
+      rune(runes, flags) {
+        const f = this.newInst(Inst.RUNE);
+        f.nullable = false;
+        const i = this.prog.getInst(f.i);
+        i.runes = runes;
+        flags &= RE2Flags.FOLD_CASE;
+        if (runes.length !== 1 || Unicode.simpleFold(runes[0]) === runes[0]) flags &= ~RE2Flags.FOLD_CASE;
+        i.arg = flags;
+        f.out = new PatchList(f.i << 1, f.i << 1);
+        if ((flags & RE2Flags.FOLD_CASE) === 0 && runes.length === 1 || runes.length === 2 && runes[0] === runes[1]) i.op = Inst.RUNE1;
+        else if (runes.length === 2 && runes[0] === 0 && runes[1] === Unicode.MAX_RUNE) i.op = Inst.RUNE_ANY;
+        else if (runes.length === 4 && runes[0] === 0 && runes[1] === Codepoint.CODES["\n"] - 1 && runes[2] === Codepoint.CODES["\n"] + 1 && runes[3] === Unicode.MAX_RUNE) i.op = Inst.RUNE_ANY_NOT_NL;
+        return f;
+      }
+      lookBehind(a, parsedLb) {
+        const lb = Math.sign(parsedLb) * (Math.abs(parsedLb) + this.lbOffset);
+        const id = this.newInst(Inst.LB_WRITE);
+        this.prog.getInst(id.i).arg = lb;
+        const any = this.rune(ANY_RUNE, 0);
+        const dotStar = this.star(any, true);
+        const lbAutomaton = this.cat(dotStar, a);
+        this.prog.patch(lbAutomaton.out, id.i);
+        const checkId = this.newInst(Inst.LB_CHECK);
+        this.prog.getInst(checkId.i).arg = lb;
+        this.prog.lbStarts.push(lbAutomaton.i);
+        if (Math.abs(lb) > this.prog.numLb) this.prog.numLb = Math.abs(lb);
+        checkId.out = new PatchList(checkId.i << 1, checkId.i << 1);
+        return checkId;
+      }
+      compile(re) {
+        return RegexpWalker.walk(re, this.walker);
+      }
+      leaf(re) {
+        switch (re.op) {
+          case Regexp.Op.NO_MATCH:
+            return this.fail();
+          case Regexp.Op.EMPTY_MATCH:
+            return this.nop();
+          case Regexp.Op.LITERAL: {
+            if (re.runes.length === 0) return this.nop();
+            let f = null;
+            for (let r of re.runes) {
+              let singleRune = this.runeCache.get(r);
+              if (singleRune === void 0) {
+                singleRune = new Int32Array([r]);
+                this.runeCache.set(r, singleRune);
+              }
+              const f1 = this.rune(singleRune, re.flags);
+              f = f === null ? f1 : this.cat(f, f1);
+            }
+            return f;
+          }
+          case Regexp.Op.CHAR_CLASS:
+            return this.rune(re.runes, re.flags);
+          case Regexp.Op.ANY_CHAR_NOT_NL:
+            return this.rune(ANY_RUNE_NOT_NL, 0);
+          case Regexp.Op.ANY_CHAR:
+            return this.rune(ANY_RUNE, 0);
+          case Regexp.Op.BEGIN_LINE:
+            return this.empty(Utils.EMPTY_BEGIN_LINE);
+          case Regexp.Op.END_LINE:
+            return this.empty(Utils.EMPTY_END_LINE);
+          case Regexp.Op.BEGIN_TEXT:
+            return this.empty(Utils.EMPTY_BEGIN_TEXT);
+          case Regexp.Op.END_TEXT:
+            return this.empty(Utils.EMPTY_END_TEXT);
+          case Regexp.Op.WORD_BOUNDARY:
+            return this.empty(Utils.EMPTY_WORD_BOUNDARY);
+          case Regexp.Op.NO_WORD_BOUNDARY:
+            return this.empty(Utils.EMPTY_NO_WORD_BOUNDARY);
+          case Regexp.Op.CONCAT:
+          case Regexp.Op.ALTERNATE:
+            return this.nop();
+          default:
+            throw new RE2JSCompileException("regexp: unhandled case in compile");
+        }
+      }
+      enter(re) {
+        switch (re.op) {
+          case Regexp.Op.PLB:
+          case Regexp.Op.NLB:
+          case Regexp.Op.STAR:
+          case Regexp.Op.PLUS:
+          case Regexp.Op.QUEST:
+            return { sub: null };
+          case Regexp.Op.CAPTURE:
+            return {
+              bra: this.cap(re.cap << 1),
+              sub: null
+            };
+          case Regexp.Op.CONCAT:
+          case Regexp.Op.ALTERNATE:
+            return { f: null };
+          default:
+            throw new RE2JSCompileException("regexp: unhandled case in compile");
+        }
+      }
+      child(re, state, f1) {
+        if (re.op === Regexp.Op.CONCAT) state.f = state.f === null ? f1 : this.cat(state.f, f1);
+        else if (re.op === Regexp.Op.ALTERNATE) state.f = state.f === null ? f1 : this.alt(state.f, f1);
+        else state.sub = f1;
+      }
+      leave(re, state) {
+        switch (re.op) {
+          case Regexp.Op.PLB:
+          case Regexp.Op.NLB:
+            return this.lookBehind(state.sub, re.lb);
+          case Regexp.Op.CAPTURE: {
+            const ket = this.cap(re.cap << 1 | 1);
+            return this.cat(this.cat(state.bra, state.sub), ket);
+          }
+          case Regexp.Op.STAR:
+            return this.star(state.sub, (re.flags & RE2Flags.NON_GREEDY) !== 0);
+          case Regexp.Op.PLUS:
+            return this.plus(state.sub, (re.flags & RE2Flags.NON_GREEDY) !== 0);
+          case Regexp.Op.QUEST:
+            return this.quest(state.sub, (re.flags & RE2Flags.NON_GREEDY) !== 0);
+          case Regexp.Op.CONCAT:
+          case Regexp.Op.ALTERNATE:
+            return state.f;
+          default:
+            throw new RE2JSCompileException("regexp: unhandled case in compile");
+        }
+      }
+    };
+    Simplify = (_a15 = class {
+      static simplify(re) {
+        if (re === null) return null;
+        return RegexpWalker.walk(re, _a15.WALKER);
+      }
+      static leaf(re) {
+        if (re.op === Regexp.Op.CHAR_CLASS) {
+          if (re.runes === null) return re;
+          if (re.runes.length === 0) return new Regexp(Regexp.Op.NO_MATCH);
+          if (re.runes.length === 2 && re.runes[0] === 0 && re.runes[1] === Unicode.MAX_RUNE) return new Regexp(Regexp.Op.ANY_CHAR);
+          if (re.runes.length === 4 && re.runes[0] === 0 && re.runes[1] === Codepoint.CODES["\n"] - 1 && re.runes[2] === Codepoint.CODES["\n"] + 1 && re.runes[3] === Unicode.MAX_RUNE) return new Regexp(Regexp.Op.ANY_CHAR_NOT_NL);
+        }
+        return re;
+      }
+      static enter(re) {
+        switch (re.op) {
+          case Regexp.Op.PLB:
+          case Regexp.Op.NLB:
+          case Regexp.Op.CAPTURE:
+          case Regexp.Op.STAR:
+          case Regexp.Op.PLUS:
+          case Regexp.Op.QUEST:
+            return { sub: null };
+          case Regexp.Op.CONCAT:
+          case Regexp.Op.ALTERNATE:
+            return {
+              subs: [],
+              changed: false
+            };
+          case Regexp.Op.REPEAT:
+            if (re.min === 0 && re.max === 0) return { result: new Regexp(Regexp.Op.EMPTY_MATCH) };
+            return { sub: null };
+          default:
+            return { result: re };
+        }
+      }
+      static child(re, state, nsub, i) {
+        if (state.subs === void 0) {
+          state.sub = nsub;
+          return;
+        }
+        if (nsub !== re.subs[i]) state.changed = true;
+        if (re.op === Regexp.Op.CONCAT) {
+          if (nsub.op === Regexp.Op.NO_MATCH) {
+            state.result = new Regexp(Regexp.Op.NO_MATCH);
+            return;
+          }
+          if (nsub.op === Regexp.Op.EMPTY_MATCH) {
+            state.changed = true;
+            return;
+          }
+          if (nsub.op === Regexp.Op.CONCAT) {
+            state.changed = true;
+            for (let j = 0; j < nsub.subs.length; j++) state.subs.push(nsub.subs[j]);
+            return;
+          }
+        } else {
+          if (nsub.op === Regexp.Op.NO_MATCH) {
+            state.changed = true;
+            return;
+          }
+          if (nsub.op === Regexp.Op.ALTERNATE) {
+            state.changed = true;
+            for (let j = 0; j < nsub.subs.length; j++) state.subs.push(nsub.subs[j]);
+            return;
+          }
+        }
+        state.subs.push(nsub);
+      }
+      static leave(re, state) {
+        switch (re.op) {
+          case Regexp.Op.PLB:
+          case Regexp.Op.NLB:
+          case Regexp.Op.CAPTURE: {
+            const sub = state.sub;
+            if (sub !== re.subs[0]) {
+              const nre = Regexp.fromRegexp(re);
+              nre.runes = /* @__PURE__ */ new Int32Array(0);
+              nre.subs = [sub];
+              return nre;
+            }
+            return re;
+          }
+          case Regexp.Op.CONCAT:
+          case Regexp.Op.ALTERNATE:
+            if (state.changed) {
+              const newSubs = state.subs;
+              if (newSubs.length === 0) return new Regexp(re.op === Regexp.Op.CONCAT ? Regexp.Op.EMPTY_MATCH : Regexp.Op.NO_MATCH);
+              if (newSubs.length === 1) return newSubs[0];
+              const nre = Regexp.fromRegexp(re);
+              nre.runes = /* @__PURE__ */ new Int32Array(0);
+              nre.subs = newSubs;
+              return nre;
+            }
+            return re;
+          case Regexp.Op.STAR:
+          case Regexp.Op.PLUS:
+          case Regexp.Op.QUEST:
+            return _a15.simplify1(re.op, re.flags, state.sub, re);
+          case Regexp.Op.REPEAT:
+            return _a15.simplifyRepeat(re, state.sub);
+          default:
+            return re;
+        }
+      }
+      static simplifyRepeat(re, sub) {
+        if (re.max === -1) {
+          if (re.min === 0) return _a15.simplify1(Regexp.Op.STAR, re.flags, sub, null);
+          if (re.min === 1) return _a15.simplify1(Regexp.Op.PLUS, re.flags, sub, null);
+          const subs = [];
+          for (let i = 0; i < re.min - 1; i++) subs.push(sub);
+          subs.push(_a15.simplify1(Regexp.Op.PLUS, re.flags, sub, null));
+          return _a15.concat(subs);
+        }
+        if (re.min === 1 && re.max === 1) return sub;
+        let prefixSubs = null;
+        if (re.min > 0) {
+          prefixSubs = [];
+          for (let i = 0; i < re.min; i++) prefixSubs.push(sub);
+        }
+        if (re.max > re.min) {
+          let suffix = _a15.simplify1(Regexp.Op.QUEST, re.flags, sub, null);
+          for (let i = re.min + 1; i < re.max; i++) suffix = _a15.simplify1(Regexp.Op.QUEST, re.flags, _a15.concat([sub, suffix]), null);
+          if (prefixSubs === null) return suffix;
+          prefixSubs.push(suffix);
+        }
+        if (prefixSubs !== null) return _a15.concat(prefixSubs);
+        return new Regexp(Regexp.Op.NO_MATCH);
+      }
+      static concat(subs) {
+        const newSubs = [];
+        for (let i = 0; i < subs.length; i++) {
+          const sub = subs[i];
+          if (sub.op === Regexp.Op.NO_MATCH) return new Regexp(Regexp.Op.NO_MATCH);
+          if (sub.op === Regexp.Op.EMPTY_MATCH) continue;
+          if (sub.op === Regexp.Op.CONCAT) {
+            for (let j = 0; j < sub.subs.length; j++) newSubs.push(sub.subs[j]);
+            continue;
+          }
+          newSubs.push(sub);
+        }
+        if (newSubs.length === 0) return new Regexp(Regexp.Op.EMPTY_MATCH);
+        if (newSubs.length === 1) return newSubs[0];
+        const nre = new Regexp(Regexp.Op.CONCAT);
+        nre.subs = newSubs;
+        return nre;
+      }
+      static simplify1(op, flags, sub, re) {
+        if (sub.op === Regexp.Op.EMPTY_MATCH) return sub;
+        if (sub.op === Regexp.Op.NO_MATCH) {
+          if (op === Regexp.Op.PLUS) return sub;
+          return new Regexp(Regexp.Op.EMPTY_MATCH);
+        }
+        if (op === sub.op && (flags & RE2Flags.NON_GREEDY) === (sub.flags & RE2Flags.NON_GREEDY)) return sub;
+        if (re !== null && re.op === op && (re.flags & RE2Flags.NON_GREEDY) === (flags & RE2Flags.NON_GREEDY) && sub === re.subs[0]) return re;
+        const nre = new Regexp(op);
+        nre.flags = flags;
+        nre.subs = [sub];
+        return nre;
+      }
+    }, __publicField(_a15, "WALKER", {
+      leaf: (re) => _a15.leaf(re),
+      enter: (re) => _a15.enter(re),
+      child: (re, state, result, i) => _a15.child(re, state, result, i),
+      leave: (re, state) => _a15.leave(re, state)
+    }), _a15);
+    CharGroup = class {
+      constructor(sign, cls) {
+        this.sign = sign;
+        this.cls = cls;
+      }
+    };
+    code1 = [48, 57];
+    code2 = [
+      9,
+      10,
+      12,
+      13,
+      32,
+      32
+    ];
+    code3 = [
+      48,
+      57,
+      65,
+      90,
+      95,
+      95,
+      97,
+      122
+    ];
+    PERL_GROUPS = /* @__PURE__ */ new Map([
+      ["\\d", new CharGroup(1, code1)],
+      ["\\D", new CharGroup(-1, code1)],
+      ["\\s", new CharGroup(1, code2)],
+      ["\\S", new CharGroup(-1, code2)],
+      ["\\w", new CharGroup(1, code3)],
+      ["\\W", new CharGroup(-1, code3)]
+    ]);
+    code4 = [
+      48,
+      57,
+      65,
+      90,
+      97,
+      122
+    ];
+    code5 = [
+      65,
+      90,
+      97,
+      122
+    ];
+    code6 = [0, 127];
+    code7 = [
+      9,
+      9,
+      32,
+      32
+    ];
+    code8 = [
+      0,
+      31,
+      127,
+      127
+    ];
+    code9 = [48, 57];
+    code10 = [33, 126];
+    code11 = [97, 122];
+    code12 = [32, 126];
+    code13 = [
+      33,
+      47,
+      58,
+      64,
+      91,
+      96,
+      123,
+      126
+    ];
+    code14 = [
+      9,
+      13,
+      32,
+      32
+    ];
+    code15 = [65, 90];
+    code16 = [
+      48,
+      57,
+      65,
+      90,
+      95,
+      95,
+      97,
+      122
+    ];
+    code17 = [
+      48,
+      57,
+      65,
+      70,
+      97,
+      102
+    ];
+    POSIX_GROUPS = /* @__PURE__ */ new Map([
+      ["[:alnum:]", new CharGroup(1, code4)],
+      ["[:^alnum:]", new CharGroup(-1, code4)],
+      ["[:alpha:]", new CharGroup(1, code5)],
+      ["[:^alpha:]", new CharGroup(-1, code5)],
+      ["[:ascii:]", new CharGroup(1, code6)],
+      ["[:^ascii:]", new CharGroup(-1, code6)],
+      ["[:blank:]", new CharGroup(1, code7)],
+      ["[:^blank:]", new CharGroup(-1, code7)],
+      ["[:cntrl:]", new CharGroup(1, code8)],
+      ["[:^cntrl:]", new CharGroup(-1, code8)],
+      ["[:digit:]", new CharGroup(1, code9)],
+      ["[:^digit:]", new CharGroup(-1, code9)],
+      ["[:graph:]", new CharGroup(1, code10)],
+      ["[:^graph:]", new CharGroup(-1, code10)],
+      ["[:lower:]", new CharGroup(1, code11)],
+      ["[:^lower:]", new CharGroup(-1, code11)],
+      ["[:print:]", new CharGroup(1, code12)],
+      ["[:^print:]", new CharGroup(-1, code12)],
+      ["[:punct:]", new CharGroup(1, code13)],
+      ["[:^punct:]", new CharGroup(-1, code13)],
+      ["[:space:]", new CharGroup(1, code14)],
+      ["[:^space:]", new CharGroup(-1, code14)],
+      ["[:upper:]", new CharGroup(1, code15)],
+      ["[:^upper:]", new CharGroup(-1, code15)],
+      ["[:word:]", new CharGroup(1, code16)],
+      ["[:^word:]", new CharGroup(-1, code16)],
+      ["[:xdigit:]", new CharGroup(1, code17)],
+      ["[:^xdigit:]", new CharGroup(-1, code17)]
+    ]);
+    CharClass = class CharClass2 {
+      static charClassToString(r, len) {
+        let result = "[";
+        for (let i = 0; i < len; i += 2) {
+          if (i > 0) result += " ";
+          const lo = r[i];
+          const hi = r[i + 1];
+          if (lo === hi) result += `0x${lo.toString(16)}`;
+          else result += `0x${lo.toString(16)}-0x${hi.toString(16)}`;
+        }
+        result += "]";
+        return result;
+      }
+      static sortRanges(array, len) {
+        const n = len >> 1;
+        const order = new Array(n);
+        for (let i = 0; i < n; i++) order[i] = i;
+        order.sort((a, b) => array[2 * a] - array[2 * b] || array[2 * b + 1] - array[2 * a + 1]);
+        const sorted = array.slice(0, len);
+        for (let i = 0; i < n; i++) {
+          array[2 * i] = sorted[2 * order[i]];
+          array[2 * i + 1] = sorted[2 * order[i] + 1];
+        }
+      }
+      /**
+      * @param {number[]|Int32Array} [r]
+      */
+      constructor(r = Utils.emptyInts()) {
+        this.r = r;
+        this.len = r.length;
+      }
+      toArray() {
+        if (this.r instanceof Int32Array) return this.len === this.r.length ? this.r : this.r.subarray(0, this.len);
+        return new Int32Array(this.len === this.r.length ? this.r : this.r.slice(0, this.len));
+      }
+      toGrowableArray() {
+        if (Array.isArray(this.r)) {
+          this.r.length = this.len;
+          return this.r;
+        }
+        return Array.from(this.r.subarray(0, this.len));
+      }
+      cleanClass() {
+        if (this.len < 4) return this;
+        CharClass2.sortRanges(this.r, this.len);
+        let w = 2;
+        for (let i = 2; i < this.len; i += 2) {
+          const lo = this.r[i];
+          const hi = this.r[i + 1];
+          if (lo <= this.r[w - 1] + 1) {
+            if (hi > this.r[w - 1]) this.r[w - 1] = hi;
+            continue;
+          }
+          this.r[w] = lo;
+          this.r[w + 1] = hi;
+          w += 2;
+        }
+        this.len = w;
+        return this;
+      }
+      appendLiteral(x, flags) {
+        return (flags & RE2Flags.FOLD_CASE) !== 0 ? this.appendFoldedRange(x, x) : this.appendRange(x, x);
+      }
+      appendRange(lo, hi) {
+        if (this.len > 0) {
+          for (let i = 2; i <= 4; i += 2) if (this.len >= i) {
+            const rlo = this.r[this.len - i];
+            const rhi = this.r[this.len - i + 1];
+            if (lo <= rhi + 1 && rlo <= hi + 1) {
+              if (lo < rlo) this.r[this.len - i] = lo;
+              if (hi > rhi) this.r[this.len - i + 1] = hi;
+              return this;
+            }
+          }
+        }
+        this.r[this.len++] = lo;
+        this.r[this.len++] = hi;
+        return this;
+      }
+      appendFoldedRange(lo, hi) {
+        if (lo <= Unicode.MIN_FOLD && hi >= Unicode.MAX_FOLD) return this.appendRange(lo, hi);
+        if (hi < Unicode.MIN_FOLD || lo > Unicode.MAX_FOLD) return this.appendRange(lo, hi);
+        if (lo < Unicode.MIN_FOLD) {
+          this.appendRange(lo, Unicode.MIN_FOLD - 1);
+          lo = Unicode.MIN_FOLD;
+        }
+        if (hi > Unicode.MAX_FOLD) {
+          this.appendRange(Unicode.MAX_FOLD + 1, hi);
+          hi = Unicode.MAX_FOLD;
+        }
+        for (let c = lo; c <= hi; c++) {
+          this.appendRange(c, c);
+          for (let f = Unicode.simpleFold(c); f !== c; f = Unicode.simpleFold(f)) this.appendRange(f, f);
+        }
+        return this;
+      }
+      appendClass(x) {
+        for (let i = 0; i < x.length; i += 2) this.appendRange(x[i], x[i + 1]);
+        return this;
+      }
+      appendFoldedClass(x) {
+        for (let i = 0; i < x.length; i += 2) this.appendFoldedRange(x[i], x[i + 1]);
+        return this;
+      }
+      appendNegatedClass(x) {
+        let nextLo = 0;
+        for (let i = 0; i < x.length; i += 2) {
+          const lo = x[i];
+          const hi = x[i + 1];
+          if (nextLo <= lo - 1) this.appendRange(nextLo, lo - 1);
+          nextLo = hi + 1;
+        }
+        if (nextLo <= Unicode.MAX_RUNE) this.appendRange(nextLo, Unicode.MAX_RUNE);
+        return this;
+      }
+      appendTable(table) {
+        for (let i = 0; i < table.length; ++i) {
+          const lo = table.getLo(i);
+          const hi = table.getHi(i);
+          const stride = table.getStride(i);
+          if (stride === 1) {
+            this.appendRange(lo, hi);
+            continue;
+          }
+          for (let c = lo; c <= hi; c += stride) this.appendRange(c, c);
+        }
+        return this;
+      }
+      appendNegatedTable(table) {
+        let nextLo = 0;
+        for (let i = 0; i < table.length; ++i) {
+          const lo = table.getLo(i);
+          const hi = table.getHi(i);
+          const stride = table.getStride(i);
+          if (stride === 1) {
+            if (nextLo <= lo - 1) this.appendRange(nextLo, lo - 1);
+            nextLo = hi + 1;
+            continue;
+          }
+          for (let c = lo; c <= hi; c += stride) {
+            if (nextLo <= c - 1) this.appendRange(nextLo, c - 1);
+            nextLo = c + 1;
+          }
+        }
+        if (nextLo <= Unicode.MAX_RUNE) this.appendRange(nextLo, Unicode.MAX_RUNE);
+        return this;
+      }
+      appendTableWithSign(table, sign) {
+        return sign < 0 ? this.appendNegatedTable(table) : this.appendTable(table);
+      }
+      negateClass() {
+        let nextLo = 0;
+        let w = 0;
+        for (let i = 0; i < this.len; i += 2) {
+          const lo = this.r[i];
+          const hi = this.r[i + 1];
+          if (nextLo <= lo - 1) {
+            this.r[w] = nextLo;
+            this.r[w + 1] = lo - 1;
+            w += 2;
+          }
+          nextLo = hi + 1;
+        }
+        this.len = w;
+        if (nextLo <= Unicode.MAX_RUNE) {
+          this.r[this.len++] = nextLo;
+          this.r[this.len++] = Unicode.MAX_RUNE;
+        }
+        return this;
+      }
+      appendClassWithSign(x, sign) {
+        return sign < 0 ? this.appendNegatedClass(x) : this.appendClass(x);
+      }
+      appendGroup(g, foldCase) {
+        let cls = g.cls;
+        if (foldCase) cls = new CharClass2().appendFoldedClass(cls).cleanClass().toArray();
+        return this.appendClassWithSign(cls, g.sign);
+      }
+      toString() {
+        return CharClass2.charClassToString(this.r, this.len);
+      }
+    };
+    StringIterator = class {
+      constructor(str) {
+        this.str = str;
+        this.position = 0;
+      }
+      pos() {
+        return this.position;
+      }
+      rewindTo(pos) {
+        this.position = pos;
+      }
+      more() {
+        return this.position < this.str.length;
+      }
+      peek() {
+        return this.str.codePointAt(this.position);
+      }
+      skip(n) {
+        this.position += n;
+      }
+      skipString(s) {
+        this.position += s.length;
+      }
+      pop() {
+        const r = this.str.codePointAt(this.position);
+        this.position += Utils.charCount(r);
+        return r;
+      }
+      lookingAt(s) {
+        return this.str.startsWith(s, this.position);
+      }
+      rest() {
+        return this.str.substring(this.position);
+      }
+      from(beforePos) {
+        return this.str.substring(beforePos, this.position);
+      }
+      toString() {
+        return this.rest();
+      }
+    };
+    Parser = (_a16 = class {
+      static unicodeTable(name) {
+        if (name === "Any") return {
+          tab: _a16.ANY_TABLE,
+          fold: _a16.ANY_TABLE,
+          sign: 1
+        };
+        if (name === "Ascii") return {
+          tab: _a16.ASCII_TABLE,
+          fold: _a16.ASCII_FOLD_TABLE,
+          sign: 1
+        };
+        if (name === "Assigned") return {
+          tab: UnicodeTables.CATEGORIES.get("Cn"),
+          fold: UnicodeTables.CATEGORIES.get("Cn"),
+          sign: -1
+        };
+        if (name === "Lc") return {
+          tab: UnicodeTables.CATEGORIES.get("LC"),
+          fold: UnicodeTables.FOLD_CATEGORIES.get("LC"),
+          sign: 1
+        };
+        if (UnicodeTables.CATEGORIES.has(name)) return {
+          tab: UnicodeTables.CATEGORIES.get(name),
+          fold: UnicodeTables.FOLD_CATEGORIES.get(name),
+          sign: 1
+        };
+        if (UnicodeTables.SCRIPTS.has(name)) return {
+          tab: UnicodeTables.SCRIPTS.get(name),
+          fold: UnicodeTables.FOLD_SCRIPT.get(name),
+          sign: 1
+        };
+        return null;
+      }
+      static minFoldRune(r) {
+        if (r < Unicode.MIN_FOLD || r > Unicode.MAX_FOLD) return r;
+        let min = r;
+        const r0 = r;
+        for (r = Unicode.simpleFold(r); r !== r0; r = Unicode.simpleFold(r)) if (min > r) min = r;
+        return min;
+      }
+      static leadingRegexp(re) {
+        if (re.op === Regexp.Op.EMPTY_MATCH) return null;
+        if (re.op === Regexp.Op.CONCAT && re.subs.length > 0) {
+          const sub = re.subs[0];
+          if (sub.op === Regexp.Op.EMPTY_MATCH) return null;
+          return sub;
+        }
+        return re;
+      }
+      static literalRegexp(s, flags) {
+        const re = new Regexp(Regexp.Op.LITERAL);
+        re.flags = flags;
+        re.runes = Utils.stringToRunes(s);
+        return re;
+      }
+      /**
+      * Parse regular expression pattern {@code pattern} with mode flags {@code flags}.
+      * @param {string} pattern
+      * @param {number} flags
+      */
+      static parse(pattern, flags) {
+        return new _a16(pattern, flags).parseInternal();
+      }
+      static parseRepeat(t) {
+        const start2 = t.pos();
+        if (!t.more() || !t.lookingAt("{")) return -1;
+        t.skip(1);
+        const min = _a16.parseInt(t);
+        if (min === -1) return -1;
+        if (!t.more()) return -1;
+        let max;
+        if (!t.lookingAt(",")) max = min;
+        else {
+          t.skip(1);
+          if (!t.more()) return -1;
+          if (t.lookingAt("}")) max = -1;
+          else if ((max = _a16.parseInt(t)) === -1) return -1;
+        }
+        if (!t.more() || !t.lookingAt("}")) return -1;
+        t.skip(1);
+        if (min < 0 || min > 1e3 || max === -2 || max > 1e3 || max >= 0 && min > max) throw new RE2JSSyntaxException(_a16.ERR_INVALID_REPEAT_SIZE, t.from(start2));
+        return min << 16 | max & Unicode.MAX_BMP;
+      }
+      static isValidCaptureName(name) {
+        if (name.length === 0) return false;
+        for (let i = 0; i < name.length; i++) {
+          const c = name.codePointAt(i);
+          if (c !== Codepoint.CODES["_"] && !Utils.isalnum(c)) return false;
+        }
+        return true;
+      }
+      static parseInt(t) {
+        const start2 = t.pos();
+        while (t.more() && t.peek() >= Codepoint.CODES["0"] && t.peek() <= Codepoint.CODES["9"]) t.skip(1);
+        const n = t.from(start2);
+        if (n.length === 0 || n.length > 1 && n.codePointAt(0) === Codepoint.CODES["0"]) return -1;
+        if (n.length > 8) return -2;
+        return parseInt(n, 10);
+      }
+      static isCharClass(re) {
+        return re.op === Regexp.Op.LITERAL && re.runes.length === 1 || re.op === Regexp.Op.CHAR_CLASS || re.op === Regexp.Op.ANY_CHAR_NOT_NL || re.op === Regexp.Op.ANY_CHAR;
+      }
+      static matchRune(re, r) {
+        switch (re.op) {
+          case Regexp.Op.LITERAL:
+            return re.runes.length === 1 && re.runes[0] === r;
+          case Regexp.Op.CHAR_CLASS:
+            for (let i = 0; i < re.runes.length; i += 2) if (re.runes[i] <= r && r <= re.runes[i + 1]) return true;
+            return false;
+          case Regexp.Op.ANY_CHAR_NOT_NL:
+            return r !== Codepoint.CODES["\n"];
+          case Regexp.Op.ANY_CHAR:
+            return true;
+        }
+        return false;
+      }
+      static mergeCharClass(dst, src) {
+        switch (dst.op) {
+          case Regexp.Op.ANY_CHAR:
+            break;
+          case Regexp.Op.ANY_CHAR_NOT_NL:
+            if (_a16.matchRune(src, Codepoint.CODES["\n"])) dst.op = Regexp.Op.ANY_CHAR;
+            break;
+          case Regexp.Op.CHAR_CLASS: {
+            const cc = new CharClass(Array.isArray(dst.runes) ? dst.runes : Array.from(dst.runes));
+            if (src.op === Regexp.Op.LITERAL) cc.appendLiteral(src.runes[0], src.flags);
+            else cc.appendClass(src.runes);
+            dst.runes = cc.toGrowableArray();
+            break;
+          }
+          case Regexp.Op.LITERAL:
+            if (src.runes[0] === dst.runes[0] && src.flags === dst.flags) break;
+            dst.op = Regexp.Op.CHAR_CLASS;
+            dst.runes = new CharClass().appendLiteral(dst.runes[0], dst.flags).appendLiteral(src.runes[0], src.flags).toGrowableArray();
+        }
+      }
+      static parseEscape(t) {
+        const startPos = t.pos();
+        t.skip(1);
+        if (!t.more()) throw new RE2JSSyntaxException(_a16.ERR_TRAILING_BACKSLASH);
+        let c = t.pop();
+        bigswitch: switch (c) {
+          case Codepoint.CODES["1"]:
+          case Codepoint.CODES["2"]:
+          case Codepoint.CODES["3"]:
+          case Codepoint.CODES["4"]:
+          case Codepoint.CODES["5"]:
+          case Codepoint.CODES["6"]:
+          case Codepoint.CODES["7"]:
+            if (!t.more() || t.peek() < Codepoint.CODES["0"] || t.peek() > Codepoint.CODES["7"]) break;
+          case Codepoint.CODES["0"]: {
+            let r = c - Codepoint.CODES["0"];
+            for (let i = 1; i < 3; i++) {
+              if (!t.more() || t.peek() < Codepoint.CODES["0"] || t.peek() > Codepoint.CODES["7"]) break;
+              r = r * 8 + t.peek() - Codepoint.CODES["0"];
+              t.skip(1);
+            }
+            return r;
+          }
+          case Codepoint.CODES["x"]: {
+            if (!t.more()) break;
+            c = t.pop();
+            if (c === Codepoint.CODES["{"]) {
+              let nhex = 0;
+              let r = 0;
+              while (true) {
+                if (!t.more()) break bigswitch;
+                c = t.pop();
+                if (c === Codepoint.CODES["}"]) break;
+                const v = Utils.unhex(c);
+                if (v < 0) break bigswitch;
+                r = r * 16 + v;
+                if (r > Unicode.MAX_RUNE) break bigswitch;
+                nhex++;
+              }
+              if (nhex === 0) break bigswitch;
+              return r;
+            }
+            const x = Utils.unhex(c);
+            if (!t.more()) break;
+            c = t.pop();
+            const y = Utils.unhex(c);
+            if (x < 0 || y < 0) break;
+            return x * 16 + y;
+          }
+          case Codepoint.CODES["a"]:
+            return Codepoint.CODES["\x07"];
+          case Codepoint.CODES["f"]:
+            return Codepoint.CODES["\f"];
+          case Codepoint.CODES["n"]:
+            return Codepoint.CODES["\n"];
+          case Codepoint.CODES["r"]:
+            return Codepoint.CODES["\r"];
+          case Codepoint.CODES["t"]:
+            return Codepoint.CODES["	"];
+          case Codepoint.CODES["v"]:
+            return Codepoint.CODES["\v"];
+          default:
+            if (c <= Unicode.MAX_ASCII && !Utils.isalnum(c)) return c;
+        }
+        throw new RE2JSSyntaxException(_a16.ERR_INVALID_ESCAPE, t.from(startPos));
+      }
+      static parseClassChar(t, wholeClassPos) {
+        if (!t.more()) throw new RE2JSSyntaxException(_a16.ERR_MISSING_BRACKET, t.from(wholeClassPos));
+        if (t.lookingAt("\\")) return _a16.parseEscape(t);
+        return t.pop();
+      }
+      static hasCapture(re) {
+        if (re === null) return false;
+        if (re.op === Regexp.Op.CAPTURE) return true;
+        if (re.subs) {
+          for (let sub of re.subs) if (_a16.hasCapture(sub)) return true;
+        }
+        return false;
+      }
+      constructor(wholeRegexp, flags = 0) {
+        this.wholeRegexp = wholeRegexp;
+        this.flags = flags;
+        this.numCap = 0;
+        this.namedGroups = /* @__PURE__ */ Object.create(null);
+        this.stack = [];
+        this.free = null;
+        this.numRegexp = 0;
+        this.numRunes = 0;
+        this.repeats = 0;
+        this.height = null;
+        this.size = null;
+        this.nlb = 0;
+      }
+      newRegexp(op) {
+        let re = this.free;
+        if (re !== null && re.subs !== null && re.subs.length > 0) {
+          this.free = re.subs[0];
+          re.reinit();
+          re.op = op;
+        } else {
+          re = new Regexp(op);
+          this.numRegexp += 1;
+        }
+        return re;
+      }
+      reuse(re) {
+        if (this.height !== null && this.height.has(re)) this.height.delete(re);
+        if (re.subs !== null && re.subs.length > 0) re.subs[0] = this.free;
+        this.free = re;
+      }
+      checkLimits(re) {
+        if (this.numRunes > _a16.MAX_RUNES) throw new RE2JSSyntaxException(_a16.ERR_LARGE);
+        this.checkSize(re);
+        this.checkHeight(re);
+      }
+      checkSize(re) {
+        if (this.size === null) {
+          if (this.repeats === 0) this.repeats = 1;
+          if (re.op === Regexp.Op.REPEAT) {
+            let n = re.max;
+            if (n === -1) n = re.min;
+            if (n <= 0) n = 1;
+            if (n > Math.floor(_a16.MAX_SIZE / this.repeats)) this.repeats = _a16.MAX_SIZE;
+            else this.repeats *= n;
+          }
+          if (this.numRegexp < Math.floor(_a16.MAX_SIZE / this.repeats)) return;
+          this.size = /* @__PURE__ */ new Map();
+          for (let reEx of this.stack) this.checkSize(reEx);
+        }
+        if (this.calcSize(re, true) > _a16.MAX_SIZE) throw new RE2JSSyntaxException(_a16.ERR_LARGE);
+      }
+      calcSize(re, force = false) {
+        if (!force && this.size !== null) {
+          if (this.size.has(re)) return this.size.get(re);
+        }
+        let size = 0;
+        switch (re.op) {
+          case Regexp.Op.LITERAL:
+            size = re.runes.length;
+            break;
+          case Regexp.Op.PLB:
+          case Regexp.Op.NLB:
+          case Regexp.Op.CAPTURE:
+          case Regexp.Op.STAR:
+            size = 2 + this.calcSize(re.subs[0]);
+            break;
+          case Regexp.Op.PLUS:
+          case Regexp.Op.QUEST:
+            size = 1 + this.calcSize(re.subs[0]);
+            break;
+          case Regexp.Op.CONCAT:
+            for (let sub of re.subs) size = size + this.calcSize(sub);
+            break;
+          case Regexp.Op.ALTERNATE:
+            for (let sub of re.subs) size = size + this.calcSize(sub);
+            if (re.subs.length > 1) size = size + re.subs.length - 1;
+            break;
+          case Regexp.Op.REPEAT: {
+            let sub = this.calcSize(re.subs[0]);
+            if (re.max === -1) {
+              if (re.min === 0) size = 2 + sub;
+              else size = 1 + re.min * sub;
+              break;
+            }
+            size = re.max * sub + (re.max - re.min);
+            break;
+          }
+        }
+        size = Math.max(1, size);
+        if (this.size === null) this.size = /* @__PURE__ */ new Map();
+        this.size.set(re, size);
+        return size;
+      }
+      checkHeight(re) {
+        if (this.numRegexp < _a16.MAX_HEIGHT) return;
+        if (this.height === null) {
+          this.height = /* @__PURE__ */ new Map();
+          for (let reEx of this.stack) this.checkHeight(reEx);
+        }
+        if (this.calcHeight(re, true) > _a16.MAX_HEIGHT) throw new RE2JSSyntaxException(_a16.ERR_NESTING_DEPTH);
+      }
+      calcHeight(re, force = false) {
+        if (!force && this.height !== null) {
+          if (this.height.has(re)) return this.height.get(re);
+        }
+        let h2 = 1;
+        for (let sub of re.subs) {
+          const hsub = this.calcHeight(sub);
+          if (h2 < 1 + hsub) h2 = 1 + hsub;
+        }
+        if (this.height === null) this.height = /* @__PURE__ */ new Map();
+        this.height.set(re, h2);
+        return h2;
+      }
+      pop() {
+        return this.stack.pop();
+      }
+      popToPseudo() {
+        const n = this.stack.length;
+        let i = n;
+        while (i > 0 && !Regexp.isPseudoOp(this.stack[i - 1].op)) i--;
+        return this.stack.splice(i, n - i);
+      }
+      push(re) {
+        this.numRunes += re.runes.length;
+        if (re.op === Regexp.Op.CHAR_CLASS && re.runes.length === 2 && re.runes[0] === re.runes[1]) {
+          if (this.maybeConcat(re.runes[0], this.flags & ~RE2Flags.FOLD_CASE)) return null;
+          re.op = Regexp.Op.LITERAL;
+          re.runes = [re.runes[0]];
+          re.flags = this.flags & ~RE2Flags.FOLD_CASE;
+        } else if (re.op === Regexp.Op.CHAR_CLASS && re.runes.length === 4 && re.runes[0] === re.runes[1] && re.runes[2] === re.runes[3] && Unicode.simpleFold(re.runes[0]) === re.runes[2] && Unicode.simpleFold(re.runes[2]) === re.runes[0] || re.op === Regexp.Op.CHAR_CLASS && re.runes.length === 2 && re.runes[0] + 1 === re.runes[1] && Unicode.simpleFold(re.runes[0]) === re.runes[1] && Unicode.simpleFold(re.runes[1]) === re.runes[0]) {
+          if (this.maybeConcat(re.runes[0], this.flags | RE2Flags.FOLD_CASE)) return null;
+          re.op = Regexp.Op.LITERAL;
+          re.runes = [re.runes[0]];
+          re.flags = this.flags | RE2Flags.FOLD_CASE;
+        } else this.maybeConcat(-1, 0);
+        this.stack.push(re);
+        this.checkLimits(re);
+        return re;
+      }
+      maybeConcat(r, flags) {
+        const n = this.stack.length;
+        if (n < 2) return false;
+        const re1 = this.stack[n - 1];
+        const re2 = this.stack[n - 2];
+        if (re1.op !== Regexp.Op.LITERAL || re2.op !== Regexp.Op.LITERAL || (re1.flags & RE2Flags.FOLD_CASE) !== (re2.flags & RE2Flags.FOLD_CASE)) return false;
+        if (!Array.isArray(re2.runes)) re2.runes = Array.from(re2.runes);
+        for (let i = 0; i < re1.runes.length; i++) re2.runes.push(re1.runes[i]);
+        if (r >= 0) {
+          re1.runes = [r];
+          re1.flags = flags;
+          return true;
+        }
+        this.pop();
+        this.reuse(re1);
+        return false;
+      }
+      newLiteral(r, flags) {
+        const re = this.newRegexp(Regexp.Op.LITERAL);
+        re.flags = flags;
+        if ((flags & RE2Flags.FOLD_CASE) !== 0) r = _a16.minFoldRune(r);
+        re.runes = [r];
+        return re;
+      }
+      literal(r) {
+        this.push(this.newLiteral(r, this.flags));
+      }
+      op(op) {
+        const re = this.newRegexp(op);
+        re.flags = this.flags;
+        return this.push(re);
+      }
+      repeat(op, min, max, beforePos, t, lastRepeatPos) {
+        let flags = this.flags;
+        if ((flags & RE2Flags.PERL_X) !== 0) {
+          if (t.more() && t.lookingAt("?")) {
+            t.skip(1);
+            flags ^= RE2Flags.NON_GREEDY;
+          }
+          if (lastRepeatPos !== -1) throw new RE2JSSyntaxException(_a16.ERR_INVALID_REPEAT_OP, t.from(lastRepeatPos));
+        }
+        const n = this.stack.length;
+        if (n === 0) throw new RE2JSSyntaxException(_a16.ERR_MISSING_REPEAT_ARGUMENT, t.from(beforePos));
+        const sub = this.stack[n - 1];
+        if (Regexp.isPseudoOp(sub.op)) throw new RE2JSSyntaxException(_a16.ERR_MISSING_REPEAT_ARGUMENT, t.from(beforePos));
+        const re = this.newRegexp(op);
+        re.min = min;
+        re.max = max;
+        re.flags = flags;
+        re.subs = [sub];
+        this.stack[n - 1] = re;
+        this.checkLimits(re);
+        if (op === Regexp.Op.REPEAT && (min >= 2 || max >= 2) && !this.repeatIsValid(re, 1e3)) throw new RE2JSSyntaxException(_a16.ERR_INVALID_REPEAT_SIZE, t.from(beforePos));
+      }
+      repeatIsValid(re, n) {
+        if (re.op === Regexp.Op.REPEAT) {
+          let m = re.max;
+          if (m === 0) return true;
+          if (m < 0) m = re.min;
+          if (m > n) return false;
+          if (m > 0) n = Math.trunc(n / m);
+        }
+        for (let sub of re.subs) if (!this.repeatIsValid(sub, n)) return false;
+        return true;
+      }
+      concat() {
+        this.maybeConcat(-1, 0);
+        const subs = this.popToPseudo();
+        if (subs.length === 0) return this.push(this.newRegexp(Regexp.Op.EMPTY_MATCH));
+        return this.push(this.collapse(subs, Regexp.Op.CONCAT));
+      }
+      alternate() {
+        const subs = this.popToPseudo();
+        if (subs.length > 0) this.cleanAlt(subs[subs.length - 1]);
+        if (subs.length === 0) return this.push(this.newRegexp(Regexp.Op.NO_MATCH));
+        return this.push(this.collapse(subs, Regexp.Op.ALTERNATE));
+      }
+      cleanAlt(re) {
+        if (re.op === Regexp.Op.CHAR_CLASS) {
+          re.runes = new CharClass(Array.from(re.runes)).cleanClass().toArray();
+          if (re.runes.length === 2 && re.runes[0] === 0 && re.runes[1] === Unicode.MAX_RUNE) {
+            re.runes = /* @__PURE__ */ new Int32Array(0);
+            re.op = Regexp.Op.ANY_CHAR;
+          } else if (re.runes.length === 4 && re.runes[0] === 0 && re.runes[1] === Codepoint.CODES["\n"] - 1 && re.runes[2] === Codepoint.CODES["\n"] + 1 && re.runes[3] === Unicode.MAX_RUNE) {
+            re.runes = /* @__PURE__ */ new Int32Array(0);
+            re.op = Regexp.Op.ANY_CHAR_NOT_NL;
+          }
+        }
+      }
+      collapse(subs, op) {
+        if (subs.length === 1) return subs[0];
+        let len = 0;
+        for (let sub of subs) len += sub.op === op ? sub.subs.length : 1;
+        let newsubs = new Array(len).fill(null);
+        let i = 0;
+        for (let sub of subs) if (sub.op === op) {
+          for (let j = 0; j < sub.subs.length; j++) newsubs[i++] = sub.subs[j];
+          this.reuse(sub);
+        } else newsubs[i++] = sub;
+        let re = this.newRegexp(op);
+        re.subs = newsubs;
+        if (op === Regexp.Op.ALTERNATE) {
+          re.subs = this.factor(re.subs);
+          if (re.subs.length === 1) {
+            const old = re;
+            re = re.subs[0];
+            this.reuse(old);
+          }
+        }
+        return re;
+      }
+      factor(array) {
+        if (array.length < 2) return array;
+        let s = 0;
+        let lensub = array.length;
+        let lenout = 0;
+        let str = null;
+        let strlen = 0;
+        let strflags = 0;
+        let start2 = 0;
+        for (let i = 0; i <= lensub; i++) {
+          let istr = null;
+          let istrlen = 0;
+          let iflags = 0;
+          if (i < lensub) {
+            let re = array[s + i];
+            if (re.op === Regexp.Op.CONCAT && re.subs.length > 0) re = re.subs[0];
+            if (re.op === Regexp.Op.LITERAL) {
+              istr = re.runes;
+              istrlen = re.runes.length;
+              iflags = re.flags & RE2Flags.FOLD_CASE;
+            }
+            if (iflags === strflags) {
+              let same = 0;
+              while (same < strlen && same < istrlen && str[same] === istr[same]) same++;
+              if (same > 0) {
+                strlen = same;
+                continue;
+              }
+            }
+          }
+          if (i === start2) {
+          } else if (i === start2 + 1) array[lenout++] = array[s + start2];
+          else {
+            const prefix = this.newRegexp(Regexp.Op.LITERAL);
+            prefix.flags = strflags;
+            prefix.runes = str.slice(0, strlen);
+            for (let j = start2; j < i; j++) {
+              array[s + j] = this.removeLeadingString(array[s + j], strlen);
+              this.checkLimits(array[s + j]);
+            }
+            const suffix = this.collapse(array.slice(s + start2, s + i), Regexp.Op.ALTERNATE);
+            const re = this.newRegexp(Regexp.Op.CONCAT);
+            re.subs = [prefix, suffix];
+            array[lenout++] = re;
+          }
+          start2 = i;
+          str = istr;
+          strlen = istrlen;
+          strflags = iflags;
+        }
+        lensub = lenout;
+        s = 0;
+        start2 = 0;
+        lenout = 0;
+        let first = null;
+        for (let i = 0; i <= lensub; i++) {
+          let ifirst = null;
+          if (i < lensub) {
+            ifirst = _a16.leadingRegexp(array[s + i]);
+            if (first !== null && first.equals(ifirst) && (_a16.isCharClass(first) || first.op === Regexp.Op.REPEAT && first.min === first.max && _a16.isCharClass(first.subs[0]))) continue;
+          }
+          if (i === start2) {
+          } else if (i === start2 + 1) array[lenout++] = array[s + start2];
+          else {
+            const prefix = first;
+            for (let j = start2; j < i; j++) {
+              const reuse = j !== start2;
+              array[s + j] = this.removeLeadingRegexp(array[s + j], reuse);
+              this.checkLimits(array[s + j]);
+            }
+            const suffix = this.collapse(array.slice(s + start2, s + i), Regexp.Op.ALTERNATE);
+            const re = this.newRegexp(Regexp.Op.CONCAT);
+            re.subs = [prefix, suffix];
+            array[lenout++] = re;
+          }
+          start2 = i;
+          first = ifirst;
+        }
+        lensub = lenout;
+        s = 0;
+        start2 = 0;
+        lenout = 0;
+        for (let i = 0; i <= lensub; i++) {
+          if (i < lensub && _a16.isCharClass(array[s + i])) continue;
+          if (i === start2) {
+          } else if (i === start2 + 1) array[lenout++] = array[s + start2];
+          else {
+            let max = start2;
+            for (let j = start2 + 1; j < i; j++) {
+              const subMax = array[s + max];
+              const subJ = array[s + j];
+              if (subMax.op < subJ.op || subMax.op === subJ.op && (subMax.runes !== null ? subMax.runes.length : 0) < (subJ.runes !== null ? subJ.runes.length : 0)) max = j;
+            }
+            const tmp = array[s + start2];
+            array[s + start2] = array[s + max];
+            array[s + max] = tmp;
+            for (let j = start2 + 1; j < i; j++) {
+              _a16.mergeCharClass(array[s + start2], array[s + j]);
+              this.reuse(array[s + j]);
+            }
+            this.cleanAlt(array[s + start2]);
+            array[lenout++] = array[s + start2];
+          }
+          if (i < lensub) array[lenout++] = array[s + i];
+          start2 = i + 1;
+        }
+        lensub = lenout;
+        s = 0;
+        start2 = 0;
+        lenout = 0;
+        for (let i = 0; i < lensub; ++i) {
+          if (i + 1 < lensub && array[s + i].op === Regexp.Op.EMPTY_MATCH && array[s + i + 1].op === Regexp.Op.EMPTY_MATCH) continue;
+          array[lenout++] = array[s + i];
+        }
+        lensub = lenout;
+        s = 0;
+        return array.slice(s, lensub);
+      }
+      removeLeadingString(re, n) {
+        if (re.op === Regexp.Op.CONCAT && re.subs.length > 0) {
+          const sub = this.removeLeadingString(re.subs[0], n);
+          re.subs[0] = sub;
+          if (sub.op === Regexp.Op.EMPTY_MATCH) {
+            this.reuse(sub);
+            switch (re.subs.length) {
+              case 0:
+              case 1:
+                re.op = Regexp.Op.EMPTY_MATCH;
+                re.subs = Regexp.emptySubs();
+                break;
+              case 2: {
+                const old = re;
+                re = re.subs[1];
+                this.reuse(old);
+                break;
+              }
+              default:
+                re.subs = re.subs.slice(1, re.subs.length);
+            }
+          }
+          return re;
+        }
+        if (re.op === Regexp.Op.LITERAL) {
+          re.runes = re.runes.slice(n, re.runes.length);
+          if (re.runes.length === 0) re.op = Regexp.Op.EMPTY_MATCH;
+        }
+        return re;
+      }
+      removeLeadingRegexp(re, reuse) {
+        if (re.op === Regexp.Op.CONCAT && re.subs.length > 0) {
+          if (reuse) this.reuse(re.subs[0]);
+          re.subs = re.subs.slice(1, re.subs.length);
+          switch (re.subs.length) {
+            case 0:
+              re.op = Regexp.Op.EMPTY_MATCH;
+              re.subs = Regexp.emptySubs();
+              break;
+            case 1: {
+              const old = re;
+              re = re.subs[0];
+              this.reuse(old);
+              break;
+            }
+          }
+          return re;
+        }
+        if (reuse) this.reuse(re);
+        return this.newRegexp(Regexp.Op.EMPTY_MATCH);
+      }
+      parseInternal() {
+        if ((this.flags & RE2Flags.LITERAL) !== 0) return _a16.literalRegexp(this.wholeRegexp, this.flags);
+        let lastRepeatPos = -1;
+        let min = -1;
+        let max = -1;
+        const t = new StringIterator(this.wholeRegexp);
+        while (t.more()) {
+          let repeatPos = -1;
+          bigswitch: switch (t.peek()) {
+            case Codepoint.CODES["("]:
+              if ((this.flags & RE2Flags.LOOKBEHIND) !== 0) {
+                if (t.lookingAt("(?<=")) {
+                  this.parsePosLookBehind();
+                  t.skip(4);
+                  break;
+                }
+                if (t.lookingAt("(?<!")) {
+                  this.parseNegLookBehind();
+                  t.skip(4);
+                  break;
+                }
+              }
+              if ((this.flags & RE2Flags.PERL_X) !== 0 && t.lookingAt("(?")) {
+                this.parsePerlFlags(t);
+                break;
+              }
+              this.op(Regexp.Op.LEFT_PAREN).cap = ++this.numCap;
+              t.skip(1);
+              break;
+            case Codepoint.CODES["|"]:
+              this.parseVerticalBar();
+              t.skip(1);
+              break;
+            case Codepoint.CODES[")"]:
+              this.parseRightParen();
+              t.skip(1);
+              break;
+            case Codepoint.CODES["^"]:
+              if ((this.flags & RE2Flags.ONE_LINE) !== 0) this.op(Regexp.Op.BEGIN_TEXT);
+              else this.op(Regexp.Op.BEGIN_LINE);
+              t.skip(1);
+              break;
+            case Codepoint.CODES["$"]:
+              if ((this.flags & RE2Flags.ONE_LINE) !== 0) this.op(Regexp.Op.END_TEXT).flags |= RE2Flags.WAS_DOLLAR;
+              else this.op(Regexp.Op.END_LINE);
+              t.skip(1);
+              break;
+            case Codepoint.CODES["."]:
+              if ((this.flags & RE2Flags.DOT_NL) !== 0) this.op(Regexp.Op.ANY_CHAR);
+              else this.op(Regexp.Op.ANY_CHAR_NOT_NL);
+              t.skip(1);
+              break;
+            case Codepoint.CODES["["]:
+              this.parseClass(t);
+              break;
+            case Codepoint.CODES["*"]:
+            case Codepoint.CODES["+"]:
+            case Codepoint.CODES["?"]: {
+              repeatPos = t.pos();
+              let op = null;
+              switch (t.pop()) {
+                case Codepoint.CODES["*"]:
+                  op = Regexp.Op.STAR;
+                  break;
+                case Codepoint.CODES["+"]:
+                  op = Regexp.Op.PLUS;
+                  break;
+                case Codepoint.CODES["?"]:
+                  op = Regexp.Op.QUEST;
+              }
+              this.repeat(op, min, max, repeatPos, t, lastRepeatPos);
+              break;
+            }
+            case Codepoint.CODES["{"]: {
+              const before = t.pos();
+              const minMax = _a16.parseRepeat(t);
+              if (minMax < 0) {
+                t.rewindTo(before);
+                this.literal(t.pop());
+                break;
+              }
+              repeatPos = before;
+              min = minMax >> 16;
+              max = (minMax & Unicode.MAX_BMP) << 16 >> 16;
+              this.repeat(Regexp.Op.REPEAT, min, max, repeatPos, t, lastRepeatPos);
+              break;
+            }
+            case Codepoint.CODES["\\"]: {
+              const savedPos = t.pos();
+              t.skip(1);
+              if ((this.flags & RE2Flags.PERL_X) !== 0 && t.more()) switch (t.pop()) {
+                case Codepoint.CODES["A"]:
+                  this.op(Regexp.Op.BEGIN_TEXT);
+                  break bigswitch;
+                case Codepoint.CODES["b"]:
+                  this.op(Regexp.Op.WORD_BOUNDARY);
+                  break bigswitch;
+                case Codepoint.CODES["B"]:
+                  this.op(Regexp.Op.NO_WORD_BOUNDARY);
+                  break bigswitch;
+                case Codepoint.CODES["C"]:
+                  throw new RE2JSSyntaxException(_a16.ERR_INVALID_ESCAPE, "\\C");
+                case Codepoint.CODES["Q"]: {
+                  let lit = t.rest();
+                  const i = lit.indexOf("\\E");
+                  if (i >= 0) {
+                    lit = lit.substring(0, i);
+                    t.skipString(lit);
+                    t.skipString("\\E");
+                  } else t.skipString(lit);
+                  let j = 0;
+                  while (j < lit.length) {
+                    const codepoint = lit.codePointAt(j);
+                    this.literal(codepoint);
+                    j += Utils.charCount(codepoint);
+                  }
+                  break bigswitch;
+                }
+                case Codepoint.CODES["z"]:
+                  this.op(Regexp.Op.END_TEXT);
+                  break bigswitch;
+                default:
+                  t.rewindTo(savedPos);
+              }
+              else t.rewindTo(savedPos);
+              const re = this.newRegexp(Regexp.Op.CHAR_CLASS);
+              re.flags = this.flags;
+              if (t.lookingAt("\\p") || t.lookingAt("\\P")) {
+                const cc2 = new CharClass();
+                if (this.parseUnicodeClass(t, cc2)) {
+                  re.runes = cc2.toArray();
+                  this.push(re);
+                  break bigswitch;
+                }
+              }
+              const cc = new CharClass();
+              if (this.parsePerlClassEscape(t, cc)) {
+                re.runes = cc.toArray();
+                this.push(re);
+                break bigswitch;
+              }
+              t.rewindTo(savedPos);
+              this.reuse(re);
+              this.literal(_a16.parseEscape(t));
+              break;
+            }
+            default:
+              this.literal(t.pop());
+          }
+          lastRepeatPos = repeatPos;
+        }
+        this.concat();
+        if (this.swapVerticalBar()) this.pop();
+        this.alternate();
+        if (this.stack.length !== 1) throw new RE2JSSyntaxException(_a16.ERR_MISSING_PAREN, this.wholeRegexp);
+        this.stack[0].namedGroups = this.namedGroups;
+        return this.stack[0];
+      }
+      parsePerlFlags(t) {
+        const startPos = t.pos();
+        const s = t.rest();
+        if (s.startsWith("(?P<") || s.startsWith("(?<")) {
+          const begin = s.charAt(2) === "P" ? 4 : 3;
+          const end = s.indexOf(">");
+          if (end < 0) throw new RE2JSSyntaxException(_a16.ERR_INVALID_NAMED_CAPTURE, s);
+          const name = s.substring(begin, end);
+          t.skipString(name);
+          t.skip(begin + 1);
+          if (!_a16.isValidCaptureName(name)) throw new RE2JSSyntaxException(_a16.ERR_INVALID_NAMED_CAPTURE, s.substring(0, end + 1));
+          const re = this.op(Regexp.Op.LEFT_PAREN);
+          re.cap = ++this.numCap;
+          if (this.namedGroups[name]) throw new RE2JSSyntaxException(_a16.ERR_DUPLICATE_NAMED_CAPTURE, name);
+          this.namedGroups[name] = this.numCap;
+          re.name = name;
+          return;
+        }
+        t.skip(2);
+        let flags = this.flags;
+        let sign = 1;
+        let sawFlag = false;
+        loop: while (t.more()) {
+          const c = t.pop();
+          switch (c) {
+            case Codepoint.CODES["i"]:
+              flags |= RE2Flags.FOLD_CASE;
+              sawFlag = true;
+              break;
+            case Codepoint.CODES["m"]:
+              flags &= ~RE2Flags.ONE_LINE;
+              sawFlag = true;
+              break;
+            case Codepoint.CODES["s"]:
+              flags |= RE2Flags.DOT_NL;
+              sawFlag = true;
+              break;
+            case Codepoint.CODES["U"]:
+              flags |= RE2Flags.NON_GREEDY;
+              sawFlag = true;
+              break;
+            case Codepoint.CODES["-"]:
+              if (sign < 0) break loop;
+              sign = -1;
+              flags = ~flags;
+              sawFlag = false;
+              break;
+            case Codepoint.CODES[":"]:
+            case Codepoint.CODES[")"]:
+              if (sign < 0) {
+                if (!sawFlag) break loop;
+                flags = ~flags;
+              }
+              if (c === Codepoint.CODES[":"]) this.op(Regexp.Op.LEFT_PAREN);
+              this.flags = flags;
+              return;
+            default:
+              break loop;
+          }
+        }
+        throw new RE2JSSyntaxException(_a16.ERR_INVALID_PERL_OP, t.from(startPos));
+      }
+      parsePosLookBehind() {
+        const re = this.newRegexp(Regexp.Op.LEFT_PAREN);
+        re.flags = this.flags;
+        re.lb = ++this.nlb;
+        return this.push(re);
+      }
+      parseNegLookBehind() {
+        const re = this.newRegexp(Regexp.Op.LEFT_PAREN);
+        re.flags = this.flags;
+        re.lb = -++this.nlb;
+        return this.push(re);
+      }
+      parseVerticalBar() {
+        this.concat();
+        if (!this.swapVerticalBar()) this.op(Regexp.Op.VERTICAL_BAR);
+      }
+      swapVerticalBar() {
+        const n = this.stack.length;
+        if (n >= 3 && this.stack[n - 2].op === Regexp.Op.VERTICAL_BAR && _a16.isCharClass(this.stack[n - 1]) && _a16.isCharClass(this.stack[n - 3])) {
+          let re1 = this.stack[n - 1];
+          let re3 = this.stack[n - 3];
+          if (re1.op > re3.op) {
+            const tmp = re3;
+            re3 = re1;
+            re1 = tmp;
+            this.stack[n - 3] = re3;
+          }
+          _a16.mergeCharClass(re3, re1);
+          this.reuse(re1);
+          this.pop();
+          return true;
+        }
+        if (n >= 2) {
+          const re1 = this.stack[n - 1];
+          const re2 = this.stack[n - 2];
+          if (re2.op === Regexp.Op.VERTICAL_BAR) {
+            if (n >= 3) this.cleanAlt(this.stack[n - 3]);
+            this.stack[n - 2] = re1;
+            this.stack[n - 1] = re2;
+            return true;
+          }
+        }
+        return false;
+      }
+      parseRightParen() {
+        this.concat();
+        if (this.swapVerticalBar()) this.pop();
+        this.alternate();
+        if (this.stack.length < 2) throw new RE2JSSyntaxException(_a16.ERR_UNEXPECTED_PAREN, this.wholeRegexp);
+        const re1 = this.pop();
+        const re2 = this.pop();
+        if (re2.op !== Regexp.Op.LEFT_PAREN) throw new RE2JSSyntaxException(_a16.ERR_UNEXPECTED_PAREN, this.wholeRegexp);
+        this.flags = re2.flags;
+        if (re2.lb !== 0) {
+          if (_a16.hasCapture(re1)) throw new RE2JSSyntaxException(_a16.ERR_INVALID_CAPTURE_IN_LOOKBEHIND, this.wholeRegexp);
+          if (re2.lb > 0) re2.op = Regexp.Op.PLB;
+          else re2.op = Regexp.Op.NLB;
+          re2.subs = [re1];
+          this.push(re2);
+          return;
+        }
+        if (re2.cap === 0) this.push(re1);
+        else {
+          re2.op = Regexp.Op.CAPTURE;
+          re2.subs = [re1];
+          this.push(re2);
+        }
+      }
+      parsePerlClassEscape(t, cc) {
+        const beforePos = t.pos();
+        if ((this.flags & RE2Flags.PERL_X) === 0 || !t.more() || t.pop() !== Codepoint.CODES["\\"] || !t.more()) return false;
+        t.pop();
+        const p = t.from(beforePos);
+        const g = PERL_GROUPS.has(p) ? PERL_GROUPS.get(p) : null;
+        if (g === null) return false;
+        cc.appendGroup(g, (this.flags & RE2Flags.FOLD_CASE) !== 0);
+        return true;
+      }
+      parseNamedClass(t, cc) {
+        const cls = t.rest();
+        const i = cls.indexOf(":]");
+        if (i < 0) return false;
+        const name = cls.substring(0, i + 2);
+        t.skipString(name);
+        const g = POSIX_GROUPS.has(name) ? POSIX_GROUPS.get(name) : null;
+        if (g === null) throw new RE2JSSyntaxException(_a16.ERR_INVALID_CHAR_RANGE, name);
+        cc.appendGroup(g, (this.flags & RE2Flags.FOLD_CASE) !== 0);
+        return true;
+      }
+      parseUnicodeClass(t, cc) {
+        const startPos = t.pos();
+        if ((this.flags & RE2Flags.UNICODE_GROUPS) === 0 || !t.lookingAt("\\p") && !t.lookingAt("\\P")) return false;
+        t.skip(1);
+        let sign = 1;
+        let c = t.pop();
+        if (c === Codepoint.CODES["P"]) sign = -1;
+        if (!t.more()) {
+          t.rewindTo(startPos);
+          throw new RE2JSSyntaxException(_a16.ERR_INVALID_CHAR_RANGE, t.rest());
+        }
+        c = t.pop();
+        let name;
+        if (c !== Codepoint.CODES["{"]) name = Utils.runeToString(c);
+        else {
+          const rest = t.rest();
+          const end = rest.indexOf("}");
+          if (end < 0) {
+            t.rewindTo(startPos);
+            throw new RE2JSSyntaxException(_a16.ERR_INVALID_CHAR_RANGE, t.rest());
+          }
+          name = rest.substring(0, end);
+          t.skipString(name);
+          t.skip(1);
+        }
+        if (!(name.length === 0) && name.codePointAt(0) === Codepoint.CODES["^"]) {
+          sign = 0 - sign;
+          name = name.substring(1);
+        }
+        const pair = _a16.unicodeTable(name);
+        if (pair === null) throw new RE2JSSyntaxException(_a16.ERR_INVALID_CHAR_RANGE, t.from(startPos));
+        if (pair.sign < 0) sign = 0 - sign;
+        const tab = pair.tab;
+        const fold = pair.fold;
+        if ((this.flags & RE2Flags.FOLD_CASE) === 0 || fold === null) cc.appendTableWithSign(tab, sign);
+        else {
+          const tmp = new CharClass().appendTable(tab).appendTable(fold).cleanClass().toArray();
+          cc.appendClassWithSign(Array.from(tmp), sign);
+        }
+        return true;
+      }
+      parseClass(t) {
+        const startPos = t.pos();
+        t.skip(1);
+        const re = this.newRegexp(Regexp.Op.CHAR_CLASS);
+        re.flags = this.flags;
+        const cc = new CharClass();
+        let sign = 1;
+        if (t.more() && t.lookingAt("^")) {
+          sign = -1;
+          t.skip(1);
+          if ((this.flags & RE2Flags.CLASS_NL) === 0) cc.appendRange(Codepoint.CODES["\n"], Codepoint.CODES["\n"]);
+        }
+        let first = true;
+        while (!t.more() || t.peek() !== Codepoint.CODES["]"] || first) {
+          if (t.more() && t.lookingAt("-") && (this.flags & RE2Flags.PERL_X) === 0 && !first) {
+            const s = t.rest();
+            if (s === "-" || !s.startsWith("-]")) {
+              t.rewindTo(startPos);
+              throw new RE2JSSyntaxException(_a16.ERR_INVALID_CHAR_RANGE, t.rest());
+            }
+          }
+          first = false;
+          const beforePos = t.pos();
+          if (t.lookingAt("[:")) {
+            if (this.parseNamedClass(t, cc)) continue;
+            t.rewindTo(beforePos);
+          }
+          if (this.parseUnicodeClass(t, cc)) continue;
+          if (this.parsePerlClassEscape(t, cc)) continue;
+          t.rewindTo(beforePos);
+          const lo = _a16.parseClassChar(t, startPos);
+          let hi = lo;
+          if (t.more() && t.lookingAt("-")) {
+            t.skip(1);
+            if (t.more() && t.lookingAt("]")) t.skip(-1);
+            else {
+              hi = _a16.parseClassChar(t, startPos);
+              if (hi < lo) throw new RE2JSSyntaxException(_a16.ERR_INVALID_CHAR_RANGE, t.from(beforePos));
+            }
+          }
+          if ((this.flags & RE2Flags.FOLD_CASE) === 0) cc.appendRange(lo, hi);
+          else cc.appendFoldedRange(lo, hi);
+        }
+        t.skip(1);
+        cc.cleanClass();
+        if (sign < 0) cc.negateClass();
+        re.runes = cc.toArray();
+        this.push(re);
+      }
+    }, __publicField(_a16, "ERR_INTERNAL_ERROR", "regexp/syntax: internal error"), __publicField(_a16, "ERR_INVALID_CHAR_RANGE", "invalid character class range"), __publicField(_a16, "ERR_INVALID_ESCAPE", "invalid escape sequence"), __publicField(_a16, "ERR_INVALID_NAMED_CAPTURE", "invalid named capture"), __publicField(_a16, "ERR_INVALID_PERL_OP", "invalid or unsupported Perl syntax"), __publicField(_a16, "ERR_INVALID_REPEAT_OP", "invalid nested repetition operator"), __publicField(_a16, "ERR_INVALID_REPEAT_SIZE", "invalid repeat count"), __publicField(_a16, "ERR_MISSING_BRACKET", "missing closing ]"), __publicField(_a16, "ERR_MISSING_PAREN", "missing closing )"), __publicField(_a16, "ERR_MISSING_REPEAT_ARGUMENT", "missing argument to repetition operator"), __publicField(_a16, "ERR_TRAILING_BACKSLASH", "trailing backslash at end of expression"), __publicField(_a16, "ERR_DUPLICATE_NAMED_CAPTURE", "duplicate capture group name"), __publicField(_a16, "ERR_UNEXPECTED_PAREN", "unexpected )"), __publicField(_a16, "ERR_NESTING_DEPTH", "expression nests too deeply"), __publicField(_a16, "ERR_LARGE", "expression too large"), __publicField(_a16, "ERR_INVALID_CAPTURE_IN_LOOKBEHIND", "invalid capture in lookbehind"), __publicField(_a16, "MAX_HEIGHT", 1e3), __publicField(_a16, "MAX_SIZE", 1398101), __publicField(_a16, "MAX_RUNES", 33554432), __publicField(_a16, "ANY_TABLE", new UnicodeRangeTable(new Uint32Array([
+      0,
+      Unicode.MAX_RUNE,
+      1
+    ]))), __publicField(_a16, "ASCII_TABLE", new UnicodeRangeTable(new Uint32Array([
+      0,
+      127,
+      1
+    ]))), __publicField(_a16, "ASCII_FOLD_TABLE", new UnicodeRangeTable(new Uint32Array([
+      0,
+      127,
+      1,
+      383,
+      383,
+      1,
+      8490,
+      8490,
+      1
+    ]))), _a16);
+    RE2 = class RE22 {
+      static initTest(expr) {
+        const re2 = RE22.compile(expr);
+        const res = new RE22(re2.expr, re2.prog, re2.numSubexp, re2.longest);
+        res.cond = re2.cond;
+        res.prefix = re2.prefix;
+        res.prefixUTF8 = re2.prefixUTF8;
+        res.prefixComplete = re2.prefixComplete;
+        res.prefixRune = re2.prefixRune;
+        res.prefilter = re2.prefilter;
+        res.namedGroups = re2.namedGroups;
+        return res;
+      }
+      /**
+      * Parses a regular expression and returns, if successful, an {@code RE2} instance that can be
+      * used to match against text.
+      *
+      * When matching against text, the regexp returns a match that begins as early as possible in the
+      * input (leftmost), and among those it chooses the one that a backtracking search would have
+      * found first. This so-called leftmost-first matching is the same semantics that Perl, Python,
+      * and other implementations use, although this package implements it without the expense of
+      * backtracking. For POSIX leftmost-longest matching, see {@link #compilePOSIX}.
+      */
+      static compile(expr) {
+        return RE22.compileImpl(expr, RE2Flags.PERL, false);
+      }
+      /**
+      * {@code compilePOSIX} is like {@link #compile} but restricts the regular expression to POSIX ERE
+      * (egrep) syntax and changes the match semantics to leftmost-longest.
+      *
+      * That is, when matching against text, the regexp returns a match that begins as early as
+      * possible in the input (leftmost), and among those it chooses a match that is as long as
+      * possible. This so-called leftmost-longest matching is the same semantics that early regular
+      * expression implementations used and that POSIX specifies.
+      *
+      * However, there can be multiple leftmost-longest matches, with different submatch choices, and
+      * here this package diverges from POSIX. Among the possible leftmost-longest matches, this
+      * package chooses the one that a backtracking search would have found first, while POSIX
+      * specifies that the match be chosen to maximize the length of the first subexpression, then the
+      * second, and so on from left to right. The POSIX rule is computationally prohibitive and not
+      * even well-defined. See http://swtch.com/~rsc/regexp/regexp2.html#posix
+      */
+      static compilePOSIX(expr) {
+        return RE22.compileImpl(expr, RE2Flags.POSIX, true);
+      }
+      static compileImpl(expr, mode, longest) {
+        let re = Parser.parse(expr, mode);
+        const maxCap = re.maxCap();
+        const namedGroups = re.namedGroups;
+        re = Simplify.simplify(re);
+        const prefilter = PrefilterTree.build(re);
+        const prog = Compiler.compileRegexp(re);
+        const re2 = new RE22(expr, prog, maxCap, longest);
+        re2.prefilter = prefilter.type === Prefilter.Type.NONE ? null : prefilter;
+        const [prefixCompl, prefixStr] = prog.prefix();
+        re2.prefixComplete = prefixCompl;
+        re2.prefix = prefixStr;
+        re2.prefixUTF8 = Utils.stringToUtf8ByteArray(re2.prefix);
+        if (re2.prefix.length > 0) re2.prefixRune = re2.prefix.codePointAt(0);
+        re2.namedGroups = namedGroups;
+        return re2;
+      }
+      /**
+      * Returns true iff textual regular expression {@code pattern} matches string {@code s}.
+      *
+      * More complicated queries need to use {@link #compile} and the full {@code RE2} interface.
+      */
+      static match(pattern, s) {
+        return RE22.compile(pattern).match(s);
+      }
+      constructor(expr, prog, numSubexp = 0, longest = 0) {
+        this.expr = expr;
+        this.prog = prog;
+        this.numSubexp = numSubexp;
+        this.longest = longest;
+        this.cond = prog.startCond();
+        this.prefix = null;
+        this.prefixUTF8 = null;
+        this.prefixComplete = false;
+        this.prefixRune = 0;
+        this.namedGroups = /* @__PURE__ */ Object.create(null);
+        this.machinePool = [];
+        this.lazyDFA = null;
+        this.onepass = OnePass.compile(this.prog);
+        this.prefilter = null;
+      }
+      get dfa() {
+        if (this.lazyDFA === null) this.lazyDFA = new DFA(this.prog);
+        return this.lazyDFA;
+      }
+      matchPrefixComplete(input, pos, anchor, ncap) {
+        if ((anchor === RE2Flags.ANCHOR_START || anchor === RE2Flags.ANCHOR_BOTH) && pos !== 0) return null;
+        let matchStart = -1;
+        let matchEnd = -1;
+        const pLen = input.prefixLength(this);
+        if (anchor === RE2Flags.UNANCHORED) {
+          const idx = input.index(this, pos);
+          if (idx < 0) return null;
+          matchStart = pos + idx;
+          matchEnd = matchStart + pLen;
+        } else if (anchor === RE2Flags.ANCHOR_BOTH) {
+          if (input.endPos() !== pLen) return null;
+          if (input.index(this, 0) !== 0) return null;
+          matchStart = 0;
+          matchEnd = pLen;
+        } else if (anchor === RE2Flags.ANCHOR_START) {
+          if (input.index(this, 0) !== 0) return null;
+          matchStart = 0;
+          matchEnd = pLen;
+        }
+        if (matchStart < 0) return null;
+        if (ncap > 0) {
+          const matchcap = new Int32Array(ncap).fill(-1);
+          matchcap[0] = matchStart;
+          matchcap[1] = matchEnd;
+          return Array.from(matchcap);
+        }
+        return [];
+      }
+      createLookbehindState() {
+        return this.prog.numLb > 0 ? new LookbehindState(this.prog) : null;
+      }
+      executeEngine(input, pos, anchor, ncap, lbState = null) {
+        if (this.prefixComplete && (ncap === 0 || this.numSubexp === 0)) return this.matchPrefixComplete(input, pos, anchor, ncap);
+        if (this.prefilter !== null && anchor === RE2Flags.UNANCHORED) {
+          if (!this.prefilter.eval(input, pos)) return null;
+        }
+        if (this.onepass !== null) return OnePass.execute(this, input, pos, anchor, ncap);
+        if (ncap > 0) {
+          if (this.prog.numLb === 0 && input.endPos() <= Backtracker.maxBitStateLen(this.prog)) return Backtracker.execute(this, input, pos, anchor, ncap);
+          return this.doExecuteNFA(input, pos, anchor, ncap, lbState);
+        }
+        if (this.prog.numLb === 0) {
+          const dfaResult = this.dfa.match(input, pos, anchor);
+          if (dfaResult !== null) return dfaResult ? [] : null;
+          if (input.endPos() <= Backtracker.maxBitStateLen(this.prog)) return Backtracker.execute(this, input, pos, anchor, ncap);
+        }
+        return this.doExecuteNFA(input, pos, anchor, ncap, lbState);
+      }
+      /**
+      * Returns the number of parenthesized subexpressions in this regular expression.
+      */
+      numberOfCapturingGroups() {
+        return this.numSubexp;
+      }
+      /**
+      * Returns the number of instructions in this compiled regular expression program.
+      */
+      numberOfInstructions() {
+        return this.prog.numInst();
+      }
+      get() {
+        return this.machinePool.length > 0 ? this.machinePool.pop() : null;
+      }
+      reset() {
+        this.machinePool.length = 0;
+      }
+      put(m) {
+        this.machinePool.push(m);
+      }
+      toString() {
+        return this.expr;
+      }
+      doExecuteNFA(input, pos, anchor, ncap, lbState = null) {
+        let m = this.get();
+        if (!m) m = Machine.fromRE2(this);
+        m.init(ncap);
+        const cap = m.match(input, pos, anchor, lbState) ? m.submatches() : null;
+        this.put(m);
+        return cap;
+      }
+      match(s) {
+        return this.executeEngine(MachineInput.fromUTF16(s), 0, RE2Flags.UNANCHORED, 0) !== null;
+      }
+      /**
+      * Matches the regular expression against input starting at position start and ending at position
+      * end, with the given anchoring. Records the submatch boundaries in group, which is [start, end)
+      * pairs of byte offsets. The number of boundaries needed is inferred from the size of the group
+      * array. It is most efficient not to ask for submatch boundaries.
+      *
+      * @param input the input byte array
+      * @param start the beginning position in the input
+      * @param end the end position in the input
+      * @param anchor the anchoring flag (UNANCHORED, ANCHOR_START, ANCHOR_BOTH)
+      * @param group the array to fill with submatch positions
+      * @param ngroup the number of array pairs to fill in
+      * @param lbState optional state carried between successive matches over the same input (see
+      *   createLookbehindState); omit it to evaluate lookbehinds from the beginning of the input
+      * @returns true if a match was found
+      */
+      matchWithGroup(input, start2, end, anchor, ngroup, lbState = null) {
+        if (!(input instanceof MatcherInputBase)) {
+          if (Utils.isByteArray(input)) input = MatcherInput.utf8(input);
+          else input = MatcherInput.utf16(input);
+        }
+        return this.matchMachineInput(input, start2, end, anchor, ngroup, lbState);
+      }
+      matchMachineInput(input, start2, end, anchor, ngroup, lbState = null) {
+        if (start2 > end) return [false, null];
+        const machineInput = input.isUTF16Encoding() ? MachineInput.fromUTF16(input.asCharSequence(), 0, end) : MachineInput.fromUTF8(input.asBytes(), 0, end);
+        const groupMatch = this.executeEngine(machineInput, start2, anchor, 2 * ngroup, lbState);
+        if (groupMatch === null) return [false, null];
+        return [true, groupMatch];
+      }
+      /**
+      * Returns true iff this regexp matches the UTF-8 byte array {@code b}.
+      */
+      matchUTF8(b) {
+        return this.executeEngine(MachineInput.fromUTF8(b), 0, RE2Flags.UNANCHORED, 0) !== null;
+      }
+      /**
+      * Returns a copy of {@code src} in which all matches for this regexp have been replaced by
+      * {@code repl}. No support is provided for expressions (e.g. {@code \1} or {@code $1}) in the
+      * replacement string.
+      */
+      replaceAll(src, repl) {
+        return this.replaceAllFunc(src, () => repl, 2 * src.length + 1);
+      }
+      /**
+      * Returns a copy of {@code src} in which only the first match for this regexp has been replaced
+      * by {@code repl}. No support is provided for expressions (e.g. {@code \1} or {@code $1}) in the
+      * replacement string.
+      */
+      replaceFirst(src, repl) {
+        return this.replaceAllFunc(src, () => repl, 1);
+      }
+      /**
+      * Returns a copy of {@code src} in which at most {@code maxReplaces} matches for this regexp have
+      * been replaced by the return value of of function {@code repl} (whose first argument is the
+      * matched string). No support is provided for expressions (e.g. {@code \1} or {@code $1}) in the
+      * replacement string.
+      */
+      replaceAllFunc(src, replFunc, maxReplaces) {
+        let lastMatchEnd = 0;
+        let searchPos = 0;
+        let out = "";
+        const input = MachineInput.fromUTF16(src);
+        const lbState = this.createLookbehindState();
+        let numReplaces = 0;
+        while (searchPos <= src.length) {
+          const a = this.executeEngine(input, searchPos, RE2Flags.UNANCHORED, 2, lbState);
+          if (a === null || a.length === 0) break;
+          out += src.substring(lastMatchEnd, a[0]);
+          if (a[1] > lastMatchEnd || a[0] === 0) {
+            out += replFunc(src.substring(a[0], a[1]));
+            numReplaces++;
+          }
+          lastMatchEnd = a[1];
+          const width = input.step(searchPos) & 7;
+          if (searchPos + width > a[1]) searchPos += width;
+          else if (searchPos + 1 > a[1]) searchPos++;
+          else searchPos = a[1];
+          if (numReplaces >= maxReplaces) break;
+        }
+        out += src.substring(lastMatchEnd);
+        return out;
+      }
+      pad(a) {
+        if (a === null) return null;
+        let n = (1 + this.numSubexp) * 2;
+        if (a.length < n) {
+          let a2 = new Array(n).fill(-1);
+          for (let i = 0; i < a.length; i++) a2[i] = a[i];
+          a = a2;
+        }
+        return a;
+      }
+      allMatches(input, n, deliverFun = (v) => v) {
+        let result = [];
+        const end = input.endPos();
+        if (n < 0) n = end + 1;
+        let pos = 0;
+        let i = 0;
+        let prevMatchEnd = -1;
+        const lbState = this.createLookbehindState();
+        while (i < n && pos <= end) {
+          const matches = this.executeEngine(input, pos, RE2Flags.UNANCHORED, this.prog.numCap, lbState);
+          if (matches === null || matches.length === 0) break;
+          let accept = true;
+          if (matches[1] === pos) {
+            if (matches[0] === prevMatchEnd) accept = false;
+            const r = input.step(pos);
+            if (r < 0) pos = end + 1;
+            else pos += r & 7;
+          } else pos = matches[1];
+          prevMatchEnd = matches[1];
+          if (accept) {
+            result.push(deliverFun(this.pad(matches)));
+            i++;
+          }
+        }
+        return result;
+      }
+      /**
+      * Returns an array holding the text of the leftmost match in {@code b} of this regular
+      * expression.
+      *
+      * A return value of null indicates no match.
+      */
+      findUTF8(b) {
+        const a = this.executeEngine(MachineInput.fromUTF8(b), 0, RE2Flags.UNANCHORED, 2);
+        if (a === null) return null;
+        return b.slice(a[0], a[1]);
+      }
+      /**
+      * Returns a two-element array of integers defining the location of the leftmost match in
+      * {@code b} of this regular expression. The match itself is at {@code b[loc[0]...loc[1]]}.
+      *
+      * A return value of null indicates no match.
+      */
+      findUTF8Index(b) {
+        const a = this.executeEngine(MachineInput.fromUTF8(b), 0, RE2Flags.UNANCHORED, 2);
+        if (a === null) return null;
+        return a.slice(0, 2);
+      }
+      /**
+      * Returns a string holding the text of the leftmost match in {@code s} of this regular
+      * expression.
+      *
+      * If there is no match, the return value is an empty string, but it will also be empty if the
+      * regular expression successfully matches an empty string. Use {@link #findIndex} or
+      * {@link #findSubmatch} if it is necessary to distinguish these cases.
+      */
+      find(s) {
+        const a = this.executeEngine(MachineInput.fromUTF16(s), 0, RE2Flags.UNANCHORED, 2);
+        if (a === null) return "";
+        return s.substring(a[0], a[1]);
+      }
+      /**
+      * Returns a two-element array of integers defining the location of the leftmost match in
+      * {@code s} of this regular expression. The match itself is at
+      * {@code s.substring(loc[0], loc[1])}.
+      *
+      * A return value of null indicates no match.
+      */
+      findIndex(s) {
+        return this.executeEngine(MachineInput.fromUTF16(s), 0, RE2Flags.UNANCHORED, 2);
+      }
+      /**
+      * Returns an array of arrays the text of the leftmost match of the regular expression in
+      * {@code b} and the matches, if any, of its subexpressions, as defined by the <a
+      * href='#submatch'>Submatch</a> description above.
+      *
+      * A return value of null indicates no match.
+      */
+      findUTF8Submatch(b) {
+        const a = this.executeEngine(MachineInput.fromUTF8(b), 0, RE2Flags.UNANCHORED, this.prog.numCap);
+        if (a === null) return null;
+        const ret = new Array(1 + this.numSubexp).fill(null);
+        for (let i = 0; i < ret.length; i++) if (2 * i < a.length && a[2 * i] >= 0) ret[i] = b.slice(a[2 * i], a[2 * i + 1]);
+        return ret;
+      }
+      /**
+      * Returns an array holding the index pairs identifying the leftmost match of this regular
+      * expression in {@code b} and the matches, if any, of its subexpressions, as defined by the the
+      * <a href='#submatch'>Submatch</a> and <a href='#index'>Index</a> descriptions above.
+      *
+      * A return value of null indicates no match.
+      */
+      findUTF8SubmatchIndex(b) {
+        return this.pad(this.executeEngine(MachineInput.fromUTF8(b), 0, RE2Flags.UNANCHORED, this.prog.numCap));
+      }
+      /**
+      * Returns an array of strings holding the text of the leftmost match of the regular expression in
+      * {@code s} and the matches, if any, of its subexpressions, as defined by the <a
+      * href='#submatch'>Submatch</a> description above.
+      *
+      * A return value of null indicates no match.
+      */
+      findSubmatch(s) {
+        const a = this.executeEngine(MachineInput.fromUTF16(s), 0, RE2Flags.UNANCHORED, this.prog.numCap);
+        if (a === null) return null;
+        const ret = new Array(1 + this.numSubexp).fill(null);
+        for (let i = 0; i < ret.length; i++) if (2 * i < a.length && a[2 * i] >= 0) ret[i] = s.substring(a[2 * i], a[2 * i + 1]);
+        return ret;
+      }
+      /**
+      * Returns an array holding the index pairs identifying the leftmost match of this regular
+      * expression in {@code s} and the matches, if any, of its subexpressions, as defined by the <a
+      * href='#submatch'>Submatch</a> description above.
+      *
+      * A return value of null indicates no match.
+      */
+      findSubmatchIndex(s) {
+        return this.pad(this.executeEngine(MachineInput.fromUTF16(s), 0, RE2Flags.UNANCHORED, this.prog.numCap));
+      }
+      /**
+      * {@code findAllUTF8()} is the <a href='#all'>All</a> version of {@link #findUTF8}; it returns a
+      * list of up to {@code n} successive matches of the expression, as defined by the <a
+      * href='#all'>All</a> description above.
+      *
+      * A return value of null indicates no match.
+      *
+      * TODO(adonovan): think about defining a byte slice view class, like a read-only Go slice backed
+      * by |b|.
+      */
+      findAllUTF8(b, n) {
+        const result = this.allMatches(MachineInput.fromUTF8(b), n, (match) => b.slice(match[0], match[1]));
+        if (result.length === 0) return null;
+        return result;
+      }
+      /**
+      * {@code findAllUTF8Index} is the <a href='#all'>All</a> version of {@link #findUTF8Index}; it
+      * returns a list of up to {@code n} successive matches of the expression, as defined by the <a
+      * href='#all'>All</a> description above.
+      *
+      * A return value of null indicates no match.
+      */
+      findAllUTF8Index(b, n) {
+        const result = this.allMatches(MachineInput.fromUTF8(b), n, (match) => match.slice(0, 2));
+        if (result.length === 0) return null;
+        return result;
+      }
+      /**
+      * {@code findAll} is the <a href='#all'>All</a> version of {@link #find}; it returns a list of up
+      * to {@code n} successive matches of the expression, as defined by the <a href='#all'>All</a>
+      * description above.
+      *
+      * A return value of null indicates no match.
+      */
+      findAll(s, n) {
+        const result = this.allMatches(MachineInput.fromUTF16(s), n, (match) => s.substring(match[0], match[1]));
+        if (result.length === 0) return null;
+        return result;
+      }
+      /**
+      * {@code findAllIndex} is the <a href='#all'>All</a> version of {@link #findIndex}; it returns a
+      * list of up to {@code n} successive matches of the expression, as defined by the <a
+      * href='#all'>All</a> description above.
+      *
+      * A return value of null indicates no match.
+      */
+      findAllIndex(s, n) {
+        const result = this.allMatches(MachineInput.fromUTF16(s), n, (match) => match.slice(0, 2));
+        if (result.length === 0) return null;
+        return result;
+      }
+      /**
+      * {@code findAllUTF8Submatch} is the <a href='#all'>All</a> version of {@link #findUTF8Submatch};
+      * it returns a list of up to {@code n} successive matches of the expression, as defined by the <a
+      * href='#all'>All</a> description above.
+      *
+      * A return value of null indicates no match.
+      */
+      findAllUTF8Submatch(b, n) {
+        const result = this.allMatches(MachineInput.fromUTF8(b), n, (match) => {
+          let slice = new Array(match.length / 2 | 0).fill(null);
+          for (let j = 0; j < slice.length; j++) if (match[2 * j] >= 0) slice[j] = b.slice(match[2 * j], match[2 * j + 1]);
+          return slice;
+        });
+        if (result.length === 0) return null;
+        return result;
+      }
+      /**
+      * {@code findAllUTF8SubmatchIndex} is the <a href='#all'>All</a> version of
+      * {@link #findUTF8SubmatchIndex}; it returns a list of up to {@code n} successive matches of the
+      * expression, as defined by the <a href='#all'>All</a> description above.
+      *
+      * A return value of null indicates no match.
+      */
+      findAllUTF8SubmatchIndex(b, n) {
+        const result = this.allMatches(MachineInput.fromUTF8(b), n);
+        if (result.length === 0) return null;
+        return result;
+      }
+      /**
+      * {@code findAllSubmatch} is the <a href='#all'>All</a> version of {@link #findSubmatch}; it
+      * returns a list of up to {@code n} successive matches of the expression, as defined by the <a
+      * href='#all'>All</a> description above.
+      *
+      * A return value of null indicates no match.
+      */
+      findAllSubmatch(s, n) {
+        const result = this.allMatches(MachineInput.fromUTF16(s), n, (match) => {
+          let slice = new Array(match.length / 2 | 0).fill(null);
+          for (let j = 0; j < slice.length; j++) if (match[2 * j] >= 0) slice[j] = s.substring(match[2 * j], match[2 * j + 1]);
+          return slice;
+        });
+        if (result.length === 0) return null;
+        return result;
+      }
+      /**
+      * {@code findAllSubmatchIndex} is the <a href='#all'>All</a> version of
+      * {@link #findSubmatchIndex}; it returns a list of up to {@code n} successive matches of the
+      * expression, as defined by the <a href='#all'>All</a> description above.
+      *
+      * A return value of null indicates no match.
+      */
+      findAllSubmatchIndex(s, n) {
+        const result = this.allMatches(MachineInput.fromUTF16(s), n);
+        if (result.length === 0) return null;
+        return result;
+      }
+    };
+    RE2Set = (_a17 = class {
+      /**
+      * Constructs a new RE2Set with the specified anchor mode and flags.
+      * @param {number} [anchor=RE2Set.UNANCHORED] - The anchoring mode (e.g., RE2Set.UNANCHORED).
+      * @param {number} [flags=0] - The public flags to apply to all patterns in the set.
+      * @param {number} [maxMem=8388608] - The maximum memory in bytes to use for the DFA (default 8MB).
+      */
+      constructor(anchor = _a17.UNANCHORED, flags = 0, maxMem = 8388608) {
+        if (![
+          _a17.UNANCHORED,
+          _a17.ANCHOR_START,
+          _a17.ANCHOR_BOTH
+        ].includes(anchor)) throw new RE2JSFlagsException("The anchor should be RE2Set.UNANCHORED, RE2Set.ANCHOR_START or RE2Set.ANCHOR_BOTH");
+        Utils.checkFlags(flags);
+        this.anchor = anchor;
+        this.jsFlags = flags;
+        this.maxMem = maxMem;
+        let re2Flags = RE2Flags.PERL;
+        if ((flags & PublicFlags.DISABLE_UNICODE_GROUPS) !== 0) re2Flags &= ~RE2Flags.UNICODE_GROUPS;
+        if ((flags & PublicFlags.LOOKBEHINDS) !== 0) re2Flags |= RE2Flags.LOOKBEHIND;
+        this.re2Flags = re2Flags;
+        this.regexps = [];
+        this.prog = null;
+        this.dfa = null;
+        this.dummyRe2 = null;
+      }
+      /**
+      * Adds a new regular expression pattern to the set.
+      * Patterns cannot be added after the set has been compiled.
+      * @param {string} pattern - The regular expression pattern to add.
+      * @returns {number} The integer index assigned to the added pattern.
+      * @throws {RE2JSCompileException} If patterns are added after compilation.
+      */
+      add(pattern) {
+        if (this.prog) throw new RE2JSCompileException("Cannot add patterns after compile");
+        Utils.checkPattern(pattern);
+        let fregex = pattern;
+        if ((this.jsFlags & PublicFlags.CASE_INSENSITIVE) !== 0) fregex = `(?i)${fregex}`;
+        if ((this.jsFlags & PublicFlags.DOTALL) !== 0) fregex = `(?s)${fregex}`;
+        if ((this.jsFlags & PublicFlags.MULTILINE) !== 0) fregex = `(?m)${fregex}`;
+        const re = Parser.parse(fregex, this.re2Flags);
+        this.regexps.push(Simplify.simplify(re));
+        return this.regexps.length - 1;
+      }
+      /**
+      * Compiles the added patterns into a single state machine.
+      * This is automatically called on the first match if not called explicitly.
+      * @returns {void}
+      */
+      compile() {
+        if (this.prog) return;
+        const prog = Compiler.compileSet(this.regexps);
+        if (prog.numInst() > Parser.MAX_SIZE) throw new RE2JSCompileException(`${Parser.ERR_LARGE}: the set compiles to ${prog.numInst()} instructions, more than ${Parser.MAX_SIZE}`);
+        this.prog = prog;
+        this.dfa = new DFA(this.prog, this.maxMem);
+        this.dummyRe2 = {
+          prog: this.prog,
+          cond: this.prog.startCond(),
+          prefix: "",
+          prefixRune: 0,
+          longest: false
+        };
+      }
+      /**
+      * Matches the input against the compiled set of regular expressions.
+      * @param {string|number[]|Uint8Array} input - The input string or UTF-8 byte array to match against.
+      * @returns {number[]} An array of indices representing the patterns that successfully matched the input.
+      */
+      match(input) {
+        if (!this.prog) this.compile();
+        const machineInput = Utils.isByteArray(input) ? MachineInput.fromUTF8(input) : MachineInput.fromUTF16(input);
+        let internalAnchor = RE2Flags.UNANCHORED;
+        if (this.anchor === _a17.ANCHOR_START) internalAnchor = RE2Flags.ANCHOR_START;
+        else if (this.anchor === _a17.ANCHOR_BOTH) internalAnchor = RE2Flags.ANCHOR_BOTH;
+        const dfaResult = this.dfa.matchSet(machineInput, 0, internalAnchor);
+        if (dfaResult !== null) return dfaResult;
+        const machine = Machine.fromRE2(this.dummyRe2);
+        machine.init(0);
+        return machine.matchSet(machineInput, 0, internalAnchor);
+      }
+    }, /** @type {number} */
+    __publicField(_a17, "UNANCHORED", RE2Flags.UNANCHORED), /** @type {number} */
+    __publicField(_a17, "ANCHOR_START", RE2Flags.ANCHOR_START), /** @type {number} */
+    __publicField(_a17, "ANCHOR_BOTH", RE2Flags.ANCHOR_BOTH), _a17);
+    TranslateRegExpString = class TranslateRegExpString2 {
+      static isHexadecimal(ch) {
+        return "0" <= ch && ch <= "9" || "A" <= ch && ch <= "F" || "a" <= ch && ch <= "f";
+      }
+      static translate(data) {
+        let prefixFlags = "";
+        if (Object.prototype.toString.call(data) === "[object RegExp]") {
+          if (data.ignoreCase) prefixFlags += "i";
+          if (data.multiline) prefixFlags += "m";
+          if (data.dotAll) prefixFlags += "s";
+          data = data.source;
+        }
+        if (typeof data !== "string") return data;
+        let result = "";
+        let changed = false;
+        let size = data.length;
+        if (size === 0) {
+          result = "(?:)";
+          changed = true;
+        }
+        let inCharClass = false;
+        let i = 0;
+        while (i < size) {
+          let ch = data[i];
+          if (ch === "\\") {
+            if (i + 1 < size) {
+              ch = data[i + 1];
+              switch (ch) {
+                case "\\":
+                  result += "\\\\";
+                  i += 2;
+                  continue;
+                case "c":
+                  if (i + 2 < size) {
+                    let code = data[i + 2].charCodeAt(0);
+                    if (code >= 65 && code <= 90 || code >= 97 && code <= 122) {
+                      let val = code % 32;
+                      result += "\\x";
+                      result += (val >> 4).toString(16).toUpperCase();
+                      result += (val & 15).toString(16).toUpperCase();
+                      i += 3;
+                      changed = true;
+                      continue;
+                    }
+                  }
+                  result += "c";
+                  i += 2;
+                  changed = true;
+                  continue;
+                case "u":
+                  if (i + 2 < size) {
+                    if (data[i + 2] === "{") {
+                      let j = i + 3;
+                      let hasHex = false;
+                      let closed = false;
+                      while (j < size) {
+                        const hexChar = data[j];
+                        if (hexChar === "}") {
+                          closed = true;
+                          break;
+                        }
+                        if (!TranslateRegExpString2.isHexadecimal(hexChar)) break;
+                        hasHex = true;
+                        j++;
+                      }
+                      if (closed && hasHex) {
+                        result += "\\x";
+                        i += 2;
+                        changed = true;
+                        continue;
+                      }
+                    } else if (i + 5 < size) {
+                      let isHex4 = true;
+                      for (let j = 0; j < 4; j++) if (!TranslateRegExpString2.isHexadecimal(data[i + 2 + j])) {
+                        isHex4 = false;
+                        break;
+                      }
+                      if (isHex4) {
+                        result += "\\x{" + data.substring(i + 2, i + 6) + "}";
+                        i += 6;
+                        changed = true;
+                        continue;
+                      }
+                    }
+                  }
+                  result += "u";
+                  i += 2;
+                  changed = true;
+                  continue;
+                case "x": {
+                  let isValidHex = false;
+                  if (i + 2 < size && data[i + 2] === "{") {
+                    let j = i + 3;
+                    let hasHex = false;
+                    let closed = false;
+                    while (j < size) {
+                      const hexChar = data[j];
+                      if (hexChar === "}") {
+                        closed = true;
+                        break;
+                      }
+                      if (!TranslateRegExpString2.isHexadecimal(hexChar)) break;
+                      hasHex = true;
+                      j++;
+                    }
+                    if (closed && hasHex) isValidHex = true;
+                  } else if (i + 3 < size && TranslateRegExpString2.isHexadecimal(data[i + 2]) && TranslateRegExpString2.isHexadecimal(data[i + 3])) isValidHex = true;
+                  if (isValidHex) {
+                    result += "\\x";
+                    i += 2;
+                  } else {
+                    result += "x";
+                    i += 2;
+                    changed = true;
+                  }
+                  continue;
+                }
+                case "n":
+                case "r":
+                case "t":
+                case "a":
+                case "f":
+                case "v":
+                case "d":
+                case "D":
+                case "s":
+                case "S":
+                case "w":
+                case "W":
+                case "b":
+                case "B":
+                case "p":
+                case "P":
+                case "A":
+                case "z":
+                case "Q":
+                case "E":
+                case "0":
+                case "1":
+                case "2":
+                case "3":
+                case "4":
+                case "5":
+                case "6":
+                case "7":
+                  result += "\\" + ch;
+                  i += 2;
+                  continue;
+                default: {
+                  let cp2 = data.codePointAt(i + 1);
+                  if (cp2 >= 48 && cp2 <= 57 || cp2 >= 65 && cp2 <= 90 || cp2 >= 97 && cp2 <= 122) {
+                    let symSize2 = Utils.charCount(cp2);
+                    result += data.substring(i + 1, i + 1 + symSize2);
+                    i += symSize2 + 1;
+                    changed = true;
+                  } else {
+                    result += "\\";
+                    let symSize2 = Utils.charCount(cp2);
+                    result += data.substring(i + 1, i + 1 + symSize2);
+                    i += symSize2 + 1;
+                  }
+                  continue;
+                }
+              }
+            }
+          } else if (ch === "/") {
+            result += "\\/";
+            i += 1;
+            changed = true;
+            continue;
+          } else if (ch === "[") {
+            if (!inCharClass && data[i + 1] === "]") {
+              result += "[^\\x00-\\x{10FFFF}]";
+              i += 2;
+              changed = true;
+              continue;
+            }
+            if (!inCharClass && data[i + 1] === "^" && data[i + 2] === "]") {
+              result += "[\\x00-\\x{10FFFF}]";
+              i += 3;
+              changed = true;
+              continue;
+            }
+            inCharClass = true;
+          } else if (ch === "]") inCharClass = false;
+          else if (!inCharClass && ch === "(" && i + 2 < size && data[i + 1] === "?" && data[i + 2] === "<") {
+            if (i + 3 < size && !"=!>)".includes(data[i + 3])) {
+              result += "(?P<";
+              i += 3;
+              changed = true;
+              continue;
+            }
+          }
+          let cp = data.codePointAt(i);
+          let symSize = Utils.charCount(cp);
+          result += data.substring(i, i + symSize);
+          i += symSize;
+        }
+        const finalResult = changed ? result : data;
+        if (prefixFlags.length > 0) return `(?${prefixFlags})${finalResult}`;
+        return finalResult;
+      }
+    };
+    execResult = (m, input) => {
+      const result = m.matchArray();
+      result.index = m.start(0);
+      result.input = input;
+      result.groups = m.namedGroupsObject();
+      return result;
+    };
+    RE2JS = (_a18 = class {
+      /**
+      * Returns a literal pattern string for the specified string.
+      *
+      * This method produces a string that can be used to create a <code>RE2JS</code> that would
+      * match the string <code>s</code> as if it were a literal pattern.
+      *
+      * Metacharacters or escape sequences in the input sequence will be given no special meaning.
+      *
+      * @param {string} str The string to be literalized
+      * @returns {string} A literal string replacement
+      */
+      static quote(str) {
+        return Utils.quoteMeta(str);
+      }
+      /**
+      * Quotes '\' and '$' in {@code str}, so that the returned string could be used in
+      * replacement methods as a literal replacement of {@code str}.
+      *
+      * This is a convenience delegation to {@link Matcher.quoteReplacement}.
+      *
+      * @param {string} str the string to be quoted
+      * @param {boolean} [javaMode=false] whether the replacement will be used in javaMode
+      * @returns {string} the quoted string
+      */
+      static quoteReplacement(str, javaMode = false) {
+        return Matcher.quoteReplacement(str, javaMode);
+      }
+      /**
+      * Translates a given regular expression string to ensure compatibility with RE2JS.
+      *
+      * This function preprocesses the input regex string by applying necessary transformations,
+      * such as escaping special characters (e.g., `/`), converting named capture groups to
+      * RE2JS-compatible syntax, and handling Unicode sequences properly. It ensures that the
+      * resulting regex is safe and properly formatted before compilation.
+      *
+      * @param {string|RegExp} expr - The regular expression string to be translated.
+      * @returns {string} - The transformed regular expression string, ready for compilation.
+      */
+      static translateRegExp(expr) {
+        return TranslateRegExpString.translate(expr);
+      }
+      /**
+      * Helper: create new RE2JS with given regex and flags. Flregex is the regex with flags applied.
+      * @param {string} regex
+      * @param {number} [flags=0]
+      * @returns {RE2JS}
+      */
+      static compile(regex, flags = 0) {
+        Utils.checkPattern(regex);
+        Utils.checkFlags(flags);
+        let fregex = regex;
+        if ((flags & _a18.CASE_INSENSITIVE) !== 0) fregex = `(?i)${fregex}`;
+        if ((flags & _a18.DOTALL) !== 0) fregex = `(?s)${fregex}`;
+        if ((flags & _a18.MULTILINE) !== 0) fregex = `(?m)${fregex}`;
+        let re2Flags = RE2Flags.PERL;
+        if ((flags & _a18.DISABLE_UNICODE_GROUPS) !== 0) re2Flags &= ~RE2Flags.UNICODE_GROUPS;
+        if ((flags & _a18.LOOKBEHINDS) !== 0) re2Flags |= RE2Flags.LOOKBEHIND;
+        const p = new _a18(regex, flags);
+        p.re2Input = RE2.compileImpl(fregex, re2Flags, (flags & _a18.LONGEST_MATCH) !== 0);
+        return p;
+      }
+      /**
+      * Matches a string against a regular expression.
+      *
+      * @param {string} regex the regular expression
+      * @param {string|number[]|Uint8Array} input the input
+      * @returns {boolean} true if the regular expression matches the entire input
+      * @throws RE2JSSyntaxException if the regular expression is malformed
+      */
+      static matches(regex, input) {
+        return _a18.compile(regex).testExact(input);
+      }
+      /**
+      * This is visible for testing.
+      * @private
+      */
+      static initTest(pattern, flags, re2) {
+        if (pattern == null) throw new Error("pattern is null");
+        if (re2 == null) throw new Error("re2 is null");
+        const p = new _a18(pattern, flags);
+        p.re2Input = re2;
+        return p;
+      }
+      /**
+      *
+      * @param {string} pattern
+      * @param {number} flags
+      */
+      constructor(pattern, flags) {
+        this.patternInput = pattern;
+        this.flagsInput = flags;
+        this.re2Input = null;
+      }
+      /**
+      * Releases memory used by internal caches associated with this pattern. Does not change the
+      * observable behaviour. Useful for tests that detect memory leaks via allocation tracking.
+      */
+      reset() {
+        this.re2Input.reset();
+      }
+      /**
+      * Returns the flags used in the constructor.
+      * @returns {number}
+      */
+      flags() {
+        return this.flagsInput;
+      }
+      /**
+      * Returns the pattern used in the constructor.
+      * @returns {string}
+      */
+      pattern() {
+        return this.patternInput;
+      }
+      re2() {
+        return this.re2Input;
+      }
+      /**
+      * Matches a string against a regular expression.
+      *
+      * @param {string|number[]|Uint8Array} input the input
+      * @returns {boolean} true if the regular expression matches the entire input
+      */
+      matches(input) {
+        return this.testExact(input);
+      }
+      /**
+      * Creates a new {@code Matcher} matching the pattern against the input.
+      *
+      * @param {string|number[]|Uint8Array|MatcherInputBase} input the input string
+      * @returns {Matcher}
+      */
+      matcher(input) {
+        if (Utils.isByteArray(input)) input = MatcherInput.utf8(input);
+        return new Matcher(this, input);
+      }
+      /**
+      * Tests whether the regular expression matches any part of the input string.
+      * Performance Note: This method is highly optimized. Because it only returns
+      * a boolean and does not extract capture groups, it bypasses the `Matcher` overhead
+      * and guarantees execution on the high-speed DFA engine whenever possible.
+      *
+      * @param {string|number[]|Uint8Array} input - The input string or UTF-8 byte array to test against.
+      * @returns {boolean} `true` if the pattern is found anywhere in the input, `false` otherwise.
+      */
+      test(input) {
+        if (Utils.isByteArray(input)) return this.re2Input.matchUTF8(input);
+        return this.re2Input.match(input);
+      }
+      /**
+      * Tests whether the regular expression matches the ENTIRE input string.
+      * * **Performance Note:** This operates identically to `.matches()`, but is significantly
+      * faster because it does not request capture group data. By requesting 0 capture groups,
+      * it securely routes execution through the DFA fast-path.
+      *
+      * @param {string|number[]|Uint8Array} input - The input string or UTF-8 byte array to test against.
+      * @returns {boolean} `true` if the exact input string fully matches the pattern, `false` otherwise.
+      */
+      testExact(input) {
+        const machineInput = Utils.isByteArray(input) ? MachineInput.fromUTF8(input) : MachineInput.fromUTF16(input);
+        return this.re2Input.executeEngine(machineInput, 0, RE2Flags.ANCHOR_BOTH, 0) !== null;
+      }
+      /**
+      * Executes a search for a match in a specified string.
+      * Returns a result array, or null if no match is found.
+      * The returned array perfectly mirrors standard JavaScript `RegExpExecArray`,
+      * including `.index`, `.input`, and `.groups` properties.
+      *
+      * @param {string|number[]|Uint8Array} input the input string or byte array
+      * @returns {Array|null} the match array with index, input, and groups properties, or null
+      */
+      exec(input) {
+        const m = this.matcher(input);
+        return m.find() ? execResult(m, input) : null;
+      }
+      /**
+      * Splits input around instances of the regular expression. It returns an array giving the strings
+      * that occur before, between, and after instances of the regular expression.
+      *
+      * If {@code limit <= 0}, there is no limit on the size of the returned array. If
+      * {@code limit == 0}, empty strings that would occur at the end of the array are omitted. If
+      * {@code limit > 0}, at most limit strings are returned. The final string contains the remainder
+      * of the input, possibly including additional matches of the pattern.
+      *
+      * @param {string} input the input string to be split
+      * @param {number} [limit=0] the limit
+      * @returns {string[]} the split strings
+      */
+      split(input, limit = 0) {
+        const m = this.matcher(input);
+        const result = [];
+        let emptiesSkipped = 0;
+        let last = 0;
+        while (m.find()) {
+          if (last === 0 && m.end() === 0) {
+            last = m.end();
+            continue;
+          }
+          if (limit > 0 && result.length === limit - 1) break;
+          if (last === m.start()) {
+            if (limit === 0) {
+              emptiesSkipped += 1;
+              last = m.end();
+              continue;
+            }
+          } else while (emptiesSkipped > 0) {
+            result.push("");
+            emptiesSkipped -= 1;
+          }
+          result.push(m.substring(last, m.start()));
+          last = m.end();
+        }
+        if (limit === 0 && last !== m.inputLength()) {
+          while (emptiesSkipped > 0) {
+            result.push("");
+            emptiesSkipped -= 1;
+          }
+          result.push(m.substring(last, m.inputLength()));
+        }
+        if (limit !== 0 || result.length === 0 && !(last === m.inputLength() && last > 0)) result.push(m.substring(last, m.inputLength()));
+        return result;
+      }
+      /**
+      * Returns an iterator of all results matching a string against the regular expression,
+      * including capturing groups.
+      *
+      * @param {string|number[]|Uint8Array} input the input string or byte array
+      * @returns {IterableIterator<RegExpMatchArray>}
+      */
+      *matchAll(input) {
+        const m = this.matcher(input);
+        while (m.find()) yield execResult(m, input);
+      }
+      /**
+      *
+      * @returns {string}
+      */
+      toString() {
+        return this.patternInput;
+      }
+      /**
+      * Returns the program size of this pattern.
+      *
+      * <p>
+      * Similar to the C++ implementation, the program size is a very approximate measure of a regexp's
+      * "cost". Larger numbers are more expensive than smaller numbers.
+      * </p>
+      *
+      * @returns {number} the program size of this pattern
+      */
+      programSize() {
+        return this.re2Input.numberOfInstructions();
+      }
+      /**
+      * Returns the number of capturing groups in this matcher's pattern. Group zero denotes the entire
+      * pattern and is excluded from this count.
+      *
+      * @returns {number} the number of capturing groups in this pattern
+      */
+      groupCount() {
+        return this.re2Input.numberOfCapturingGroups();
+      }
+      /**
+      * Return a map of the capturing groups in this matcher's pattern, where key is the name and value
+      * is the index of the group in the pattern.
+      * @returns {Record<string, number>}
+      */
+      namedGroups() {
+        return this.re2Input.namedGroups;
+      }
+      /**
+      *
+      * @param {*} other
+      * @returns {boolean}
+      */
+      equals(other) {
+        if (this === other) return true;
+        if (other === null || this.constructor !== other.constructor) return false;
+        return this.flagsInput === other.flagsInput && this.patternInput === other.patternInput;
+      }
+    }, /**
+    * Flag: case insensitive matching.
+    */
+    __publicField(_a18, "CASE_INSENSITIVE", PublicFlags.CASE_INSENSITIVE), /**
+    * Flag: dot ({@code .}) matches all characters, including newline.
+    */
+    __publicField(_a18, "DOTALL", PublicFlags.DOTALL), /**
+    * Flag: multiline matching: {@code ^} and {@code $} match at beginning and end of line, not just
+    * beginning and end of input.
+    */
+    __publicField(_a18, "MULTILINE", PublicFlags.MULTILINE), /**
+    * Flag: Unicode groups (e.g. {@code \p\ Greek\} ) will be syntax errors.
+    */
+    __publicField(_a18, "DISABLE_UNICODE_GROUPS", PublicFlags.DISABLE_UNICODE_GROUPS), /**
+    * Flag: matches longest possible string.
+    */
+    __publicField(_a18, "LONGEST_MATCH", PublicFlags.LONGEST_MATCH), /**
+    * Flag: enable linear-time captureless lookbehinds.
+    */
+    __publicField(_a18, "LOOKBEHINDS", PublicFlags.LOOKBEHINDS), _a18);
+  }
+});
+
 // node_modules/matrix-js-sdk/lib/@types/PushRules.js
 function isDmMemberCountCondition(condition) {
   return condition === "==2" || condition === "2";
@@ -26999,6 +33712,7 @@ var init_pushprocessor = __esm({
   "node_modules/matrix-js-sdk/lib/pushprocessor.js"() {
     init_objectSpread2();
     init_defineProperty();
+    init_build();
     init_utils();
     init_PushRules();
     init_event();
@@ -27131,6 +33845,9 @@ var init_pushprocessor = __esm({
        * Create a RegExp object for the given glob pattern with a single capture group around the pattern itself, caching the result.
        * No cache invalidation is present currently,
        * as this will be inherently bounded to the size of the user's own push rules.
+       *
+       * @deprecated Do not use this to evaluate untrusted push rule data: the resulting RegExp can
+       * backtrack catastrophically.
        * @param pattern - the glob pattern to convert to a RegExp
        * @param alignToWordBoundary - whether to align the pattern to word boundaries,
        *     as specified for `content.body` matches, will use lookaround assertions to ensure the match only includes the pattern
@@ -27143,6 +33860,20 @@ var init_pushprocessor = __esm({
           _PushProcessor.cachedGlobToRegex[cacheKey] = new RegExp(prefix + "(" + globToRegexp(pattern) + ")" + suffix, flags);
         }
         return _PushProcessor.cachedGlobToRegex[cacheKey];
+      }
+      /**
+       * Create a linear-time RE2 matcher for the given glob pattern, caching the result.
+       * Push rule patterns are homeserver-controlled, so they must not be compiled to a backtracking RegExp.
+       * @param pattern - the glob pattern
+       * @param alignToWordBoundary - whether to align the pattern to word boundaries, as specified for `content.body` matches
+       */
+      static getPushRuleGlobRe2(pattern, alignToWordBoundary) {
+        const [prefix, suffix] = alignToWordBoundary ? ["(?:^|\\W)", "(?:\\W|$)"] : ["^", "$"];
+        const cacheKey = `${alignToWordBoundary}-${pattern}`;
+        if (!_PushProcessor.cachedGlobToRe2[cacheKey]) {
+          _PushProcessor.cachedGlobToRe2[cacheKey] = RE2JS.compile(prefix + "(" + globToRegexp(pattern) + ")" + suffix, RE2JS.CASE_INSENSITIVE);
+        }
+        return _PushProcessor.cachedGlobToRe2[cacheKey];
       }
       /**
        * Pre-caches the parsed keys for push rules and cleans out any obsolete cache
@@ -27173,7 +33904,7 @@ var init_pushprocessor = __esm({
         }
         toRemoveKeys.forEach((k) => this.parsedKeys.delete(k));
       }
-      // $glob: RegExp
+      // $glob: RE2JS
       matchingRuleFromKindSet(ev, kindset) {
         for (const kind of RULEKINDS_IN_ORDER) {
           const ruleset = kindset[kind];
@@ -27344,8 +34075,7 @@ var init_pushprocessor = __esm({
         if (typeof cond.pattern !== "string") {
           return false;
         }
-        const regex = _PushProcessor.getPushRuleGlobRegex(cond.pattern, cond.key === "content.body");
-        return !!val.match(regex);
+        return _PushProcessor.getPushRuleGlobRe2(cond.pattern, cond.key === "content.body").test(val);
       }
       /**
        * Check whether the given event matches the push rule condition by fetching
@@ -27527,6 +34257,7 @@ var init_pushprocessor = __esm({
       }
     };
     _defineProperty(PushProcessor, "cachedGlobToRegex", {});
+    _defineProperty(PushProcessor, "cachedGlobToRe2", {});
   }
 });
 
@@ -27677,7 +34408,7 @@ function isSendDelayedEventRequestOpts(opts) {
     return false;
   }
   if ("delay" in opts && typeof opts.delay !== "number") {
-    return true;
+    return false;
   }
   return "delay" in opts || "parent_delay_id" in opts;
 }
@@ -27714,6 +34445,7 @@ var init_partials = __esm({
       JoinRule2["Private"] = "private";
       JoinRule2["Knock"] = "knock";
       JoinRule2["Restricted"] = "restricted";
+      JoinRule2["KnockRestricted"] = "knock_restricted";
       return JoinRule2;
     })({});
     RestrictedAllowType = /* @__PURE__ */ (function(RestrictedAllowType2) {
@@ -29242,7 +35974,8 @@ var init_sliding_sync_sdk = __esm({
         const stateEvents = mapEvents(this.client, room.roomId, roomData.required_state);
         let timelineEvents = mapEvents(this.client, room.roomId, roomData.timeline, false);
         const ephemeralEvents = [];
-        if (roomData.limited || roomData.initial) {
+        const expandedTimeline = roomData.expanded_timeline || roomData.unstable_expanded_timeline;
+        if (roomData.limited || roomData.initial || expandedTimeline) {
           const knownEvents = /* @__PURE__ */ new Set();
           room.getLiveTimeline().getEvents().forEach((e) => {
             knownEvents.add(e.getId());
@@ -29791,6 +36524,52 @@ var init_ToDeviceMessageQueue = __esm({
   }
 });
 
+// node_modules/matrix-js-sdk/lib/StickyEventSendQueue.js
+var StickyEventSendQueue;
+var init_StickyEventSendQueue = __esm({
+  "node_modules/matrix-js-sdk/lib/StickyEventSendQueue.js"() {
+    init_defineProperty();
+    init_utils();
+    StickyEventSendQueue = class {
+      constructor() {
+        _defineProperty(this, "latestSends", /* @__PURE__ */ new Map());
+      }
+      /**
+       * Queues a send behind earlier sends with the same room, event type and sticky key.
+       *
+       * Call this before doing anything asynchronous, so that concurrent sends go out in the order
+       * they were queued.
+       *
+       * @param roomId - The room the event is sent to.
+       * @param eventType - The type of the event.
+       * @param stickyKey - The sticky key of the event. Events without a sticky key are sent right away.
+       * @param send - Sends the event.
+       * @returns The result of `send`.
+       */
+      enqueue(roomId, eventType, stickyKey, send) {
+        if (stickyKey === void 0) {
+          return send();
+        }
+        const key = JSON.stringify([roomId, eventType, stickyKey]);
+        const previous = this.latestSends.get(key);
+        const result = (async () => {
+          if (previous) {
+            const waitMs = await previous + 1 - Date.now();
+            if (waitMs > 0) await sleep(waitMs);
+          }
+          return send();
+        })();
+        const completedAt = result.then(() => Date.now(), () => Date.now());
+        this.latestSends.set(key, completedAt);
+        void completedAt.then(() => sleep(1)).then(() => {
+          if (this.latestSends.get(key) === completedAt) this.latestSends.delete(key);
+        });
+        return result;
+      }
+    };
+  }
+});
+
 // node_modules/matrix-js-sdk/lib/models/invites-ignorer-types.js
 var import_matrix_events_sdk5, POLICIES_ACCOUNT_EVENT_TYPE, IGNORE_INVITES_ACCOUNT_EVENT_KEY, PolicyRecommendation, PolicyScope;
 var init_invites_ignorer_types = __esm({
@@ -29815,6 +36594,7 @@ var init_invites_ignorer_types = __esm({
 var scopeToEventTypeMap, IgnoredInvites;
 var init_invites_ignorer = __esm({
   "node_modules/matrix-js-sdk/lib/models/invites-ignorer.js"() {
+    init_build();
     init_event_timeline();
     init_partials();
     init_utils();
@@ -29917,17 +36697,17 @@ var init_invites_ignorer = __esm({
                 continue;
               }
               const glob = content?.entity;
-              if (!glob) {
+              if (!glob || typeof glob !== "string") {
                 continue;
               }
-              let regexp;
+              let matcher;
               try {
-                regexp = new RegExp(globToRegexp(glob));
+                matcher = RE2JS.compile(globToRegexp(glob));
               } catch {
                 continue;
               }
               for (const entity of entities) {
-                if (entity && regexp.test(entity)) {
+                if (entity && matcher.test(entity)) {
                   return event;
                 }
               }
@@ -30419,11 +37199,13 @@ var init_crypto_api = __esm({
         _defineProperty(this, "crossSigningVerified", void 0);
         _defineProperty(this, "tofu", void 0);
         _defineProperty(this, "localVerified", void 0);
+        _defineProperty(this, "blocked", void 0);
         _defineProperty(this, "trustCrossSignedDevices", void 0);
         this.signedByOwner = opts.signedByOwner ?? false;
         this.crossSigningVerified = opts.crossSigningVerified ?? false;
         this.tofu = opts.tofu ?? false;
         this.localVerified = opts.localVerified ?? false;
+        this.blocked = opts.blocked ?? false;
         this.trustCrossSignedDevices = opts.trustCrossSignedDevices ?? false;
       }
       /**
@@ -30931,6 +37713,7 @@ var init_utils3 = __esm({
 
 // node_modules/matrix-js-sdk/lib/matrixrtc/membershipData/common.js
 function isLeftMembershipContent(content) {
+  if (content.member?.membership === "leave") return true;
   return Object.keys(content).every((key) => key === "slot_id" || key === "msc4354_sticky_key");
 }
 var MatrixRTCMembershipParseError;
@@ -30970,12 +37753,6 @@ var init_session = __esm({
         errors.push(prefix + "created_ts must be number");
       }
       if (data.scope !== void 0 && typeof data.scope !== "string") errors.push(prefix + "scope must be string");
-      if (data["m.call.intent"] !== void 0 && typeof data["m.call.intent"] !== "string") {
-        errors.push(prefix + "m.call.intent must be a string");
-      }
-      if (data.capabilities !== void 0 && !(Array.isArray(data.capabilities) && data.capabilities.every((c) => typeof c === "string"))) {
-        errors.push(prefix + "capabilities must be an array of strings");
-      }
       if (errors.length) {
         throw new MatrixRTCMembershipParseError("SessionMembership", errors);
       }
@@ -31028,6 +37805,9 @@ var init_rtc = __esm({
           errors.push(prefix + "member.device_id must be string");
         }
         if (typeof data.member.id !== "string") errors.push(prefix + "member.id must be string");
+        if (data.member.membership !== void 0 && data.member.membership !== "join") {
+          errors.push(prefix + "member.membership must be join");
+        }
       }
       if (typeof data.application !== "object" || data.application === null) {
         errors.push(prefix + "application must be an object");
@@ -31050,11 +37830,6 @@ var init_rtc = __esm({
       }
       if (typeof data.transports !== "object" || data.transports === null || !Array.isArray(data.transports.can_subscribe) || !data.transports.can_subscribe.every((t) => typeof t === "string")) {
         errors.push(prefix + "transports.can_subscribe must be an array of strings");
-      }
-      if (data.versions === void 0 || !Array.isArray(data.versions)) {
-        errors.push(prefix + "versions must be an array");
-      } else if (!data.versions.every((v) => typeof v === "string")) {
-        errors.push(prefix + "versions must be an array of strings");
       }
       if ((data.sticky_key ?? data.msc4354_sticky_key) === void 0) {
         errors.push(prefix + "sticky_key or msc4354_sticky_key must be a defined");
@@ -31086,18 +37861,57 @@ var init_membershipData = __esm({
 });
 
 // node_modules/matrix-js-sdk/lib/matrixrtc/LivekitTransport.js
-var isUnstableLivekitTransport;
+function selectLivekitTransport(transports) {
+  const livekitTransports = transports.filter(isUnstableLivekitTransport);
+  return livekitTransports.find((t) => t.type === LIVEKIT_TRANSPORT_TYPE) ?? // will be a LEGACY_LIVEKIT_TRANSPORT_TYPE because we checked `isUnstableLivekitTransport` before.
+  livekitTransports[0];
+}
+var LIVEKIT_TRANSPORT_TYPE, LEGACY_LIVEKIT_TRANSPORT_TYPE, isUnstableLivekitTransport;
 var init_LivekitTransport = __esm({
   "node_modules/matrix-js-sdk/lib/matrixrtc/LivekitTransport.js"() {
+    LIVEKIT_TRANSPORT_TYPE = "m.livekit";
+    LEGACY_LIVEKIT_TRANSPORT_TYPE = "livekit";
     isUnstableLivekitTransport = (object) => {
       if (typeof object !== "object" || object === null) return false;
       const transport = object;
-      if (transport.type !== "livekit") return false;
+      if (transport.type !== LIVEKIT_TRANSPORT_TYPE && transport.type !== LEGACY_LIVEKIT_TRANSPORT_TYPE) return false;
       if (!("url" in transport || "livekit_service_url" in transport)) return false;
       if ("url" in transport && typeof transport.url !== "string") return false;
       if ("livekit_service_url" in transport && typeof transport.livekit_service_url !== "string") return false;
+      if ("server_name" in transport && (typeof transport.server_name !== "string" || !("url" in transport))) return false;
       return true;
     };
+  }
+});
+
+// node_modules/matrix-js-sdk/lib/matrixrtc/CallIntent.js
+function toStableCallIntent(intent) {
+  switch (intent) {
+    case UNSTABLE_RTC_CALL_INTENT_AUDIO:
+      return RTC_CALL_INTENT_AUDIO;
+    case UNSTABLE_RTC_CALL_INTENT_VIDEO:
+      return RTC_CALL_INTENT_VIDEO;
+    default:
+      return intent;
+  }
+}
+function toUnstableCallIntent(intent) {
+  switch (intent) {
+    case RTC_CALL_INTENT_AUDIO:
+      return UNSTABLE_RTC_CALL_INTENT_AUDIO;
+    case RTC_CALL_INTENT_VIDEO:
+      return UNSTABLE_RTC_CALL_INTENT_VIDEO;
+    default:
+      return intent;
+  }
+}
+var RTC_CALL_INTENT_AUDIO, RTC_CALL_INTENT_VIDEO, UNSTABLE_RTC_CALL_INTENT_AUDIO, UNSTABLE_RTC_CALL_INTENT_VIDEO;
+var init_CallIntent = __esm({
+  "node_modules/matrix-js-sdk/lib/matrixrtc/CallIntent.js"() {
+    RTC_CALL_INTENT_AUDIO = "m.audio";
+    RTC_CALL_INTENT_VIDEO = "m.video";
+    UNSTABLE_RTC_CALL_INTENT_AUDIO = "audio";
+    UNSTABLE_RTC_CALL_INTENT_VIDEO = "video";
   }
 });
 
@@ -31136,7 +37950,7 @@ function getTransports({
     case MembershipKind.RTC:
       return data.transports.published;
     case MembershipKind.Session:
-      return data.foci_preferred;
+      return data.foci_preferred ?? [];
   }
 }
 var _excluded, DEFAULT_EXPIRE_DURATION, sessionFields, MembershipKind, CallMembership;
@@ -31151,6 +37965,7 @@ var init_CallMembership = __esm({
     init_membershipData();
     init_event();
     init_LivekitTransport();
+    init_CallIntent();
     _excluded = ["application"];
     DEFAULT_EXPIRE_DURATION = 1e3 * 60 * 60 * 4;
     sessionFields = ["application", "call_id", "device_id", "focus_active", "foci_preferred", "created_ts", "scope", "expires", "m.call.intent", "membershipID"];
@@ -31291,13 +38106,39 @@ var init_CallMembership = __esm({
       get deviceId() {
         return getDeviceId(this.membershipData);
       }
-      get callIntent() {
-        const intent = this.applicationData["m.call.intent"];
-        if (typeof intent === "string") {
-          return intent;
+      /**
+       * The stable call intent this member advertises, or `undefined` if none.
+       *
+       * @experimental Part of [MSC4196](https://github.com/matrix-org/matrix-spec-proposals/pull/4196).
+       */
+      get intent() {
+        const {
+          kind,
+          data
+        } = this.membershipData;
+        let intent;
+        switch (kind) {
+          case MembershipKind.RTC:
+            if (data.application["type"] === "m.call") {
+              intent = data.application["intent"] ?? data.application["m.call.intent"];
+            }
+            break;
+          case MembershipKind.Session:
+            if (data.application === "m.call") {
+              intent = data["m.call.intent"];
+            }
+            break;
         }
-        this.logger.warn("RTC membership has invalid m.call.intent");
-        return void 0;
+        return typeof intent === "string" ? toStableCallIntent(intent) : void 0;
+      }
+      /**
+       * The unstable call intent this member advertises, or `undefined` if none.
+       *
+       * @experimental Part of [MSC4196](https://github.com/matrix-org/matrix-spec-proposals/pull/4196).
+       * @deprecated Use {@link CallMembership.intent} instead.
+       */
+      get callIntent() {
+        return toUnstableCallIntent(this.intent);
       }
       get callCapabilities() {
         const capabilities = this.applicationData["capabilities"];
@@ -31441,32 +38282,27 @@ var init_CallMembership = __esm({
         }
       }
       /**
-       * ## RTC Membership
-       * Gets the primary transport to use for this RTC membership (m.rtc.member).
-       * This will return the primary transport that is used by this call membership to publish their media.
-       * Directly relates to the `transports.published` field.
+       * Gets the primary transport used by this call membership to publish media.
        *
-       * ## Legacy session membership
-       * In case of a legacy session membership (m.call.member) this will return the first transport of the
-       * `foci_preferred` list. (`multi_sfu` is equivalent to how `m.rtc.member` `transports.published` work).
+       * For RTC membership (m.rtc.member), the transport is computed from the `transports.published` array.
+       * For legacy session membership (m.call.member), in turn, the transport is computed from the `foci_preferred`
+       * array.
+       *
+       * Regardless of the membership kind, the transport is chosen in the following sequence:
+       *
+       * 1. Return the first `m.livekit` transport from the array if there is one.
+       * 2. Otherwise, return the first `livekit` transport from the array if there is one.
+       * 3. Otherwise, return the first element of the array.
        *
        * @param _oldestMembership Deprecated and unused.
        *
-       * @returns The transport this membership uses to publish media or undefined if no transport is available.
+       * @returns The transport this membership uses to publish media.
+       *
+       * @experimental Part of [MSC4195](https://github.com/matrix-org/matrix-spec-proposals/pull/4195).
        */
       getTransport(_oldestMembership) {
-        const {
-          kind,
-          data
-        } = this.membershipData;
-        switch (kind) {
-          case MembershipKind.RTC:
-            return data.transports.published[0];
-          case MembershipKind.Session:
-            return data.foci_preferred[0];
-          default:
-            return void 0;
-        }
+        const transports = getTransports(this.membershipData);
+        return selectLivekitTransport(transports) ?? transports[0];
       }
       /**
        * The value of the `transports.published` field for RTC memberships (m.rtc.member).
@@ -31601,7 +38437,7 @@ Date.now: "${Date.now()}`);
 });
 
 // node_modules/matrix-js-sdk/lib/errors.js
-var InvalidCryptoStoreState, InvalidCryptoStoreError, KeySignatureUploadError, ClientStoppedError, UnsupportedDelayedEventsEndpointError, UnsupportedStickyEventsEndpointError;
+var InvalidCryptoStoreState, InvalidCryptoStoreError, KeySignatureUploadError, ClientStoppedError, TimeoutError, UnsupportedDelayedEventsEndpointError, UnsupportedStickyEventsEndpointError;
 var init_errors2 = __esm({
   "node_modules/matrix-js-sdk/lib/errors.js"() {
     init_defineProperty();
@@ -31627,6 +38463,12 @@ var init_errors2 = __esm({
     ClientStoppedError = class extends Error {
       constructor() {
         super("MatrixClient has been stopped");
+      }
+    };
+    TimeoutError = class extends Error {
+      constructor(message = "Operation timed out") {
+        super(message);
+        this.name = "TimeoutError";
       }
     };
     UnsupportedDelayedEventsEndpointError = class extends Error {
@@ -31676,7 +38518,7 @@ function createReplaceActionUpdate(type, offset) {
     }]
   };
 }
-var MEMBERSHIP_STICKY_DURATION_MS, MembershipActionType, MembershipManager, StickyEventMembershipManager;
+var GLOBALLY_RESERVED_APPLICATION_DATA_KEYS, PER_APP_RESERVED_APPLICATION_DATA_KEYS, MEMBERSHIP_STICKY_DURATION_MS, CAPABILITIES_UNREACHABLE_DURATION_MS, MembershipActionType, MembershipManager, StickyEventMembershipManager;
 var init_MembershipManager = __esm({
   "node_modules/matrix-js-sdk/lib/matrixrtc/MembershipManager.js"() {
     init_objectSpread2();
@@ -31692,8 +38534,13 @@ var init_MembershipManager = __esm({
     init_errors2();
     init_IMembershipManager();
     init_utils3();
+    init_LivekitTransport();
     init_utils();
+    init_CallIntent();
+    GLOBALLY_RESERVED_APPLICATION_DATA_KEYS = ["type"];
+    PER_APP_RESERVED_APPLICATION_DATA_KEYS = /* @__PURE__ */ new Map([["m.call", ["intent", "m.call.intent", "capabilities"]]]);
     MEMBERSHIP_STICKY_DURATION_MS = 60 * 60 * 1e3;
+    CAPABILITIES_UNREACHABLE_DURATION_MS = 5 * 60 * 1e3;
     MembershipActionType = /* @__PURE__ */ (function(MembershipActionType2) {
       MembershipActionType2["SendDelayedEvent"] = "SendDelayedEvent";
       MembershipActionType2["SendJoinEvent"] = "SendJoinEvent";
@@ -31783,21 +38630,33 @@ var init_MembershipManager = __esm({
         if (!this.activated || !this.ownMembership) {
           throw Error("You cannot update your intent before joining the call");
         }
-        if (this.ownMembership.callIntent === callIntent) {
+        const intent = toStableCallIntent(callIntent);
+        if (this.ownMembership.intent === intent) {
           return;
         }
-        this.callIntent = callIntent;
+        this.callIntent = intent;
         await this.sendJoinEvent();
       }
       async updateApplicationData(applicationData) {
         if (!this.activated || !this.ownMembership) {
           throw Error("You cannot update your application data before joining the call");
         }
-        if (deepCompare(this.applicationData ?? {}, applicationData)) {
+        const sanitized = this.stripReservedApplicationData(applicationData);
+        if (deepCompare(this.applicationData ?? {}, sanitized)) {
           return;
         }
-        this.applicationData = applicationData;
+        this.applicationData = sanitized;
         await this.sendJoinEvent();
+      }
+      /** Drops the keys the SDK writes itself from an application data record. */
+      stripReservedApplicationData(applicationData) {
+        if (applicationData === void 0) return void 0;
+        const reserved = [...GLOBALLY_RESERVED_APPLICATION_DATA_KEYS, ...PER_APP_RESERVED_APPLICATION_DATA_KEYS.get(this.slotDescription.application) ?? []].filter((key) => applicationData[key] !== void 0);
+        if (reserved.length === 0) return applicationData;
+        this.logger.warn(`Ignoring reserved keys in applicationData: ${reserved.join(", ")}. Use the dedicated join options instead.`);
+        const sanitized = _objectSpread2({}, applicationData);
+        for (const key of reserved) delete sanitized[key];
+        return sanitized;
       }
       /**
        * @throws if the client does not return user or device id.
@@ -31822,12 +38681,12 @@ var init_MembershipManager = __esm({
         _defineProperty(this, "stateKey", void 0);
         _defineProperty(this, "publishedTransports", []);
         _defineProperty(this, "delayedLeaveEventDelayMsOverride", void 0);
-        _defineProperty(this, "clientSendDelayedDisconnectMembership", () => this.client._unstable_sendDelayedStateEvent(this.room.roomId, {
-          delay: this.delayedLeaveEventDelayMs
-        }, EventType.GroupCallMemberPrefix, {}, this.stateKey));
+        _defineProperty(this, "capabilitiesUnreachableUntil", 0);
+        _defineProperty(this, "clientSendDelayedDisconnectMembership", () => this.client._unstable_sendDelayedStateEvent(this.room.roomId, this.delayedLeaveEventDelayMs, EventType.GroupCallMemberPrefix, {}, this.stateKey));
         _defineProperty(this, "clientSendMembership", (myMembership) => {
           return this.client.sendStateEvent(this.room.roomId, EventType.GroupCallMemberPrefix, myMembership, this.stateKey);
         });
+        _defineProperty(this, "clientSendLeaveMembership", () => this.clientSendMembership({}));
         this.joinConfig = joinConfig;
         this.room = room;
         this.client = client2;
@@ -31840,9 +38699,9 @@ var init_MembershipManager = __esm({
         this.userId = userId;
         this.stateKey = this.makeMembershipStateKey(userId, deviceId);
         this.state = _MembershipManager.defaultState;
-        this.callIntent = joinConfig?.callIntent;
+        this.callIntent = toStableCallIntent(joinConfig?.callIntent);
         this.callCapabilities = joinConfig?.callCapabilities;
-        this.applicationData = joinConfig?.applicationData;
+        this.applicationData = this.stripReservedApplicationData(joinConfig?.applicationData);
         this.scheduler = new ActionScheduler((type) => {
           if (this.oldStatus) {
             this.logger.debug(`MembershipManager applied action changes. Status: ${this.oldStatus} -> ${this.status}`);
@@ -31943,25 +38802,31 @@ var init_MembershipManager = __esm({
       }
       // HANDLERS (used in the membershipLoopHandler)
       async sendOrResendDelayedLeaveEvent() {
+        if (!this.applyDelayedEventsCapability(this.client.getCachedCapabilities())) {
+          this.logger.info("Not using delayed event because the server capabilities say they are disabled");
+          if (this.state.hasMemberStateEvent) return {};
+          return createInsertActionUpdate(MembershipActionType.SendJoinEvent);
+        }
         return await this.clientSendDelayedDisconnectMembership().then((response) => {
           this.state.expectedServerDelayLeaveTs = Date.now() + this.delayedLeaveEventDelayMs;
           this.setAndEmitProbablyLeft(false);
           this.resetRateLimitCounter(MembershipActionType.SendDelayedEvent);
+          this.capabilitiesUnreachableUntil = 0;
           this.setAndEmitDelayId(response.delay_id);
           if (this.state.hasMemberStateEvent) {
             return createInsertActionUpdate(MembershipActionType.RestartDelayedEvent, this.delayedLeaveEventRestartMs);
           } else {
             return createInsertActionUpdate(MembershipActionType.SendJoinEvent);
           }
-        }).catch((e) => {
+        }).catch(async (e) => {
           const repeatActionType = MembershipActionType.SendDelayedEvent;
-          if (this.manageMaxDelayExceededSituation(e)) {
+          if (await this.manageMaxDelayExceededSituation(e)) {
             return createInsertActionUpdate(repeatActionType);
           }
           const update = this.actionUpdateFromErrors(e, repeatActionType, "_unstable_sendDelayedStateEvent");
           if (update) return update;
           if (this.state.hasMemberStateEvent) {
-            if (this.isUnsupportedDelayedEndpoint(e)) return {};
+            if (this.isUnsupportedDelayedEndpoint(e) || this.isDelayTooLargeError(e)) return {};
             throw Error("Could not send delayed event, even though delayed events are supported. " + e);
           } else {
             if (this.isUnsupportedDelayedEndpoint(e)) {
@@ -31982,7 +38847,8 @@ var init_MembershipManager = __esm({
           const repeatActionType = MembershipActionType.SendDelayedEvent;
           const update = this.actionUpdateFromErrors(e, repeatActionType, "cancelScheduledDelayedEvent");
           if (update) return update;
-          if (this.isNotFoundError(e)) {
+          if (this.isDelayedEventGoneError(e)) {
+            this.logger.info("Delayed event to cancel is already gone, scheduling a new one:", e);
             this.setAndEmitDelayId(void 0);
             return createReplaceActionUpdate(repeatActionType);
           }
@@ -32030,7 +38896,8 @@ var init_MembershipManager = __esm({
           if (this.state.expectedServerDelayLeaveTs && this.state.expectedServerDelayLeaveTs <= Date.now()) {
             this.setAndEmitProbablyLeft(true);
           }
-          if (this.isNotFoundError(e)) {
+          if (this.isDelayedEventGoneError(e)) {
+            this.logger.info("Delayed event to restart is already gone:", e);
             this.setAndEmitDelayId(void 0);
             return "gone";
           }
@@ -32071,7 +38938,8 @@ var init_MembershipManager = __esm({
         }).catch((e) => {
           const repeatActionType = MembershipActionType.SendLeaveEvent;
           if (this.isUnsupportedDelayedEndpoint(e)) return {};
-          if (this.isNotFoundError(e)) {
+          if (this.isDelayedEventGoneError(e)) {
+            this.logger.info("Delayed leave event is already gone, falling back to SendLeaveEvent:", e);
             this.setAndEmitDelayId(void 0);
             return createInsertActionUpdate(repeatActionType);
           }
@@ -32182,7 +39050,7 @@ var init_MembershipManager = __esm({
        * already sent it (e.g. because the device was asleep and no restarts reached the server), the membership we
        * would send would come back to life without any delayed leave event to clean it up, and stay until `expires`
        * runs out. So we restart the delayed event first. A success guarantees it will outlive the membership update;
-       * a 404 tells us it is gone, and we have to work out why.
+       * if it is gone instead, we have to work out why.
        * @returns `undefined` if the membership can be sent, otherwise the action to take instead.
        */
       async ensureDelayedLeaveEventProtectsMembership() {
@@ -32221,7 +39089,7 @@ var init_MembershipManager = __esm({
         return this.rejoinFromScratch("the server already sent our delayed leave event");
       }
       /**
-       * Restarting our delayed leave event failed with something other than a 404.
+       * Restarting our delayed leave event failed with something other than the delayed event being gone.
        * @param error what the restart failed with
        * @returns `undefined` if the membership can be sent regardless, otherwise the action to take instead.
        * @throws the error if it is not one we retry on.
@@ -32259,7 +39127,7 @@ var init_MembershipManager = __esm({
         });
       }
       async sendFallbackLeaveEvent() {
-        return await this.clientSendMembership({}).then(() => {
+        return await this.clientSendLeaveMembership().then(() => {
           this.resetRateLimitCounter(MembershipActionType.SendLeaveEvent);
           this.state.hasMemberStateEvent = false;
           return {
@@ -32306,7 +39174,8 @@ var init_MembershipManager = __esm({
           // assign those values to the media participant for those versions.
           "membershipID": `${this.userId}:${this.deviceId}`,
           expires,
-          "m.call.intent": this.callIntent
+          // Only include the unstable intent property on legacy state events.
+          "m.call.intent": toUnstableCallIntent(this.callIntent)
         }, this.callCapabilities !== void 0 ? {
           capabilities: this.callCapabilities
         } : {}), {}, {
@@ -32314,7 +39183,12 @@ var init_MembershipManager = __esm({
             type: "livekit",
             focus_selection: "multi_sfu"
           },
-          "foci_preferred": this.publishedTransports
+          // Always publish LiveKit transports under the legacy `livekit` type. Clients that only know `livekit` use the
+          // first preferred focus via CallMembership.getTransport. Ruma-based clients that only know `livekit` fail to
+          // parse the whole membership if it contains `m.livekit`.
+          "foci_preferred": this.publishedTransports.map((t) => isUnstableLivekitTransport(t) ? _objectSpread2(_objectSpread2({}, t), {}, {
+            type: LEGACY_LIVEKIT_TRANSPORT_TYPE
+          }) : t)
         }, ownMembership !== void 0 ? {
           created_ts: ownMembership.createdTs()
         } : void 0);
@@ -32329,15 +39203,87 @@ var init_MembershipManager = __esm({
         return error instanceof MatrixError && error.errcode === "M_NOT_FOUND";
       }
       /**
+       * Check if its a 409 (conflict) error.
+       * A homeserver answers a delayed event management action (restart, cancel, send) with a 409 if the delayed event
+       * is already finalised with an outcome that conflicts with the action
+       * (MSC4140 — https://github.com/matrix-org/matrix-spec-proposals/blob/main/proposals/4140-delayed-events-futures.md).
+       * The MSC does not mandate an errcode for this case, so we only check the http status.
+       * @param error the error causing this handler check/execution
+       * @returns true if its a conflict error
+       */
+      isConflictError(error) {
+        return error instanceof HTTPError && error.httpStatus === 409;
+      }
+      /**
+       * Check if the error tells us that the delayed event we tried to manage is gone: either the homeserver does not
+       * know about it anymore (404) or it is already finalised with an outcome that conflicts with our action (409).
+       * In both cases the delayed event will not do what we asked, so the `delayId` is stale and needs to be replaced.
+       * @param error the error causing this handler check/execution
+       * @returns true if the delayed event is gone
+       */
+      isDelayedEventGoneError(error) {
+        return this.isNotFoundError(error) || this.isConflictError(error);
+      }
+      /**
+       * Check if the server rejected the delay of a delayed event for exceeding its maximum
+       * @param error the error causing this handler check/execution
+       * @returns true if its a delay too large error
+       */
+      isDelayTooLargeError(error) {
+        return error instanceof MatrixError && (error.errcode === "M_DELAY_TOO_LARGE" || error.errcode === "ORG.MATRIX.MSC4140_DELAY_TOO_LARGE");
+      }
+      /**
+       * Apply the limits of the delayed events capability ([MSC4140](https://github.com/matrix-org/matrix-spec-proposals/blob/main/proposals/4140-delayed-events-futures.md))
+       * by clamping the delay of the delayed leave event to the advertised maximum.
+       * @param capabilities the homeserver capabilities, or undefined if they are not known.
+       * @returns false if the capabilities do not advertise delayed events or say that they are disabled, true
+       * otherwise (also if the capabilities are not known).
+       */
+      applyDelayedEventsCapability(capabilities) {
+        if (!capabilities) return true;
+        const capability = capabilities["m.delayed_events"] ?? capabilities["org.matrix.msc4140.delayed_events"];
+        if (!capability) return false;
+        if (capability.max_delay_ms === 0 || capability.max_scheduled === 0) return false;
+        const maxDelayAllowed = capability.max_delay_ms;
+        if (this.delayedLeaveEventDelayMs > maxDelayAllowed) {
+          this.logger.info(`Clamping the delayed leave event delay to the server maximum of ${maxDelayAllowed}ms`);
+          this.delayedLeaveEventDelayMsOverride = maxDelayAllowed;
+        }
+        return true;
+      }
+      /**
        * Check if this is a DelayExceeded timeout and update the TimeoutOverride for the next try
        * @param error the error causing this handler check/execution
        * @returns true if its a delay exceeded error and we updated the local TimeoutOverride
        */
-      manageMaxDelayExceededSituation(error) {
-        if (error instanceof MatrixError && error.errcode === "M_UNKNOWN" && error.data["org.matrix.msc4140.errcode"] === "M_MAX_DELAY_EXCEEDED") {
+      async manageMaxDelayExceededSituation(error) {
+        if (!(error instanceof MatrixError)) return false;
+        if (error.errcode === "M_UNKNOWN" && error.data["org.matrix.msc4140.errcode"] === "M_MAX_DELAY_EXCEEDED") {
           const maxDelayAllowed = error.data["org.matrix.msc4140.max_delay"];
           if (typeof maxDelayAllowed === "number" && this.delayedLeaveEventDelayMs > maxDelayAllowed) {
             this.delayedLeaveEventDelayMsOverride = maxDelayAllowed;
+          }
+          this.logger.warn("Retry sending delayed disconnection event due to server timeout limitations:", error);
+          return true;
+        }
+        if (this.isDelayTooLargeError(error)) {
+          const previousDelay = this.delayedLeaveEventDelayMs;
+          let capabilities;
+          if (Date.now() >= this.capabilitiesUnreachableUntil) {
+            try {
+              capabilities = await this.client.fetchCapabilities();
+            } catch (e) {
+              this.logger.info("Could not get the server capabilities to read the maximum delay:", e);
+              if (e instanceof HTTPError && e.httpStatus !== void 0 && e.httpStatus >= 400 && e.httpStatus < 500 && e.httpStatus !== 429) {
+                this.capabilitiesUnreachableUntil = Date.now() + CAPABILITIES_UNREACHABLE_DURATION_MS;
+              }
+            }
+          }
+          if (!this.applyDelayedEventsCapability(capabilities)) return false;
+          if (this.delayedLeaveEventDelayMs >= previousDelay) {
+            const halvedDelay = Math.floor(previousDelay / 2);
+            if (halvedDelay <= this.delayedLeaveEventRestartMs) return false;
+            this.delayedLeaveEventDelayMsOverride = halvedDelay;
           }
           this.logger.warn("Retry sending delayed disconnection event due to server timeout limitations:", error);
           return true;
@@ -32469,12 +39415,7 @@ var init_MembershipManager = __esm({
     StickyEventMembershipManager = class _StickyEventMembershipManager extends MembershipManager {
       constructor(joinConfig, room, clientWithSticky, sessionDescription, memberId, parentLogger) {
         super(joinConfig, room, clientWithSticky, sessionDescription, parentLogger);
-        _defineProperty(this, "clientSendDelayedDisconnectMembership", () => this.clientWithSticky._unstable_sendStickyDelayedEvent(this.room.roomId, MEMBERSHIP_STICKY_DURATION_MS, {
-          delay: this.delayedLeaveEventDelayMs
-        }, null, EventType.RTCMembership, {
-          slot_id: computeSlotId(this.slotDescription),
-          msc4354_sticky_key: this.memberId
-        }));
+        _defineProperty(this, "clientSendDelayedDisconnectMembership", () => this.clientWithSticky._unstable_sendStickyDelayedEvent(this.room.roomId, MEMBERSHIP_STICKY_DURATION_MS, this.delayedLeaveEventDelayMs, null, EventType.RTCMembership, this.makeMyLeftMembership()));
         _defineProperty(this, "clientSendMembership", (myMembership) => {
           return this.clientWithSticky._unstable_sendStickyEvent(this.room.roomId, MEMBERSHIP_STICKY_DURATION_MS, null, EventType.RTCMembership, _objectSpread2(_objectSpread2({
             slot_id: computeSlotId(this.slotDescription)
@@ -32482,6 +39423,7 @@ var init_MembershipManager = __esm({
             msc4354_sticky_key: this.memberId
           }));
         });
+        _defineProperty(this, "clientSendLeaveMembership", () => this.clientWithSticky._unstable_sendStickyEvent(this.room.roomId, MEMBERSHIP_STICKY_DURATION_MS, null, EventType.RTCMembership, this.makeMyLeftMembership()));
         this.clientWithSticky = clientWithSticky;
         this.memberId = memberId;
       }
@@ -32501,21 +39443,43 @@ var init_MembershipManager = __esm({
           application: _objectSpread2(_objectSpread2(_objectSpread2({}, this.applicationData), {}, {
             type: this.slotDescription.application
           }, this.callIntent ? {
-            "m.call.intent": this.callIntent
+            // Include both the stable and the unstable property for compatibility with older clients.
+            "intent": this.callIntent,
+            "m.call.intent": toUnstableCallIntent(this.callIntent)
           } : {}), this.callCapabilities !== void 0 ? {
             capabilities: this.callCapabilities
           } : {}),
           slot_id: computeSlotId(this.slotDescription),
           transports: {
-            published: this.publishedTransports,
-            can_subscribe: ["livekit"]
+            // Publish LiveKit transports under both the legacy `livekit` and the stable `m.livekit`
+            // type. Clients that only know `livekit` use the first published transport via
+            // CallMembership.getTransport.
+            published: this.publishedTransports.flatMap((t) => isUnstableLivekitTransport(t) ? [_objectSpread2(_objectSpread2({}, t), {}, {
+              type: LEGACY_LIVEKIT_TRANSPORT_TYPE
+            }), _objectSpread2(_objectSpread2({}, t), {}, {
+              type: LIVEKIT_TRANSPORT_TYPE
+            })] : [t]),
+            can_subscribe: [LEGACY_LIVEKIT_TRANSPORT_TYPE, LIVEKIT_TRANSPORT_TYPE]
           },
           member: {
             device_id: this.deviceId,
             user_id: this.userId,
-            id: this.memberId
+            id: this.memberId,
+            membership: "join"
+          }
+        };
+      }
+      /**
+       * The content of the `m.rtc.member` event that marks our membership as left.
+       */
+      makeMyLeftMembership() {
+        return {
+          slot_id: computeSlotId(this.slotDescription),
+          member: {
+            id: this.memberId,
+            membership: "leave"
           },
-          versions: []
+          msc4354_sticky_key: this.memberId
         };
       }
     };
@@ -32646,8 +39610,7 @@ var init_RTCEncryptionManager = __esm({
         });
       }
       addKeyToParticipant(key, keyIndex, membership) {
-        const knownRtcMembership = this.getMemberships();
-        const fullMembership = knownRtcMembership.find((member) => member.userId === membership.userId && member.deviceId === membership.deviceId);
+        const fullMembership = this.getMemberships().find((member) => member.userId === membership.userId && member.deviceId === membership.deviceId && member.memberId === membership.memberId);
         if (!fullMembership) {
           this.logger?.info(`No matching RTC membership for key from ${membership.userId}:${membership.deviceId}, delaying key addition`);
           this.keysWithoutMatchingRTCMembership.push({
@@ -32817,7 +39780,7 @@ var init_RTCEncryptionManager = __esm({
         return 0;
       }
       generateRandomKey() {
-        const key = new Uint8Array(16);
+        const key = new Uint8Array(32);
         globalThis.crypto.getRandomValues(key);
         return key;
       }
@@ -32826,6 +39789,15 @@ var init_RTCEncryptionManager = __esm({
 });
 
 // node_modules/matrix-js-sdk/lib/matrixrtc/ToDeviceKeyTransport.js
+function parseMediaKey(mediaKey) {
+  if (typeof mediaKey !== "object" || mediaKey === null) return void 0;
+  const {
+    key,
+    index
+  } = mediaKey;
+  if (typeof key !== "string" || key === "" || typeof index !== "number") return void 0;
+  return mediaKey;
+}
 var NotSupportedError, ToDeviceKeyTransport;
 var init_ToDeviceKeyTransport = __esm({
   "node_modules/matrix-js-sdk/lib/matrixrtc/ToDeviceKeyTransport.js"() {
@@ -32858,10 +39830,10 @@ var init_ToDeviceKeyTransport = __esm({
             this.logger.warn(`Call encryption keys sent in clear from: ${event.getSender()}`);
             return;
           }
-          const content = this.getValidEventContent(event);
-          if (!content) return;
+          const receivedKey = this.getValidEventContent(event);
+          if (!receivedKey) return;
           if (!event.getSender()) return;
-          this.receiveCallKeyEvent(event.getSender(), content);
+          this.receiveCallKeyEvent(event.getSender(), receivedKey);
         });
         this.membership = membership;
         this.roomId = roomId;
@@ -32876,22 +39848,21 @@ var init_ToDeviceKeyTransport = __esm({
         this.client.off(ClientEvent.ToDeviceEvent, this.onToDeviceEvent);
       }
       async sendKey(keyBase64Encoded, index, members) {
+        const mediaKey = {
+          index,
+          key: keyBase64Encoded
+        };
         const content = {
-          keys: {
-            index,
-            key: keyBase64Encoded
-          },
           room_id: this.roomId,
+          member_id: this.membership.memberId,
+          media_key: mediaKey,
+          // Deprecated but still sent for backwards compatibility.
+          keys: mediaKey,
           member: {
             claimed_device_id: this.membership.deviceId,
+            // Deprecated but still sent for backwards compatibility.
             id: this.membership.memberId
-          },
-          session: {
-            call_id: "",
-            application: "m.call",
-            scope: "m.room"
-          },
-          sent_ts: Date.now()
+          }
         };
         const targets = members.map((member) => {
           return {
@@ -32911,25 +39882,26 @@ var init_ToDeviceKeyTransport = __esm({
           this.logger.warn("No targets found for sending key");
         }
       }
-      receiveCallKeyEvent(fromUser, content) {
+      receiveCallKeyEvent(fromUser, {
+        mediaKey,
+        memberId,
+        deviceId
+      }) {
         this.statistics.counters.roomEventEncryptionKeysReceived += 1;
-        const now = Date.now();
-        const age = now - (typeof content.sent_ts === "number" ? content.sent_ts : now);
-        this.statistics.totals.roomEventEncryptionKeysReceivedTotalAge += age;
-        const hardcodedMemberIdAlternative = `${fromUser}:${content.member.claimed_device_id}`;
         this.emit(
           KeyTransportEvents.ReceivedKeys,
           // TODO userId this is claimed information, deviceId is claimed information
           {
             userId: fromUser,
-            deviceId: content.member.claimed_device_id,
-            memberId: content.member.id ?? hardcodedMemberIdAlternative
+            deviceId,
+            memberId: memberId ?? `${fromUser}:${deviceId}`
           },
-          content.keys.key,
-          content.keys.index,
-          now
+          mediaKey.key,
+          mediaKey.index,
+          Date.now()
         );
       }
+      /** Validates a received key event and extracts the key information from it. */
       getValidEventContent(event) {
         const content = event.getContent();
         const roomId = content.room_id;
@@ -32941,15 +39913,26 @@ var init_ToDeviceKeyTransport = __esm({
           this.logger.warn("Malformed Event: Mismatch roomId");
           return;
         }
-        if (!content.keys || !content.keys.key || typeof content.keys.index !== "number") {
-          this.logger.warn("Malformed Event: Missing keys field");
+        const mediaKey = parseMediaKey(content.media_key) ?? parseMediaKey(content.keys);
+        if (!mediaKey) {
+          this.logger.warn("Malformed Event: Missing media key");
           return;
         }
-        if (!content.member || !content.member.claimed_device_id) {
+        const memberId = content.member_id ?? content.member?.id;
+        if (memberId !== void 0 && typeof memberId !== "string") {
+          this.logger.warn("Malformed Event: Invalid member id");
+          return;
+        }
+        const deviceId = content.member?.claimed_device_id;
+        if (!deviceId || typeof deviceId !== "string") {
           this.logger.warn("Malformed Event: Missing claimed_device_id");
           return;
         }
-        return content;
+        return {
+          mediaKey,
+          memberId,
+          deviceId
+        };
       }
     };
   }
@@ -33035,6 +40018,7 @@ var init_MatrixRTCSession = __esm({
     init_event();
     init_membership();
     init_CallMembership();
+    init_CallIntent();
     init_room_state();
     init_MembershipManager();
     init_utils();
@@ -33080,7 +40064,6 @@ var init_MatrixRTCSession = __esm({
       /**
        * The slotId of the call.
        * `{application}#{appSpecificId}`
-       * It can be undefined since the slotId is only known once the first membership joins.
        * The slotId is the property that, per definition, groups memberships into one call.
        */
       get slotId() {
@@ -33225,9 +40208,11 @@ var init_MatrixRTCSession = __esm({
           void this.ensureRecalculateSessionMembers();
         });
         _defineProperty(this, "onRoomStateEvent", (event) => {
-          if (event.getType() !== EventType.RTCSlot) return;
-          if (event.getStateKey() !== computeSlotId(this.slotDescription)) return;
-          void this.ensureRecalculateSessionMembers();
+          if (event.getType() === EventType.GroupCallMemberPrefix) {
+            void this.ensureRecalculateSessionMembers();
+          } else if (event.getType() === EventType.RTCSlot && event.getStateKey() === computeSlotId(this.slotDescription)) {
+            void this.ensureRecalculateSessionMembers();
+          }
         });
         _defineProperty(this, "onStickyEventUpdate", (added, updated, removed) => {
           if ([...added, ...removed, ...updated.flatMap((v) => [v.current, v.previous])].some((e) => e.getType() === EventType.RTCMembership)) {
@@ -33250,7 +40235,7 @@ var init_MatrixRTCSession = __esm({
             const ownMembership = this.membershipManager?.ownMembership;
             if (this.pendingNotificationToSend && ownMembership && oldMemberships.length === 0) {
               if (ownMembership.eventId && this.joinConfig?.notificationType) {
-                this.sendCallNotify(ownMembership.eventId, this.joinConfig.notificationType, ownMembership.callIntent);
+                this.sendCallNotify(ownMembership.eventId, this.joinConfig.notificationType, ownMembership.intent);
               } else {
                 this.logger.warn("Own membership eventId is undefined, cannot send call notification");
               }
@@ -33353,18 +40338,27 @@ var init_MatrixRTCSession = __esm({
        * members disagree on the current call intent, or nobody specifies one then `undefined` is returned.
        *
        * If all members that specify a call intent agree, that value is returned.
+       *
+       * This method uses the stable intent identifiers (`m.audio`, `m.video`).
+       *
        * @returns A call intent, or `undefined` if no consensus or not given.
+       *
+       * @experimental Part of [MSC4196](https://github.com/matrix-org/matrix-spec-proposals/pull/4196).
        */
-      getConsensusCallIntent() {
-        const getFirstCallIntent = this.memberships.find((m) => !!m.callIntent)?.callIntent;
-        if (!getFirstCallIntent) {
+      getConsensusIntent() {
+        const firstIntent = this.memberships.find((m) => !!m.intent)?.intent;
+        if (!firstIntent) {
           return void 0;
         }
-        if (this.memberships.every((m) => !m.callIntent || m.callIntent === getFirstCallIntent)) {
-          return getFirstCallIntent;
+        if (this.memberships.every((m) => !m.intent || m.intent === firstIntent)) {
+          return firstIntent;
         }
         return void 0;
       }
+      /**
+       * Update the intent we advertise for the call (see {@link SessionConfig.callIntent}), re-sending our
+       * membership if it changed.
+       */
       async updateCallIntent(callIntent) {
         const myMembership = this.membershipManager?.ownMembership;
         if (!myMembership) {
@@ -33418,9 +40412,9 @@ var init_MatrixRTCSession = __esm({
        * Note: This does not return a promise, instead scheduling the notification events to be sent.
        * @param parentEventId Event id linking to your RTC call membership event.
        * @param notificationType The type of notification to send
-       * @param callIntent The type of call this is (e.g. "audio").
+       * @param callIntent The type of call this is.
        */
-      sendCallNotify(parentEventId, notificationType, callIntent) {
+      sendCallNotify(parentEventId, notificationType, intent) {
         const lifetime = this.joinConfig?.notificationLifetimeMs ?? 9e4;
         const slotId = computeSlotId(this.slotDescription);
         const sendNotificationEvent = async () => {
@@ -33439,7 +40433,8 @@ var init_MatrixRTCSession = __esm({
             "lifetime": lifetime,
             "msc4354_sticky_key": slotId
           };
-          if (callIntent) {
+          if (intent) {
+            const callIntent = toUnstableCallIntent(intent);
             content["m.call.intent"] = callIntent;
           }
           return {
@@ -33490,9 +40485,7 @@ var init_MatrixRTCSessionManager = __esm({
     init_defineProperty();
     init_client();
     init_typed_event_emitter();
-    init_room_state();
     init_MatrixRTCSession();
-    init_event();
     init_utils3();
     MatrixRTCSessionManagerEvents = /* @__PURE__ */ (function(MatrixRTCSessionManagerEvents2) {
       MatrixRTCSessionManagerEvents2["SessionStarted"] = "session_started";
@@ -33506,27 +40499,19 @@ var init_MatrixRTCSessionManager = __esm({
       }) {
         super();
         _defineProperty(this, "roomSessions", /* @__PURE__ */ new Map());
+        _defineProperty(this, "sessionListeners", /* @__PURE__ */ new Map());
         _defineProperty(this, "logger", void 0);
         _defineProperty(this, "onRoom", (room) => {
-          void this.refreshRoom(room);
+          this.getRoomSession(room);
         });
-        _defineProperty(this, "onEvent", (event) => {
-          if (!event.unstableStickyExpiresAt) return;
-          if (event.getType() !== EventType.RTCMembership) return;
-          const room = this.client.getRoom(event.getRoomId());
-          if (!room) return;
-          void this.refreshRoom(room);
-        });
-        _defineProperty(this, "onRoomState", (event) => {
-          if (event.getType() !== EventType.GroupCallMemberPrefix && event.getType() !== EventType.RTCSlot) {
-            return;
+        _defineProperty(this, "onDeleteRoom", (roomId) => {
+          const session = this.roomSessions.get(roomId);
+          if (!session) return;
+          this.removeRoomSession(roomId);
+          if (session.memberships.length > 0) {
+            this.logger.trace(`Session ended for ${roomId} (room deleted)`);
+            this.emit(MatrixRTCSessionManagerEvents.SessionEnded, roomId, session);
           }
-          const room = this.client.getRoom(event.getRoomId());
-          if (!room) {
-            this.logger.error(`Got room state event for unknown room ${event.getRoomId()}!`);
-            return;
-          }
-          void this.refreshRoom(room);
         });
         this.client = client2;
         this.slotDescription = slotDescription;
@@ -33534,23 +40519,17 @@ var init_MatrixRTCSessionManager = __esm({
       }
       start() {
         for (const room of this.client.getRooms() ?? []) {
-          const session = MatrixRTCSession.sessionForSlot(this.client, room, this.slotDescription);
-          if (session.memberships.length > 0) {
-            this.roomSessions.set(room.roomId, session);
-          }
+          this.getRoomSession(room);
         }
         this.client.on(ClientEvent.Room, this.onRoom);
-        this.client.on(ClientEvent.Event, this.onEvent);
-        this.client.on(RoomStateEvent.Events, this.onRoomState);
+        this.client.on(ClientEvent.DeleteRoom, this.onDeleteRoom);
       }
       stop() {
-        for (const sess of this.roomSessions.values()) {
-          void sess.stop();
+        for (const roomId of this.roomSessions.keys()) {
+          this.removeRoomSession(roomId);
         }
-        this.roomSessions.clear();
         this.client.off(ClientEvent.Room, this.onRoom);
-        this.client.off(ClientEvent.Event, this.onEvent);
-        this.client.off(RoomStateEvent.Events, this.onRoomState);
+        this.client.off(ClientEvent.DeleteRoom, this.onDeleteRoom);
       }
       /**
        * Gets the main MatrixRTC session for a room, or undefined if there is
@@ -33581,25 +40560,32 @@ var init_MatrixRTCSessionManager = __esm({
        * if no members are currently participating
        */
       getRoomSession(room) {
-        if (!this.roomSessions.has(room.roomId)) {
-          this.roomSessions.set(room.roomId, MatrixRTCSession.sessionForSlot(this.client, room, this.slotDescription));
+        let session = this.roomSessions.get(room.roomId);
+        if (!session) {
+          session = MatrixRTCSession.sessionForSlot(this.client, room, this.slotDescription);
+          this.roomSessions.set(room.roomId, session);
+          const listener = this.onMembershipsChanged.bind(this, room.roomId, session);
+          this.sessionListeners.set(session, listener);
+          session.on(MatrixRTCSessionEvent.MembershipsChanged, listener);
         }
-        return this.roomSessions.get(room.roomId);
+        return session;
       }
-      async refreshRoom(room) {
-        const isNewSession = !this.roomSessions.has(room.roomId);
-        const session = this.getRoomSession(room);
-        const wasActiveAndKnown = session.memberships.length > 0 && !isNewSession;
-        await session.ensureRecalculateSessionMembers().catch((error) => {
-          this.logger.error(`Error updating RTC session members for ${room.roomId}: ${error}`);
-        });
-        const nowActive = session.memberships.length > 0;
-        if (wasActiveAndKnown && !nowActive) {
-          this.logger.trace(`Session ended for ${room.roomId} (${session.memberships.length} members)`);
-          this.emit(MatrixRTCSessionManagerEvents.SessionEnded, room.roomId, this.roomSessions.get(room.roomId));
-        } else if (!wasActiveAndKnown && nowActive) {
-          this.logger.trace(`Session started for ${room.roomId} (${session.memberships.length} members)`);
-          this.emit(MatrixRTCSessionManagerEvents.SessionStarted, room.roomId, this.roomSessions.get(room.roomId));
+      removeRoomSession(roomId) {
+        const session = this.roomSessions.get(roomId);
+        if (!session) return;
+        const listener = this.sessionListeners.get(session);
+        if (listener) session.off(MatrixRTCSessionEvent.MembershipsChanged, listener);
+        this.sessionListeners.delete(session);
+        this.roomSessions.delete(roomId);
+        void session.stop();
+      }
+      onMembershipsChanged(roomId, session, oldMemberships, newMemberships) {
+        if (oldMemberships.length > 0 && newMemberships.length === 0) {
+          this.logger.trace(`Session ended for ${roomId}`);
+          this.emit(MatrixRTCSessionManagerEvents.SessionEnded, roomId, session);
+        } else if (oldMemberships.length === 0 && newMemberships.length > 0) {
+          this.logger.trace(`Session started for ${roomId} (${newMemberships.length} members)`);
+          this.emit(MatrixRTCSessionManagerEvents.SessionStarted, roomId, session);
         }
       }
     };
@@ -33808,7 +40794,7 @@ function createRtcTransportsCachedValue(client2, logger3) {
     name: "RTCTransports",
     logger: logger3,
     ttlMillis: TRANSPORT_CACHE_TTL_MILLISECONDS,
-    fetch: () => client2._unstable_getRTCTransports(),
+    fetch: () => client2.getRTCTransports(),
     onValueCached: (transports) => client2.emit(ClientEvent.RtcTransportsUpdated, transports),
     // If the end point is not supported by the homeserver it will be a 404 error.
     // This is a final error, it can be cached, no need to retry everytime.
@@ -46607,8 +53593,22 @@ var init_DehydratedDeviceManager = __esm({
         this.outgoingRequestProcessor = outgoingRequestProcessor;
         this.secretStorage = secretStorage;
       }
+      /**
+       * Run `fn` with the OlmMachine's dehydrated devices, then free them.
+       *
+       * Each handle keeps the crypto store open until it is freed, so leaving them to the garbage collector stops
+       * the store from being deleted after the client has stopped.
+       */
+      async withDehydratedDevices(fn) {
+        const devices = this.olmMachine.dehydratedDevices();
+        try {
+          return await fn(devices);
+        } finally {
+          devices.free();
+        }
+      }
       async cacheKey(key) {
-        await this.olmMachine.dehydratedDevices().saveDehydratedDeviceKey(key);
+        await this.withDehydratedDevices((devices) => devices.saveDehydratedDeviceKey(key));
         this.emit(CryptoEvent.DehydrationKeyCached);
       }
       /**
@@ -46652,7 +53652,7 @@ var init_DehydratedDeviceManager = __esm({
             createNewKey: opts
           };
         }
-        if (opts.onlyIfKeyCached && !await this.olmMachine.dehydratedDevices().getDehydratedDeviceKey()) {
+        if (opts.onlyIfKeyCached && !await this.withDehydratedDevices((devices) => devices.getDehydratedDeviceKey())) {
           return;
         }
         this.stop();
@@ -46696,7 +53696,7 @@ var init_DehydratedDeviceManager = __esm({
        * @returns the key, if available, or `null` if no key is available
        */
       async getKey(create) {
-        const cachedKey = await this.olmMachine.dehydratedDevices().getDehydratedDeviceKey();
+        const cachedKey = await this.withDehydratedDevices((devices) => devices.getDehydratedDeviceKey());
         if (cachedKey) return cachedKey;
         const keyB64 = await this.secretStorage.get(SECRET_STORAGE_NAME);
         if (keyB64 === void 0) {
@@ -46742,7 +53742,7 @@ var init_DehydratedDeviceManager = __esm({
         }
         this.logger.info("dehydration: dehydrated device found");
         this.emit(CryptoEvent.RehydrationStarted);
-        const rehydratedDevice = await this.olmMachine.dehydratedDevices().rehydrate(key, new DeviceId(dehydratedDeviceResp.device_id), JSON.stringify(dehydratedDeviceResp.device_data));
+        const rehydratedDevice = await this.withDehydratedDevices((devices) => devices.rehydrate(key, new DeviceId(dehydratedDeviceResp.device_id), JSON.stringify(dehydratedDeviceResp.device_data)));
         this.logger.info("dehydration: device rehydrated");
         let nextBatch = void 0;
         let toDeviceCount = 0;
@@ -46750,20 +53750,24 @@ var init_DehydratedDeviceManager = __esm({
         const path = encodeUri("/dehydrated_device/$device_id/events", {
           $device_id: dehydratedDeviceResp.device_id
         });
-        do {
-          const eventResp = await this.http.authedRequest(Method.Get, path, nextBatch ? {
-            from: nextBatch
-          } : void 0, void 0, {
-            prefix: UnstablePrefix
-          });
-          toDeviceCount += eventResp.events.length;
-          nextBatch = eventResp.next_batch;
-          if (eventResp.events.length > 0) {
-            const roomKeyInfos = await rehydratedDevice.receiveEvents(JSON.stringify(eventResp.events));
-            roomKeyCount += roomKeyInfos.length;
-            this.emit(CryptoEvent.RehydrationProgress, roomKeyCount, toDeviceCount);
-          }
-        } while (nextBatch !== void 0);
+        try {
+          do {
+            const eventResp = await this.http.authedRequest(Method.Get, path, nextBatch ? {
+              from: nextBatch
+            } : void 0, void 0, {
+              prefix: UnstablePrefix
+            });
+            toDeviceCount += eventResp.events.length;
+            nextBatch = eventResp.next_batch;
+            if (eventResp.events.length > 0) {
+              const roomKeyInfos = await rehydratedDevice.receiveEvents(JSON.stringify(eventResp.events));
+              roomKeyCount += roomKeyInfos.length;
+              this.emit(CryptoEvent.RehydrationProgress, roomKeyCount, toDeviceCount);
+            }
+          } while (nextBatch !== void 0);
+        } finally {
+          rehydratedDevice.free();
+        }
         this.logger.info(`dehydration: received ${roomKeyCount} room keys from ${toDeviceCount} to-device events`);
         this.emit(CryptoEvent.RehydrationCompleted);
         return true;
@@ -46775,9 +53779,14 @@ var init_DehydratedDeviceManager = __esm({
        */
       async createAndUploadDehydratedDevice() {
         const key = await this.getKey(true);
-        const dehydratedDevice = await this.olmMachine.dehydratedDevices().create();
+        const dehydratedDevice = await this.withDehydratedDevices((devices) => devices.create());
         this.emit(CryptoEvent.DehydratedDeviceCreated);
-        const request = await dehydratedDevice.keysForUpload("Dehydrated device", key);
+        let request;
+        try {
+          request = await dehydratedDevice.keysForUpload("Dehydrated device", key);
+        } finally {
+          dehydratedDevice.free();
+        }
         await this.outgoingRequestProcessor.makeOutgoingRequest(request);
         this.emit(CryptoEvent.DehydratedDeviceUploaded);
         this.logger.info("dehydration: uploaded device");
@@ -49482,6 +56491,22 @@ var init_rust_crypto = __esm({
         }
       }
       /**
+       * Mark the given device as locally blocked.
+       *
+       * Implementation of {@link CryptoApi#setDeviceBlocked}.
+       */
+      async setDeviceBlocked(userId, deviceId, blocked = true) {
+        const device = await this.olmMachine.getDevice(new UserId(userId), new DeviceId(deviceId));
+        if (!device) {
+          throw new Error(`Unknown device ${userId}|${deviceId}`);
+        }
+        try {
+          await device.setLocalTrust(blocked ? LocalTrust.BlackListed : LocalTrust.Unset);
+        } finally {
+          device.free();
+        }
+      }
+      /**
        * Blindly cross-sign one of our other devices.
        *
        * Implementation of {@link CryptoApi#crossSignDevice}.
@@ -49509,6 +56534,7 @@ var init_rust_crypto = __esm({
             signedByOwner: device.isCrossSignedByOwner(),
             crossSigningVerified: device.isCrossSigningTrusted(),
             localVerified: device.isLocallyTrusted(),
+            blocked: device.isBlacklisted(),
             trustCrossSignedDevices: this._trustCrossSignedDevices
           });
         } finally {
@@ -49579,7 +56605,9 @@ var init_rust_crypto = __esm({
         } = await this.getCrossSigningStatus();
         const hasKeysInCache = Boolean(privateKeysCachedLocally.masterKey) && Boolean(privateKeysCachedLocally.selfSigningKey) && Boolean(privateKeysCachedLocally.userSigningKey);
         const identity = await this.getOwnIdentity();
-        return !!identity?.isVerified() && (hasKeysInCache || privateKeysInSecretStorage);
+        const identityVerified = !!identity?.isVerified();
+        identity?.free();
+        return identityVerified && (hasKeysInCache || privateKeysInSecretStorage);
       }
       /**
        * Implementation of {@link CryptoApi#getCrossSigningKeyId}
@@ -50172,7 +57200,9 @@ var init_rust_crypto = __esm({
       async shareRoomHistoryWithUser(roomId, userId) {
         const logger3 = new LogSpan(this.logger, `shareRoomHistoryWithUser(${roomId}, ${userId})`);
         const identity = await this.getOwnIdentity();
-        if (!identity?.isVerified()) {
+        const identityVerified = !!identity?.isVerified();
+        identity?.free();
+        if (!identityVerified) {
           logger3.warn("Not sharing message history as the current device is not verified by our cross-signing identity");
           return;
         }
@@ -52199,22 +59229,26 @@ async function migrateLegacyLocalTrustIfNeeded(args) {
   if (!rustOwnIdentity) {
     return;
   }
-  if (rustOwnIdentity.isVerified()) {
-    return;
-  }
-  const legacyLocallyTrustedMSK = await getLegacyTrustedPublicMasterKeyBase64(legacyCryptoStore);
-  if (!legacyLocallyTrustedMSK) {
-    return;
-  }
-  const mskInfo = JSON.parse(rustOwnIdentity.masterKey);
-  if (!mskInfo.keys || Object.keys(mskInfo.keys).length === 0) {
-    logger3.error("Post Migration | Unexpected error: no master key in the rust session.");
-    return;
-  }
-  const rustSeenMSK = Object.values(mskInfo.keys)[0];
-  if (rustSeenMSK && rustSeenMSK == legacyLocallyTrustedMSK) {
-    logger3.info(`Post Migration: Migrating legacy trusted MSK: ${legacyLocallyTrustedMSK} to locally verified.`);
-    await rustOwnIdentity.verify();
+  try {
+    if (rustOwnIdentity.isVerified()) {
+      return;
+    }
+    const legacyLocallyTrustedMSK = await getLegacyTrustedPublicMasterKeyBase64(legacyCryptoStore);
+    if (!legacyLocallyTrustedMSK) {
+      return;
+    }
+    const mskInfo = JSON.parse(rustOwnIdentity.masterKey);
+    if (!mskInfo.keys || Object.keys(mskInfo.keys).length === 0) {
+      logger3.error("Post Migration | Unexpected error: no master key in the rust session.");
+      return;
+    }
+    const rustSeenMSK = Object.values(mskInfo.keys)[0];
+    if (rustSeenMSK && rustSeenMSK == legacyLocallyTrustedMSK) {
+      logger3.info(`Post Migration: Migrating legacy trusted MSK: ${legacyLocallyTrustedMSK} to locally verified.`);
+      await rustOwnIdentity.verify();
+    }
+  } finally {
+    rustOwnIdentity.free();
   }
 }
 async function getLegacyTrustedPublicMasterKeyBase64(legacyStore) {
@@ -52244,8 +59278,12 @@ var init_libolm_migration = __esm({
 // node_modules/matrix-js-sdk/lib/rust-crypto/index.js
 var rust_crypto_exports = {};
 __export(rust_crypto_exports, {
-  initRustCrypto: () => initRustCrypto
+  initRustCrypto: () => initRustCrypto,
+  preloadRustCrypto: () => preloadRustCrypto
 });
+async function preloadRustCrypto() {
+  await initAsync();
+}
 async function initRustCrypto(args) {
   const {
     logger: logger3
@@ -52356,9 +59394,6 @@ var init_rust_crypto2 = __esm({
 });
 
 // node_modules/matrix-js-sdk/lib/client.js
-function getUnstableDelayQueryOpts(delayOpts) {
-  return Object.fromEntries(Object.entries(delayOpts).map(([k, v]) => [`${UNSTABLE_MSC4140_DELAYED_EVENTS}.${k}`, v]));
-}
 function fixNotificationCountOnDecryption(cli, event) {
   const ourUserId = cli.getUserId();
   const eventId = event.getId();
@@ -52427,10 +59462,11 @@ function inMainTimelineForReceipt(event) {
   const isRelatedToRoot = event.relationEventId === event.threadRootId;
   return isRelatedToRoot;
 }
-var _excluded2, SCROLLBACK_DELAY_MS, TURN_CHECK_INTERVAL, PendingEventOrdering, GET_LOGIN_TOKEN_CAPABILITY, UNSTABLE_MSC2666_SHARED_ROOMS, UNSTABLE_MSC2666_MUTUAL_ROOMS, UNSTABLE_MSC2666_QUERY_MUTUAL_ROOMS, UNSTABLE_MSC4140_DELAYED_EVENTS, UNSTABLE_MSC4354_STICKY_EVENTS, UNSTABLE_MSC4133_EXTENDED_PROFILES, STABLE_MSC4133_EXTENDED_PROFILES, EVENT_ID_PREFIX, ClientEvent, SSO_ACTION_PARAM, MatrixClient;
+var _excluded2, SCROLLBACK_DELAY_MS, TURN_CHECK_INTERVAL, PendingEventOrdering, GET_LOGIN_TOKEN_CAPABILITY, UNSTABLE_MSC2666_SHARED_ROOMS, UNSTABLE_MSC2666_MUTUAL_ROOMS, UNSTABLE_MSC2666_QUERY_MUTUAL_ROOMS, STABLE_MSC2666_QUERY_MUTUAL_ROOMS, UNSTABLE_MSC4140_DELAYED_EVENTS, UNSTABLE_MSC4354_STICKY_EVENTS, UNSTABLE_MSC4354_STICKY_DURATION, UNSTABLE_MSC4133_EXTENDED_PROFILES, STABLE_MSC4133_EXTENDED_PROFILES, EVENT_ID_PREFIX, ClientEvent, SSO_ACTION_PARAM, MatrixClient;
 var init_client = __esm({
   "node_modules/matrix-js-sdk/lib/client.js"() {
     init_objectWithoutProperties();
+    init_toPropertyKey();
     init_objectSpread2();
     init_defineProperty();
     init_sync2();
@@ -52473,6 +59509,7 @@ var init_client = __esm({
     init_beacon2();
     init_NamespacedValue();
     init_ToDeviceMessageQueue();
+    init_StickyEventSendQueue();
     init_invites_ignorer();
     init_feature();
     init_constants();
@@ -52502,8 +59539,10 @@ var init_client = __esm({
     UNSTABLE_MSC2666_SHARED_ROOMS = "uk.half-shot.msc2666";
     UNSTABLE_MSC2666_MUTUAL_ROOMS = "uk.half-shot.msc2666.mutual_rooms";
     UNSTABLE_MSC2666_QUERY_MUTUAL_ROOMS = "uk.half-shot.msc2666.query_mutual_rooms";
+    STABLE_MSC2666_QUERY_MUTUAL_ROOMS = "uk.half-shot.msc2666.query_mutual_rooms.stable";
     UNSTABLE_MSC4140_DELAYED_EVENTS = "org.matrix.msc4140";
     UNSTABLE_MSC4354_STICKY_EVENTS = "org.matrix.msc4354";
+    UNSTABLE_MSC4354_STICKY_DURATION = "org.matrix.msc4354.sticky_duration_ms";
     UNSTABLE_MSC4133_EXTENDED_PROFILES = "uk.tcpip.msc4133";
     STABLE_MSC4133_EXTENDED_PROFILES = "uk.tcpip.msc4133.stable";
     EVENT_ID_PREFIX = "$";
@@ -52560,6 +59599,7 @@ var init_client = __esm({
         _defineProperty(this, "isGuestAccount", false);
         _defineProperty(this, "ongoingScrollbacks", {});
         _defineProperty(this, "notifTimelineSet", null);
+        _defineProperty(this, "stickyEventSendQueue", new StickyEventSendQueue());
         _defineProperty(this, "legacyCryptoStore", void 0);
         _defineProperty(this, "verificationMethods", void 0);
         _defineProperty(this, "fallbackICEServerAllowed", false);
@@ -52570,6 +59610,7 @@ var init_client = __esm({
         _defineProperty(this, "syncedLeftRooms", false);
         _defineProperty(this, "clientOpts", void 0);
         _defineProperty(this, "canResetTimelineCallback", void 0);
+        _defineProperty(this, "useDelayedEventEndpointFallback", false);
         _defineProperty(this, "canSupport", /* @__PURE__ */ new Map());
         _defineProperty(this, "pushProcessor", new PushProcessor(this));
         _defineProperty(this, "serverVersionsPromise", void 0);
@@ -52617,6 +59658,12 @@ var init_client = __esm({
             }
             this.off(ClientEvent.Sync, this.fixupRoomNotifications);
           }
+        });
+        _defineProperty(this, "isDelayMsOrOpts", (opt) => {
+          return typeof opt === "number" || !!opt && isSendDelayedEventRequestOpts(opt);
+        });
+        _defineProperty(this, "getDelayMsFromArg", (delayMsOrOpts) => {
+          return typeof delayMsOrOpts === "number" ? delayMsOrOpts : this.getDelayMsFromOpts(delayMsOrOpts);
         });
         this.logger = opts.logger ?? logger;
         opts.baseUrl = ensureNoTrailingSlash(opts.baseUrl);
@@ -52805,6 +59852,7 @@ var init_client = __esm({
         this.toDeviceMessageQueue.stop();
         this.matrixRTC.stop();
         this.serverCapabilitiesService.stop();
+        this.retentionPolicyService?.stop();
         this.cachedRtcTransports.stop();
         this.cachedWellKnown.stop();
       }
@@ -52880,7 +59928,7 @@ var init_client = __esm({
        */
       getDomain() {
         if (this.credentials?.userId) {
-          return this.credentials.userId.replace(/^.*?:/, "");
+          return getServerNameFromUserId(this.credentials.userId);
         }
         return null;
       }
@@ -53310,6 +60358,70 @@ var init_client = __esm({
           }
         }
         return Array.from(visibleRooms);
+      }
+      /**
+       * Determine whether the user has at least one encrypted room, waiting for the initial sync to
+       * complete first if it has not already done so.
+       *
+       * A room counts as encrypted if the crypto backend considers it encrypted (see
+       * {@link CryptoApi.isEncryptionEnabledInRoom}). This covers rooms whose encryption state event
+       * has been validated, and rooms the crypto store remembers as encrypted (room encryption
+       * cannot be disabled once enabled).
+       *
+       * Intended to let clients tailor warnings about identity resets, since a user with no encrypted
+       * rooms has no encrypted message history to lose.
+       *
+       * Note: when this client was configured to use sliding sync, only the rooms known locally are
+       * considered, which may be a subset of the user's true room list.
+       *
+       * @param timeoutMs - how long to wait for the initial sync, in milliseconds.
+       * @returns Whether the user has at least one encrypted room.
+       * @throws {@link TimeoutError} if the initial sync does not complete within `timeoutMs`. The
+       *     answer is then unknown: callers should treat this as "may have encrypted rooms", not as
+       *     `false`.
+       */
+      async hasEncryptedRooms(timeoutMs) {
+        if (!this.isInitialSyncComplete()) {
+          await this.waitForInitialSync(timeoutMs);
+        }
+        for (const room of this.getRooms()) {
+          if (room.getMyMembership() !== KnownMembership.Join || room.isSpaceRoom()) {
+            continue;
+          }
+          if (await this.cryptoBackend?.isEncryptionEnabledInRoom(room.roomId)) {
+            return true;
+          }
+        }
+        return false;
+      }
+      /**
+       * Wait for the initial sync to complete.
+       *
+       * @param timeoutMs - how long to wait, in milliseconds.
+       * @throws {@link TimeoutError} if the initial sync does not complete in time.
+       * @throws {@link ClientStoppedError} if the client is stopped before the initial sync completes.
+       */
+      waitForInitialSync(timeoutMs) {
+        return new Promise((resolve, reject) => {
+          const onSync = (state) => {
+            if (state === SyncState.Prepared || state === SyncState.Syncing) {
+              cleanup();
+              resolve();
+            } else if (state === SyncState.Stopped) {
+              cleanup();
+              reject(new ClientStoppedError());
+            }
+          };
+          const timer = setTimeout(() => {
+            cleanup();
+            reject(new TimeoutError("Initial sync did not complete within the given timeout"));
+          }, timeoutMs);
+          const cleanup = () => {
+            clearTimeout(timer);
+            this.off(ClientEvent.Sync, onSync);
+          };
+          this.on(ClientEvent.Sync, onSync);
+        });
       }
       /**
        * Retrieve a user.
@@ -53751,11 +60863,6 @@ var init_client = __esm({
        * Sends an event, adding it to the local echo and encrypting it if the room requires it.
        *
        * @param params - What to send and where.
-       * @param params.roomId - The room to send the event to.
-       * @param params.threadId - The thread to send the event in, or `null` for the main timeline.
-       * @param params.eventObject - An object with the partial structure of an event, to which event_id, user_id, room_id and origin_server_ts will be added.
-       * @param params.queryDict - Optional query parameters for the send request.
-       * @param params.txnId - Optional transaction ID. Generated if omitted.
        * @returns Promise which resolves: to an object with the ID of the sent event.
        * @returns Rejects: with an error response.
        */
@@ -53763,26 +60870,18 @@ var init_client = __esm({
        * Sends a delayed event (MSC4140).
        *
        * @param params - What to send and where.
-       * @param params.roomId - The room to send the event to.
-       * @param params.threadId - The thread to send the event in, or `null` for the main timeline.
-       * @param params.eventObject - An object with the partial structure of an event, to which event_id, user_id, room_id and origin_server_ts will be added.
-       * @param params.delayOpts - Properties of the delay for this event.
-       * @param params.queryDict - Optional query parameters for the send request.
-       * @param params.txnId - Optional transaction ID. Generated if omitted.
        * @returns Promise which resolves: to an object with the ID of the scheduled delayed event.
        * @returns Rejects: with an error response.
        */
-      sendCompleteEvent({
-        roomId,
-        threadId,
-        eventObject,
-        delayOpts,
-        queryDict,
-        txnId
-      }) {
-        if (!txnId) {
-          txnId = this.makeTxnId();
-        }
+      sendCompleteEvent(params) {
+        const {
+          roomId,
+          threadId,
+          eventObject,
+          queryDict
+        } = params;
+        const delayMs = "delayMs" in params ? params.delayMs : "delayOpts" in params ? this.getDelayMsFromOpts(params.delayOpts) : void 0;
+        const txnId = params.txnId || this.makeTxnId();
         const localEvent = new MatrixEvent(Object.assign(eventObject, {
           event_id: "~" + roomId + ":" + txnId,
           user_id: this.credentials.userId,
@@ -53795,7 +60894,7 @@ var init_client = __esm({
         if (thread) {
           localEvent.setThread(thread);
         }
-        if (!delayOpts) {
+        if (delayMs === void 0) {
           this.reEmitter.reEmit(localEvent, [MatrixEventEvent.Replaced, MatrixEventEvent.VisibilityChange]);
           room?.reEmitter.reEmit(localEvent, [MatrixEventEvent.BeforeRedaction]);
         }
@@ -53807,17 +60906,17 @@ var init_client = __esm({
           });
         }
         const type = localEvent.getType();
-        this.logger.debug(`sendEvent of type ${type} in ${roomId} with txnId ${txnId}${delayOpts ? " (delayed event)" : ""}${queryDict ? " query params: " + JSON.stringify(queryDict) : ""}`);
+        this.logger.debug(`sendEvent of type ${type} in ${roomId} with txnId ${txnId}${delayMs !== void 0 ? " (delayed event)" : ""}${queryDict ? " query params: " + JSON.stringify(queryDict) : ""}`);
         localEvent.setTxnId(txnId);
         localEvent.setStatus(EventStatus.SENDING);
-        if (!delayOpts) {
+        if (delayMs === void 0) {
           room?.addPendingEvent(localEvent, txnId);
           if (localEvent.status === EventStatus.NOT_SENT) {
             return Promise.reject(new Error("Event blocked by other events not yet sent"));
           }
           return this.encryptAndSendEvent(room, localEvent, queryDict);
         } else {
-          return this.encryptAndSendEvent(room, localEvent, delayOpts, queryDict);
+          return this.encryptAndSendEvent(room, localEvent, delayMs, queryDict);
         }
       }
       /**
@@ -53825,18 +60924,23 @@ var init_client = __esm({
        * @returns returns a promise which resolves with the result of the send request
        */
       /**
-       * Simply sends a delayed event without encrypting it.
-       * TODO: Allow encrypted delayed events, and encrypt them properly
+       * Encrypts the event if necessary, then schedules it as a delayed event.
+       * @deprecated Support for {@link SendDelayedEventRequestOpts} has been dropped. Use a numeric delay duration instead.
        * @param delayOpts - Properties of the delay for this event.
        * @returns returns a promise which resolves with the result of the delayed send request
        */
-      async encryptAndSendEvent(room, event, delayOptsOrQuery, queryDict) {
-        let queryOpts = queryDict;
-        if (delayOptsOrQuery && isSendDelayedEventRequestOpts(delayOptsOrQuery)) {
-          return this.sendEventHttpRequest(event, delayOptsOrQuery, queryOpts);
-        } else if (!queryOpts) {
-          queryOpts = delayOptsOrQuery;
+      /**
+       * Encrypts the event if necessary, then schedules it as a delayed event.
+       * @experimental based on MSC4140
+       * @param delayMs - A positive non-zero integer of milliseconds the homeserver should wait before sending the event.
+       * @returns returns a promise which resolves with the result of the delayed send request
+       */
+      async encryptAndSendEvent(room, event, delayOrQueryDict, queryDict) {
+        if (this.isDelayMsOrOpts(delayOrQueryDict)) {
+          await this.encryptEventIfNeeded(event, room ?? void 0, false);
+          return this.sendDelayedEventHttpRequest(event, this.getDelayMsFromArg(delayOrQueryDict), queryDict);
         }
+        queryDict = delayOrQueryDict;
         try {
           let cancelled;
           this.eventsBeingEncrypted.add(event.getId());
@@ -53859,7 +60963,7 @@ var init_client = __esm({
             }
           }
           if (!promise) {
-            promise = this.sendEventHttpRequest(event, queryOpts);
+            promise = this.sendEventHttpRequest(event, queryDict);
             if (room) {
               promise = promise.then((res) => {
                 room.updatePendingEvent(event, EventStatus.SENT, res["event_id"]);
@@ -53882,7 +60986,12 @@ var init_client = __esm({
           throw err;
         }
       }
-      async encryptEventIfNeeded(event, room) {
+      /**
+       * Encrypts the event in place if the room requires it.
+       * @param updatePendingStatus - Whether to mark the event as `ENCRYPTING` while it is being encrypted. Pass
+       *     `false` for events that are not pending events of the room, such as delayed events.
+       */
+      async encryptEventIfNeeded(event, room, updatePendingStatus = true) {
         if (!room) return;
         if (!await this.shouldEncryptEventForRoom(event, room)) return;
         if (!this.cryptoBackend && this.usingExternalCrypto) {
@@ -53891,7 +61000,7 @@ var init_client = __esm({
         if (!this.cryptoBackend) {
           throw new Error("This room is configured to use encryption, but your client does not support encryption.");
         }
-        this.updatePendingEventStatus(room, event, EventStatus.ENCRYPTING);
+        if (updatePendingStatus) this.updatePendingEventStatus(room, event, EventStatus.ENCRYPTING);
         await this.cryptoBackend.encryptEvent(event, room);
       }
       /**
@@ -53931,7 +61040,79 @@ var init_client = __esm({
           event.setStatus(newStatus);
         }
       }
-      sendEventHttpRequest(event, queryOrDelayOpts, queryDict) {
+      sendEventHttpRequest(event, queryDict) {
+        const path = this.getSendEventPath(event);
+        return this.http.authedRequest(Method.Put, path, queryDict, event.getWireContent()).then((res) => {
+          this.logger.debug(`Event sent to ${event.getRoomId()} with event id ${res.event_id}`);
+          return res;
+        });
+      }
+      sendDelayedEventHttpRequest(event, delayMs, queryDict) {
+        const legacyPath = this.getSendEventPath(event);
+        return this.scheduleDelayedEvent({
+          roomId: event.getRoomId(),
+          eventType: event.getWireType(),
+          txnId: event.getTxnId(),
+          stateKey: event.isState() ? event.getStateKey() : void 0,
+          content: event.getWireContent()
+        }, delayMs, legacyPath, queryDict);
+      }
+      /**
+       * Schedules a delayed event through the dedicated MSC4140 endpoint.
+       *
+       * Servers implementing an older version of MSC4140 only accept the delay as a query parameter of the
+       * regular send endpoints, and nothing in `/versions` tells the two apart. When the dedicated endpoint is
+       * unrecognised, this falls back to `legacyPath` and remembers to do so for the lifetime of this client.
+       *
+       * @param legacyPath - the regular send endpoint for this event, used for the fallback.
+       * @param queryDict - query parameters to send on either endpoint. On the dedicated endpoint, the MSC4354
+       *     sticky duration is moved to the request body instead.
+       * @throws `Error` if the event is a state event and `queryDict` has an MSC4354 sticky duration, as
+       *     MSC4354 does not allow sticky state events.
+       */
+      async scheduleDelayedEvent(event, delayMs, legacyPath, queryDict, requestOpts = {}) {
+        if (event.stateKey !== void 0 && queryDict?.[UNSTABLE_MSC4354_STICKY_DURATION] !== void 0) {
+          throw new Error("A delayed state event cannot have a sticky duration");
+        }
+        if (!this.useDelayedEventEndpointFallback) {
+          const path = encodeUri("/rooms/$roomId/delayed_event/$eventType/$txnId", {
+            $roomId: event.roomId,
+            $eventType: event.eventType,
+            $txnId: event.txnId
+          });
+          const _ref = queryDict ?? {}, {
+            [UNSTABLE_MSC4354_STICKY_DURATION]: stickyDuration
+          } = _ref, otherQuery = _objectWithoutProperties(_ref, [UNSTABLE_MSC4354_STICKY_DURATION].map(toPropertyKey));
+          const body = {
+            delay_ms: delayMs,
+            content: event.content
+          };
+          if (event.stateKey !== void 0) {
+            body.state_key = event.stateKey;
+          }
+          if (stickyDuration !== void 0) {
+            body[UNSTABLE_MSC4354_STICKY_DURATION] = stickyDuration;
+          }
+          try {
+            return await this.http.authedRequest(Method.Put, path, otherQuery, body, _objectSpread2(_objectSpread2({}, requestOpts), {}, {
+              prefix: `${ClientPrefix.Unstable}/${UNSTABLE_MSC4140_DELAYED_EVENTS}`
+            }));
+          } catch (e) {
+            if (!(e instanceof MatrixError && e.errcode === "M_UNRECOGNIZED")) {
+              throw e;
+            }
+            this.logger.debug("Server does not recognise the delayed event endpoint, using query parameters");
+            this.useDelayedEventEndpointFallback = true;
+          }
+        }
+        return await this.http.authedRequest(Method.Put, legacyPath, _objectSpread2({
+          [`${UNSTABLE_MSC4140_DELAYED_EVENTS}.delay`]: delayMs
+        }, queryDict), event.content, requestOpts);
+      }
+      /**
+       * Returns the path to PUT the given event to, assigning the event a transaction ID if it has none.
+       */
+      getSendEventPath(event) {
         let txnId = event.getTxnId();
         if (!txnId) {
           txnId = this.makeTxnId();
@@ -53940,34 +61121,23 @@ var init_client = __esm({
         const pathParams = {
           $roomId: event.getRoomId(),
           $eventType: event.getWireType(),
-          $stateKey: event.getStateKey(),
           $txnId: txnId
         };
-        let path;
         if (event.isState()) {
           let pathTemplate = "/rooms/$roomId/state/$eventType";
           if (event.getStateKey() && event.getStateKey().length > 0) {
             pathTemplate = "/rooms/$roomId/state/$eventType/$stateKey";
           }
-          path = encodeUri(pathTemplate, pathParams);
+          return encodeUri(pathTemplate, _objectSpread2({
+            $stateKey: event.getStateKey()
+          }, pathParams));
         } else if (event.isRedaction() && event.event.redacts) {
           const pathTemplate = `/rooms/$roomId/redact/$redactsEventId/$txnId`;
-          path = encodeUri(pathTemplate, _objectSpread2({
+          return encodeUri(pathTemplate, _objectSpread2({
             $redactsEventId: event.event.redacts
           }, pathParams));
         } else {
-          path = encodeUri("/rooms/$roomId/send/$eventType/$txnId", pathParams);
-        }
-        const delayOpts = queryOrDelayOpts && isSendDelayedEventRequestOpts(queryOrDelayOpts) ? queryOrDelayOpts : void 0;
-        const queryOpts = !delayOpts ? queryOrDelayOpts : queryDict;
-        const content = event.getWireContent();
-        if (delayOpts) {
-          return this.http.authedRequest(Method.Put, path, _objectSpread2(_objectSpread2({}, getUnstableDelayQueryOpts(delayOpts)), queryOpts), content);
-        } else {
-          return this.http.authedRequest(Method.Put, path, queryOpts, content).then((res) => {
-            this.logger.debug(`Event sent to ${event.getRoomId()} with event id ${res.event_id}`);
-            return res;
-          });
+          return encodeUri("/rooms/$roomId/send/$eventType/$txnId", pathParams);
         }
       }
       /**
@@ -54162,10 +61332,11 @@ var init_client = __esm({
        * @throws May throw a `MatrixSafetyError` if content is deemed unsafe.
        * @see MatrixSafetyError
        */
-      async _unstable_sendDelayedEvent(roomId, delayOpts, threadId, eventType, content, txnId) {
+      async _unstable_sendDelayedEvent(roomId, delayMsOrOpts, threadId, eventType, content, txnId) {
         if (!await this.doesServerSupportUnstableFeature(UNSTABLE_MSC4140_DELAYED_EVENTS)) {
           throw new UnsupportedDelayedEventsEndpointError("Server does not support the delayed events API", "sendDelayedEvent");
         }
+        const delayMs = this.getDelayMsFromArg(delayMsOrOpts);
         this.addThreadRelationIfNeeded(content, threadId, roomId);
         return this.sendCompleteEvent({
           roomId,
@@ -54174,7 +61345,7 @@ var init_client = __esm({
             type: eventType,
             content
           },
-          delayOpts,
+          delayMs,
           txnId
         });
       }
@@ -54187,10 +61358,14 @@ var init_client = __esm({
        * @throws May throw a `MatrixSafetyError` if content is deemed unsafe.
        * @see MatrixSafetyError
        */
-      async _unstable_sendStickyDelayedEvent(roomId, stickDuration, delayOpts, threadId, eventType, content, txnId) {
+      async _unstable_sendStickyDelayedEvent(roomId, stickDuration, delayMsOrOpts, threadId, eventType, content, txnId) {
+        if (!isValidStickyDuration(stickDuration)) {
+          throw new Error("Sticky duration must be a positive integer");
+        }
         if (!await this.doesServerSupportUnstableFeature(UNSTABLE_MSC4140_DELAYED_EVENTS)) {
           throw new UnsupportedDelayedEventsEndpointError("Server does not support the delayed events API", "getDelayedEvents");
         }
+        const delayMs = this.getDelayMsFromArg(delayMsOrOpts);
         if (!await this.doesServerSupportUnstableFeature(UNSTABLE_MSC4354_STICKY_EVENTS)) {
           throw new UnsupportedStickyEventsEndpointError("Server does not support the sticky events", "sendStickyEvent");
         }
@@ -54203,9 +61378,9 @@ var init_client = __esm({
             content
           },
           queryDict: {
-            "org.matrix.msc4354.sticky_duration_ms": stickDuration
+            [UNSTABLE_MSC4354_STICKY_DURATION]: stickDuration
           },
-          delayOpts,
+          delayMs,
           txnId
         });
       }
@@ -54217,10 +61392,11 @@ var init_client = __esm({
        * @throws May throw a `MatrixSafetyError` if content is deemed unsafe.
        * @see MatrixSafetyError
        */
-      async _unstable_sendDelayedStateEvent(roomId, delayOpts, eventType, content, stateKey = "", opts = {}) {
+      async _unstable_sendDelayedStateEvent(roomId, delayMsOrOpts, eventType, content, stateKey = "", opts = {}, txnId) {
         if (!await this.doesServerSupportUnstableFeature(UNSTABLE_MSC4140_DELAYED_EVENTS)) {
           throw new UnsupportedDelayedEventsEndpointError("Server does not support the delayed events API", "sendDelayedStateEvent");
         }
+        const delayMs = this.getDelayMsFromArg(delayMsOrOpts);
         const pathParams = {
           $roomId: roomId,
           $eventType: eventType,
@@ -54230,7 +61406,13 @@ var init_client = __esm({
         if (stateKey !== void 0) {
           path = encodeUri(path + "/$stateKey", pathParams);
         }
-        return this.http.authedRequest(Method.Put, path, getUnstableDelayQueryOpts(delayOpts), content, opts);
+        return this.scheduleDelayedEvent({
+          roomId,
+          eventType,
+          txnId: txnId || this.makeTxnId(),
+          stateKey,
+          content
+        }, delayMs, path, void 0, opts);
       }
       /**
        * Send a sticky timeline event.
@@ -54241,21 +61423,26 @@ var init_client = __esm({
        * @see MatrixSafetyError
        */
       async _unstable_sendStickyEvent(roomId, stickDuration, threadId, eventType, content, txnId) {
-        if (!await this.doesServerSupportUnstableFeature(UNSTABLE_MSC4354_STICKY_EVENTS)) {
-          throw new UnsupportedStickyEventsEndpointError("Server does not support the sticky events", "sendStickyEvent");
+        if (!isValidStickyDuration(stickDuration)) {
+          throw new Error("Sticky duration must be a positive integer");
         }
-        this.addThreadRelationIfNeeded(content, threadId, roomId);
-        return this.sendCompleteEvent({
-          roomId,
-          threadId,
-          eventObject: {
-            type: eventType,
-            content
-          },
-          queryDict: {
-            "org.matrix.msc4354.sticky_duration_ms": stickDuration
-          },
-          txnId
+        return this.stickyEventSendQueue.enqueue(roomId, eventType, content.msc4354_sticky_key, async () => {
+          if (!await this.doesServerSupportUnstableFeature(UNSTABLE_MSC4354_STICKY_EVENTS)) {
+            throw new UnsupportedStickyEventsEndpointError("Server does not support the sticky events", "sendStickyEvent");
+          }
+          this.addThreadRelationIfNeeded(content, threadId, roomId);
+          return this.sendCompleteEvent({
+            roomId,
+            threadId,
+            eventObject: {
+              type: eventType,
+              content
+            },
+            queryDict: {
+              [UNSTABLE_MSC4354_STICKY_DURATION]: stickDuration
+            },
+            txnId
+          });
         });
       }
       /**
@@ -54769,6 +61956,7 @@ var init_client = __esm({
         });
         const response = await this.http.authedRequest(Method.Post, path);
         if (deleteRoom) {
+          this.store.getRoom(roomId)?.dispose();
           this.store.removeRoom(roomId);
           this.emit(ClientEvent.DeleteRoom, roomId);
         }
@@ -56153,23 +63341,24 @@ var init_client = __esm({
         return this.store.storeClientOptions(serializableOpts);
       }
       /**
-       * Gets a set of room IDs in common with another user.
+       * Determine if the server supports finding mutual rooms, as described by MSC2666.
        *
-       * Note: This endpoint is unstable, and can throw an `Error`.
-       *   Check progress on [MSC2666](https://github.com/matrix-org/matrix-spec-proposals/pull/2666) for more details.
-       *
+       * @returns `true` if supported, otherwise `false`
+       */
+      async doesServerSupportMutualRooms() {
+        return await this.isVersionSupported("v1.19") || await this.doesServerSupportUnstableFeature(STABLE_MSC2666_QUERY_MUTUAL_ROOMS) || await this.doesServerSupportUnstableFeature(UNSTABLE_MSC2666_QUERY_MUTUAL_ROOMS) || await this.doesServerSupportUnstableFeature(UNSTABLE_MSC2666_MUTUAL_ROOMS) || await this.doesServerSupportUnstableFeature(UNSTABLE_MSC2666_SHARED_ROOMS);
+      }
+      /**
+       * Gets a set of room IDs in common with another user, using the unstable
+       * Mutual Rooms API. Doesn't check for server support.
        * @param userId - The userId to check.
-       * @returns Promise which resolves to an array of rooms
+       * @returns Promise which resolves to an array of room IDs
        * @returns Rejects: with an error response.
        */
-      // TODO: on spec release, rename this to getMutualRooms
-      async _unstable_getSharedRooms(userId) {
-        const sharedRoomsSupport = await this.doesServerSupportUnstableFeature(UNSTABLE_MSC2666_SHARED_ROOMS);
+      async getMutualRoomsUnstable(userId) {
+        const rooms = [];
         const mutualRoomsSupport = await this.doesServerSupportUnstableFeature(UNSTABLE_MSC2666_MUTUAL_ROOMS);
         const queryMutualRoomsSupport = await this.doesServerSupportUnstableFeature(UNSTABLE_MSC2666_QUERY_MUTUAL_ROOMS);
-        if (!sharedRoomsSupport && !mutualRoomsSupport && !queryMutualRoomsSupport) {
-          throw Error("Server does not support the Mutual Rooms API");
-        }
         let path;
         let query;
         if (queryMutualRoomsSupport) {
@@ -56183,7 +63372,6 @@ var init_client = __esm({
           });
           query = {};
         }
-        const rooms = [];
         let token = null;
         do {
           const tokenQuery = {};
@@ -56203,14 +63391,80 @@ var init_client = __esm({
         return rooms;
       }
       /**
+       * Gets a set of room IDs in common with another user, using the stable
+       * Mutual Rooms API. Doesn't check for server support.
+       * @param userId - The userId to check.
+       * @returns Promise which resolves to an array of room IDs
+       * @returns Rejects: with an error response.
+       */
+      async getMutualRoomsStable(userId) {
+        const rooms = [];
+        let token = null;
+        do {
+          const query = {
+            user_id: userId
+          };
+          if (token != null) {
+            query["from"] = token;
+          }
+          const res = await this.http.authedRequest(Method.Get, "/mutual_rooms", query, void 0, {
+            prefix: ClientPrefix.V1
+          });
+          rooms.push(...res.joined);
+          if (res.next_batch !== void 0) {
+            token = res.next_batch;
+          } else {
+            token = null;
+          }
+        } while (token != null);
+        return rooms;
+      }
+      /**
+       * Gets a set of room IDs in common with another user.
+       *
+       * @param userId - The userId to check.
+       * @returns Promise which resolves to an array of room IDs
+       * @returns Rejects: with an error response.
+       */
+      async getMutualRooms(userId) {
+        if (!await this.doesServerSupportMutualRooms()) {
+          throw Error("Server does not support the Mutual Rooms API");
+        }
+        const stableMutualRoomsSupport = await this.isVersionSupported("v1.19") || await this.doesServerSupportUnstableFeature(STABLE_MSC2666_QUERY_MUTUAL_ROOMS);
+        if (stableMutualRoomsSupport) return this.getMutualRoomsStable(userId);
+        else return this.getMutualRoomsUnstable(userId);
+      }
+      /**
        * Returns a set of configured RTC transports supported by the homeserver.
-       * Requires homeserver support for MSC4143.
-       * @throws A M_NOT_FOUND error if not supported by the homeserver.
+       * Requires the homeserver to advertise `org.matrix.msc4143` or
+       * `org.matrix.msc4143.stable` in `/versions`.
+       * @throws A M_UNRECOGNIZED error if not supported by the homeserver.
+       */
+      async getRTCTransports() {
+        if (await this.doesServerSupportUnstableFeature("org.matrix.msc4143.stable")) {
+          return (await this.http.authedRequest(Method.Get, "/rtc/transports", void 0, void 0, {
+            prefix: ClientPrefix.V1
+          })).transports;
+        } else if (await this.doesServerSupportUnstableFeature("org.matrix.msc4143")) {
+          return (await this.http.authedRequest(Method.Get, "/rtc/transports", void 0, void 0, {
+            prefix: `${ClientPrefix.Unstable}/org.matrix.msc4143`
+          })).rtc_transports;
+        } else {
+          throw new MatrixError({
+            errcode: "M_UNRECOGNIZED",
+            error: "Server does not support RTC transports"
+          }, 404);
+        }
+      }
+      /**
+       * Returns a set of configured RTC transports supported by the homeserver.
+       * Requires the homeserver to advertise `org.matrix.msc4143` or
+       * `org.matrix.msc4143.stable` in `/versions`.
+       * @throws A M_UNRECOGNIZED error if not supported by the homeserver.
+       * @deprecated Use {@link getRTCTransports} instead.
        */
       async _unstable_getRTCTransports() {
-        return (await this.http.authedRequest(Method.Get, "/rtc/transports", void 0, void 0, {
-          prefix: `${ClientPrefix.Unstable}/org.matrix.msc4143`
-        })).rtc_transports;
+        return this.getRTCTransports();
       }
       /**
        * Requests a token to authenticate against a LiveKit SFU with (MSC4195).
@@ -56226,11 +63480,27 @@ var init_client = __esm({
        * @throws A M_NOT_FOUND error if not supported by the homeserver, a M_FORBIDDEN error if we (or, when
        * federating, our homeserver) are not joined to the room, or a M_INVALID_PARAM error if `url` is not one
        * of the answering server's SFUs.
+       * @experimental Part of [MSC4195](https://github.com/matrix-org/matrix-spec-proposals/pull/4195).
+       */
+      async getLivekitToken(body) {
+        const prefix = await this.doesServerSupportUnstableFeature("org.matrix.msc4195.stable") ? ClientPrefix.V1 : `${ClientPrefix.Unstable}/io.element.msc4195`;
+        return await this.http.authedRequest(Method.Post, "/rtc/livekit/get_token", void 0, body, {
+          prefix
+        });
+      }
+      /**
+       * Requests a token to authenticate against a LiveKit SFU with (MSC4195).
+       *
+       * @param body - The details of the `m.rtc.member` event to obtain a token for, and the SFU to obtain it from.
+       * @returns The JWT to authenticate with when connecting to the SFU.
+       * @throws A M_NOT_FOUND error if not supported by the homeserver, a M_FORBIDDEN error if we (or, when
+       * federating, our homeserver) are not joined to the room, or a M_INVALID_PARAM error if `url` is not one
+       * of the answering server's SFUs.
+       * @deprecated Use {@link getLivekitToken} instead.
+       * @experimental Part of [MSC4195](https://github.com/matrix-org/matrix-spec-proposals/pull/4195).
        */
       async _unstable_getLivekitToken(body) {
-        return await this.http.authedRequest(Method.Post, "/rtc/livekit/get_token", void 0, body, {
-          prefix: `${ClientPrefix.Unstable}/io.element.msc4195`
-        });
+        return this.getLivekitToken(body);
       }
       /**
        * Hands over the management of a delayed MatrixRTC leave event to the homeserver (MSC4195).
@@ -56246,11 +63516,26 @@ var init_client = __esm({
        * we are connected to.
        * @throws A M_NOT_FOUND error if not supported by the homeserver, a M_BAD_JSON error if the delayed
        * event's timeout is below one hour, or a M_INVALID_PARAM error if `url` is not one of the homeserver's SFUs.
+       * @experimental Part of [MSC4195](https://github.com/matrix-org/matrix-spec-proposals/pull/4195).
+       */
+      async delegateDelayedLeave(body) {
+        const prefix = await this.doesServerSupportUnstableFeature("org.matrix.msc4195.stable") ? ClientPrefix.V1 : `${ClientPrefix.Unstable}/io.element.msc4195`;
+        return await this.http.authedRequest(Method.Post, "/rtc/livekit/delegate_delayed_leave", void 0, body, {
+          prefix
+        });
+      }
+      /**
+       * Hands over the management of a delayed MatrixRTC leave event to the homeserver (MSC4195).
+       *
+       * @param body - The details of the `m.rtc.member` event and the delayed leave event to delegate, and the SFU
+       * we are connected to.
+       * @throws A M_NOT_FOUND error if not supported by the homeserver, a M_BAD_JSON error if the delayed
+       * event's timeout is below one hour, or a M_INVALID_PARAM error if `url` is not one of the homeserver's SFUs.
+       * @deprecated Use {@link delegateDelayedLeave} instead.
+       * @experimental Part of [MSC4195](https://github.com/matrix-org/matrix-spec-proposals/pull/4195).
        */
       async _unstable_delegateDelayedLeave(body) {
-        return await this.http.authedRequest(Method.Post, "/rtc/livekit/delegate_delayed_leave", void 0, body, {
-          prefix: `${ClientPrefix.Unstable}/io.element.msc4195`
-        });
+        return this.delegateDelayedLeave(body);
       }
       /**
        * Get the API versions supported by the server, along with any
@@ -57052,12 +64337,12 @@ var init_client = __esm({
        * @throws May throw a `MatrixSafetyError` if content is deemed unsafe.
        * @see MatrixSafetyError
        */
-      publicRooms(_ref = {}) {
+      publicRooms(_ref2 = {}) {
         let {
           server,
           limit,
           since
-        } = _ref, options = _objectWithoutProperties(_ref, _excluded2);
+        } = _ref2, options = _objectWithoutProperties(_ref2, _excluded2);
         if (Object.keys(options).length === 0) {
           const queryParams = {
             server,
@@ -58463,6 +65748,12 @@ var init_client = __esm({
         logger.error("Issuer configuration not valid");
         throw new Error(OAuth2Error.OpSupport);
       }
+      getDelayMsFromOpts(opts) {
+        if (opts.parent_delay_id !== void 0) {
+          throw new Error("Scheduling a delayed event with a parent_delay_id is no longer supported");
+        }
+        return opts.delay;
+      }
     };
     _defineProperty(MatrixClient, "RESTORE_BACKUP_ERROR_BAD_KEY", "RESTORE_BACKUP_ERROR_BAD_KEY");
   }
@@ -58697,9 +65988,13 @@ var init_thread = __esm({
        * the right place based on timestamp. (We should be using Sync Order but we
        * don't have it.)
        *
+       * @param event - the event to insert
+       * @param liveEvent - true if this is a new event (e.g. from sync) rather than
+       *    one we fetched, so that it is reported to listeners as live.
+       *
        * @internal
        */
-      insertEventIntoTimeline(event) {
+      insertEventIntoTimeline(event, liveEvent = false) {
         const eventId = event.getId();
         if (!eventId) {
           return;
@@ -58707,7 +66002,7 @@ var init_thread = __esm({
         if (this.findEventById(eventId)) {
           return;
         }
-        this.timelineSet.insertEventIntoTimeline(event, this.liveTimeline, this.roomState, false);
+        this.timelineSet.insertEventIntoTimeline(event, this.liveTimeline, this.roomState, false, liveEvent);
       }
       addEvents(events, toStartOfTimeline) {
         events.forEach((ev) => this.addEvent(ev, toStartOfTimeline, false));
@@ -58746,7 +66041,7 @@ var init_thread = __esm({
           if (toStartOfTimeline) {
             this.addEventToTimeline(event, toStartOfTimeline);
           } else {
-            this.insertEventIntoTimeline(event);
+            this.insertEventIntoTimeline(event, true);
           }
         }
         if (event.getId() !== this.id && event.isRelation(THREAD_RELATION_TYPE.name) && !toStartOfTimeline && isNewestReply) {
@@ -58783,7 +66078,7 @@ var init_thread = __esm({
         } else {
           const recursionSupport = this.client.canSupport.get(Feature.RelationsRecursion) ?? ServerSupport.Unsupported;
           if (recursionSupport === ServerSupport.Unsupported) {
-            this.insertEventIntoTimeline(event);
+            this.insertEventIntoTimeline(event, !toStartOfTimeline);
           } else {
             this.addEventToTimeline(event, toStartOfTimeline);
           }
@@ -59096,6 +66391,12 @@ var init_thread = __esm({
 });
 
 // node_modules/matrix-js-sdk/lib/models/event.js
+function isValidStickyDuration(value) {
+  return Number.isInteger(value) && value > 0;
+}
+function isValidStickyTtl(value) {
+  return Number.isInteger(value) && value >= 0;
+}
 var import_matrix_events_sdk6, MESSAGE_VISIBLE, MAX_STICKY_DURATION_MS, MatrixEventEvent, MatrixEvent, REDACT_KEEP_KEYS, REDACT_KEEP_CONTENT_MAP;
 var init_event2 = __esm({
   "node_modules/matrix-js-sdk/lib/models/event.js"() {
@@ -59214,7 +66515,7 @@ var init_event2 = __esm({
         this.localTimestamp = age !== void 0 ? now - age : this.getTs() ?? now;
         this.reEmitter = new TypedReEmitter(this);
         if (this.unstableStickyInfo) {
-          if (this.unstableStickyInfo.duration_ttl_ms) {
+          if (this.unstableStickyInfo.duration_ttl_ms !== void 0) {
             this.unstableStickyExpiresAt = now + this.unstableStickyInfo.duration_ttl_ms;
           } else {
             this.unstableStickyExpiresAt = Math.min(now, this.getTs()) + this.unstableStickyInfo.duration_ms;
@@ -60270,17 +67571,32 @@ var init_event2 = __esm({
        * If the event is not a sticky event (or not supported by the server),
        * then this returns `undefined`.
        *
-       * `duration_ms` is safely bounded to a hour.
+       * `duration_ms` and `duration_ttl_ms` are safely bounded to a hour.
        */
       get unstableStickyInfo() {
-        if (!this.event.msc4354_sticky?.duration_ms) {
+        const durationMs = this.event.msc4354_sticky?.duration_ms;
+        if (!isValidStickyDuration(durationMs)) {
           return void 0;
         }
+        const ttlMs = this.event.unsigned?.msc4354_sticky_duration_ttl_ms;
         return {
-          duration_ms: Math.min(MAX_STICKY_DURATION_MS, this.event.msc4354_sticky.duration_ms),
-          // This is assumed to be bounded server-side.
-          duration_ttl_ms: this.event.unsigned?.msc4354_sticky_duration_ttl_ms
+          duration_ms: Math.min(MAX_STICKY_DURATION_MS, durationMs),
+          duration_ttl_ms: isValidStickyTtl(ttlMs) ? Math.min(MAX_STICKY_DURATION_MS, ttlMs) : void 0
         };
+      }
+      /**
+       * The expiry timestamp that the sender's homeserver intended for this sticky event, in milliseconds.
+       *
+       * If the event is not a sticky event (or not supported by the server),
+       * then this returns `undefined`.
+       *
+       * @experimental Part of MSC4354.
+       */
+      get unstableStickyIntendedExpiresAt() {
+        if (!this.unstableStickyInfo) {
+          return void 0;
+        }
+        return this.getTs() + this.event.msc4354_sticky.duration_ms;
       }
     };
     REDACT_KEEP_KEYS = /* @__PURE__ */ new Set(["event_id", "type", "room_id", "user_id", "sender", "state_key", "prev_state", "content", "unsigned", "origin_server_ts"]);
@@ -64644,8 +71960,8 @@ var require_ClientWidgetApi = __commonJS({
               }
             });
           }
-          var isStickyEvent = request.data.sticky_duration_ms !== void 0;
-          if (isStickyEvent && !this.hasCapability(_Capabilities.MatrixCapabilities.MSC4407SendStickyEvent)) {
+          var isStickyEvent2 = request.data.sticky_duration_ms !== void 0;
+          if (isStickyEvent2 && !this.hasCapability(_Capabilities.MatrixCapabilities.MSC4407SendStickyEvent)) {
             return this.transport.reply(request, {
               error: {
                 message: "Missing capability for ".concat(_Capabilities.MatrixCapabilities.MSC4407SendStickyEvent)
@@ -64661,7 +71977,7 @@ var require_ClientWidgetApi = __commonJS({
                 }
               });
             }
-            if (isStickyEvent) {
+            if (isStickyEvent2) {
               return this.transport.reply(request, {
                 error: {
                   message: "Cannot send a state event with a sticky duration"
@@ -67309,6 +74625,7 @@ __export(matrix_exports, {
   RuleId: () => RuleId,
   SERVICE_TYPES: () => SERVICE_TYPES,
   SSOAction: () => SSOAction,
+  STABLE_MSC2666_QUERY_MUTUAL_ROOMS: () => STABLE_MSC2666_QUERY_MUTUAL_ROOMS,
   STABLE_MSC4133_EXTENDED_PROFILES: () => STABLE_MSC4133_EXTENDED_PROFILES,
   SUPPORTED_MATRIX_VERSIONS: () => SUPPORTED_MATRIX_VERSIONS,
   SearchOrderBy: () => SearchOrderBy,
@@ -67327,6 +74644,7 @@ __export(matrix_exports, {
   ThreepidMedium: () => ThreepidMedium,
   TimelineIndex: () => TimelineIndex,
   TimelineWindow: () => TimelineWindow,
+  TimeoutError: () => TimeoutError,
   ToDeviceMessageId: () => ToDeviceMessageId,
   TokenRefreshError: () => TokenRefreshError,
   TokenRefreshLogoutError: () => TokenRefreshLogoutError,
@@ -67377,9 +74695,12 @@ __export(matrix_exports, {
   isTimestampInDuration: () => isTimestampInDuration,
   isValidAuthMetadata: () => isValidAuthMetadata,
   isValidDeviceAccessTokenResponse: () => isValidDeviceAccessTokenResponse,
+  isValidStickyDuration: () => isValidStickyDuration,
+  isValidStickyTtl: () => isValidStickyTtl,
   localStorageErrorsEventsEmitter: () => localStorageErrorsEventsEmitter,
   normalizeBearerTokenResponseTokenType: () => normalizeBearerTokenResponseTokenType,
   parseErrorResponse: () => parseErrorResponse,
+  preloadRustCrypto: () => preloadRustCrypto2,
   retryNetworkOperation: () => retryNetworkOperation,
   safeGetRetryAfterMs: () => safeGetRetryAfterMs,
   setCryptoStoreFactory: () => setCryptoStoreFactory,
@@ -68025,24 +75346,26 @@ var RoomWidgetClient = class extends MatrixClient {
     if (roomIdOrAlias === this.roomId) return this.room;
     throw new Error(`Unknown room: ${roomIdOrAlias}`);
   }
-  async encryptAndSendEvent(room, event, delayOptsOrQuery, queryDict) {
-    let queryOpts = queryDict;
-    let delayOpts;
-    if (delayOptsOrQuery && isSendDelayedEventRequestOpts(delayOptsOrQuery)) {
-      delayOpts = delayOptsOrQuery;
-    } else if (!queryOpts) {
-      queryOpts = delayOptsOrQuery;
+  /**
+   * @deprecated Support for {@link SendDelayedEventRequestOpts} has been dropped. Use a numeric delay duration instead.
+   */
+  async encryptAndSendEvent(room, event, delayOrQueryDict, queryDict) {
+    let delayMs;
+    if (this.isDelayMsOrOpts(delayOrQueryDict)) {
+      delayMs = this.getDelayMsFromArg(delayOrQueryDict);
+    } else {
+      queryDict = delayOrQueryDict;
     }
-    const stickyDurationMs = queryOpts?.["org.matrix.msc4354.sticky_duration_ms"];
-    if (stickyDurationMs !== void 0 && typeof stickyDurationMs !== "number") {
-      throw new Error("Sticky duration must be a number when defined");
+    const stickyDurationMs = queryDict?.["org.matrix.msc4354.sticky_duration_ms"];
+    if (stickyDurationMs !== void 0 && !isValidStickyDuration(stickyDurationMs)) {
+      throw new Error("Sticky duration must be a positive integer when defined");
     }
     const stickyDurationMsAsNumber = stickyDurationMs;
     const content = event.event.redacts ? _objectSpread2(_objectSpread2({}, event.getContent()), {}, {
       redacts: event.event.redacts
     }) : event.getContent();
-    if (delayOpts) {
-      const response2 = await this.widgetApi.sendRoomEvent(event.getType(), content, room.roomId, "delay" in delayOpts ? delayOpts.delay : void 0, "parent_delay_id" in delayOpts ? delayOpts.parent_delay_id : void 0, stickyDurationMsAsNumber).catch(timeoutToConnectionError);
+    if (delayMs !== void 0) {
+      const response2 = await this.widgetApi.sendRoomEvent(event.getType(), content, room.roomId, delayMs, stickyDurationMsAsNumber).catch(timeoutToConnectionError);
       return this.validateSendDelayedEventResponse(response2);
     }
     const txId = event.getTxnId();
@@ -68053,7 +75376,7 @@ var RoomWidgetClient = class extends MatrixClient {
     });
     let response;
     try {
-      response = await this.widgetApi.sendRoomEvent(event.getType(), content, room.roomId, void 0, void 0, stickyDurationMsAsNumber).catch(timeoutToConnectionError);
+      response = await this.widgetApi.sendRoomEvent(event.getType(), content, room.roomId, void 0, stickyDurationMsAsNumber).catch(timeoutToConnectionError);
     } catch (e) {
       this.updatePendingEventStatus(room, event, EventStatus.NOT_SENT);
       throw e;
@@ -68079,11 +75402,12 @@ var RoomWidgetClient = class extends MatrixClient {
   /**
    * @experimental This currently relies on an unstable MSC (MSC4140).
    */
-  async _unstable_sendDelayedStateEvent(roomId, delayOpts, eventType, content, stateKey = "") {
+  async _unstable_sendDelayedStateEvent(roomId, delayMsOrOpts, eventType, content, stateKey = "") {
     if (!await this.doesServerSupportUnstableFeature(UNSTABLE_MSC4140_DELAYED_EVENTS)) {
       throw new UnsupportedDelayedEventsEndpointError("Server does not support the delayed events API", "sendDelayedStateEvent");
     }
-    const response = await this.widgetApi.sendStateEvent(eventType, stateKey, content, roomId, "delay" in delayOpts ? delayOpts.delay : void 0, "parent_delay_id" in delayOpts ? delayOpts.parent_delay_id : void 0).catch(timeoutToConnectionError);
+    const delayMs = this.getDelayMsFromArg(delayMsOrOpts);
+    const response = await this.widgetApi.sendStateEvent(eventType, stateKey, content, roomId, delayMs).catch(timeoutToConnectionError);
     return this.validateSendDelayedEventResponse(response);
   }
   /**
@@ -68100,13 +75424,16 @@ var RoomWidgetClient = class extends MatrixClient {
    * homeserver itself and is rethrown as is.
    */
   async _unstable_sendStickyEvent(roomId, stickDuration, threadId, eventType, content, txnId) {
+    if (!isValidStickyDuration(stickDuration)) {
+      throw new Error("Sticky duration must be a positive integer");
+    }
     if (!this.widgetApi.hasCapability(import_matrix_widget_api.MatrixCapabilities.MSC4407SendStickyEvent)) {
       throw new UnsupportedStickyEventsEndpointError("Widget was not granted the capability to send sticky events", "sendStickyEvent");
     }
     this.addThreadRelationIfNeeded(content, threadId, roomId);
     txnId ?? (txnId = this.makeTxnId());
     try {
-      return await this.sendCompleteEvent({
+      return await this.stickyEventSendQueue.enqueue(roomId, eventType, content.msc4354_sticky_key, () => this.sendCompleteEvent({
         roomId,
         threadId,
         eventObject: {
@@ -68117,7 +75444,7 @@ var RoomWidgetClient = class extends MatrixClient {
           "org.matrix.msc4354.sticky_duration_ms": stickDuration
         },
         txnId
-      });
+      }));
     } catch (error) {
       if (!(error instanceof import_matrix_widget_api.WidgetApiResponseError) || error.data.matrix_api_error !== void 0) throw error;
       const localEvent = this.getRoom(roomId)?.getEventForTxnId(txnId);
@@ -68218,12 +75545,12 @@ var RoomWidgetClient = class extends MatrixClient {
   /**
    * Returns a set of configured RTC transports supported by the homeserver.
    *
-   * Overrides the homeserver-side {@link MatrixClient._unstable_getRTCTransports} (MSC4143):
+   * Overrides the homeserver-side {@link MatrixClient.getRTCTransports} (MSC4143):
    * a widget cannot make authenticated homeserver calls itself, so we ask the host over the
    * widget API instead (MSC4515). Requires the `rtcTransports` capability and a host that
    * advertises the `org.matrix.msc4515` API version (otherwise the request throws).
    */
-  async _unstable_getRTCTransports() {
+  async getRTCTransports() {
     const {
       rtc_transports: rtcTransports
     } = await this.widgetApi.getRtcTransports().catch(timeoutToConnectionError);
@@ -68232,14 +75559,14 @@ var RoomWidgetClient = class extends MatrixClient {
   /**
    * Requests a token to authenticate against a LiveKit SFU with.
    *
-   * Overrides the homeserver-side {@link MatrixClient._unstable_getLivekitToken} (MSC4195): a widget
+   * Overrides the homeserver-side {@link MatrixClient.getLivekitToken} (MSC4195): a widget
    * cannot make authenticated homeserver calls itself, so we ask the host to make the call on our
    * behalf over the widget API instead (MSC4533). Requires the `rtcLivekitGetToken` capability and a
    * host that advertises the `org.matrix.msc4533` API version (otherwise the request throws).
    *
    * `server_name` defaults to our own homeserver, matching what the endpoint would do server-side.
    */
-  async _unstable_getLivekitToken(body) {
+  async getLivekitToken(body) {
     const serverName = body.server_name ?? this.getDomain();
     if (serverName === null) throw new Error("Cannot determine the server name to request a token from");
     const {
@@ -68254,13 +75581,13 @@ var RoomWidgetClient = class extends MatrixClient {
   /**
    * Hands over the management of a delayed MatrixRTC leave event to the homeserver.
    *
-   * Overrides the homeserver-side {@link MatrixClient._unstable_delegateDelayedLeave} (MSC4195): a
+   * Overrides the homeserver-side {@link MatrixClient.delegateDelayedLeave} (MSC4195): a
    * widget cannot make authenticated homeserver calls itself, so we ask the host to make the call on
    * our behalf over the widget API instead (MSC4533). Requires the `rtcLivekitDelegateDelayedLeave`
    * capability and a host that advertises the `org.matrix.msc4533` API version (otherwise the request
    * throws).
    */
-  async _unstable_delegateDelayedLeave(body) {
+  async delegateDelayedLeave(body) {
     await this.widgetApi.delegateRtcLivekitDelayedLeave(body).catch(timeoutToConnectionError);
     return {};
   }
@@ -68356,6 +75683,7 @@ init_autodiscovery();
 
 // node_modules/matrix-js-sdk/lib/sync-accumulator.js
 init_defineProperty();
+init_objectSpread2();
 init_logger();
 init_utils();
 init_event2();
@@ -68470,8 +75798,51 @@ var Category = /* @__PURE__ */ (function(Category2) {
   Category2["Knock"] = "knock";
   return Category2;
 })({});
-function isTaggedEvent(event) {
-  return "_localTs" in event && event["_localTs"] !== void 0;
+function copyEventForModifyingUnsigned(event) {
+  const copy = _objectSpread2({}, event);
+  if (copy.unsigned !== void 0) {
+    copy.unsigned = _objectSpread2({}, copy.unsigned);
+  }
+  return copy;
+}
+function tagEvent(event, now) {
+  const age = event.unsigned?.age;
+  const rawStickyTtl = event.unsigned?.msc4354_sticky_duration_ttl_ms;
+  const stickyTtl = isValidStickyTtl(rawStickyTtl) ? rawStickyTtl : void 0;
+  if (age === void 0 && stickyTtl === void 0) return event;
+  const copy = copyEventForModifyingUnsigned(event);
+  if (age !== void 0) copy._localTs = now - age;
+  if (stickyTtl !== void 0) copy._stickyExpiresTs = now + Math.min(stickyTtl, MAX_STICKY_DURATION_MS);
+  return copy;
+}
+function untagEvent(event, now) {
+  if (event._localTs === void 0 && event._stickyExpiresTs === void 0) return event;
+  const copy = copyEventForModifyingUnsigned(event);
+  copy.unsigned = copy.unsigned || {};
+  if (event._localTs !== void 0) {
+    delete copy._localTs;
+    copy.unsigned.age = now - event._localTs;
+  }
+  if (event._stickyExpiresTs !== void 0) {
+    delete copy._stickyExpiresTs;
+    copy.unsigned.msc4354_sticky_duration_ttl_ms = Math.max(0, event._stickyExpiresTs - now);
+  }
+  return copy;
+}
+function computeStickyExpiresTs(event, now) {
+  if (event._stickyExpiresTs !== void 0) return event._stickyExpiresTs;
+  const cappedDuration = Math.min(event.msc4354_sticky.duration_ms, MAX_STICKY_DURATION_MS);
+  const createdTs = Math.min(event.origin_server_ts, now);
+  return cappedDuration + createdTs;
+}
+function isStickyEvent(event) {
+  const {
+    msc4354_sticky: sticky,
+    content
+  } = event;
+  if (!isValidStickyDuration(sticky?.duration_ms)) return false;
+  const stickyKey = content?.msc4354_sticky_key;
+  return stickyKey === void 0 || typeof stickyKey === "string";
 }
 var SyncAccumulator = class {
   constructor(opts = {}) {
@@ -68657,35 +76028,23 @@ var SyncAccumulator = class {
       if (!data["org.matrix.msc4222.state_after"]) {
         setState(currentData._currentState, e);
       }
-      let transformedEvent;
-      if (!fromDatabase) {
-        transformedEvent = Object.assign({}, e);
-        if (transformedEvent.unsigned !== void 0) {
-          transformedEvent.unsigned = Object.assign({}, transformedEvent.unsigned);
-        }
-        const age = e.unsigned?.age;
-        if (age !== void 0) transformedEvent._localTs = Date.now() - age;
-      } else {
-        transformedEvent = e;
-      }
       currentData._timeline.push({
-        event: transformedEvent,
+        event: fromDatabase ? e : tagEvent(e, now),
         token: index === 0 ? data.timeline.prev_batch ?? null : null
       });
     });
-    currentData._stickyEvents = currentData._stickyEvents.filter(({
-      expiresTs
-    }) => expiresTs > now);
     if (data.msc4354_sticky?.events) {
-      currentData._stickyEvents = currentData._stickyEvents.concat(data.msc4354_sticky.events.map((event) => {
-        const cappedDuration = Math.min(event.msc4354_sticky.duration_ms, MAX_STICKY_DURATION_MS);
-        const createdTs = Math.min(event.origin_server_ts, now);
+      currentData._stickyEvents = currentData._stickyEvents.concat(data.msc4354_sticky.events.filter((e) => isStickyEvent(e)).map((e) => {
+        const event = fromDatabase ? e : tagEvent(e, now);
         return {
           event,
-          expiresTs: cappedDuration + createdTs
+          expiresTs: computeStickyExpiresTs(event, now)
         };
       }));
     }
+    currentData._stickyEvents = currentData._stickyEvents.filter(({
+      expiresTs
+    }) => expiresTs > now);
     if (currentData._timeline.length > this.opts.maxTimelineEntries) {
       const startIndex = currentData._timeline.length - this.opts.maxTimelineEntries;
       for (let i = startIndex; i < currentData._timeline.length; i++) {
@@ -68712,6 +76071,7 @@ var SyncAccumulator = class {
    * a list of raw events which represent global account data.
    */
   getJSON(forDatabase = false) {
+    const now = Date.now();
     const data = {
       join: {},
       invite: {},
@@ -68737,6 +76097,11 @@ var SyncAccumulator = class {
     });
     Object.keys(this.joinRooms).forEach((roomId) => {
       const roomData = this.joinRooms[roomId];
+      const stickyEvents = roomData._stickyEvents.filter(({
+        expiresTs
+      }) => expiresTs > now).map(({
+        event
+      }) => forDatabase ? event : untagEvent(event, now));
       const roomJson = {
         "ephemeral": {
           events: []
@@ -68757,8 +76122,8 @@ var SyncAccumulator = class {
         "unread_notifications": roomData._unreadNotifications,
         "unread_thread_notifications": roomData._unreadThreadNotifications,
         "summary": roomData._summary,
-        "msc4354_sticky": roomData._stickyEvents?.length ? {
-          events: roomData._stickyEvents.map((e) => e.event)
+        "msc4354_sticky": stickyEvents.length ? {
+          events: stickyEvents
         } : void 0
       };
       Object.keys(roomData._accountData).forEach((evType) => {
@@ -68775,19 +76140,7 @@ var SyncAccumulator = class {
           }
           roomJson.timeline.prev_batch = msgData.token;
         }
-        let transformedEvent;
-        if (!forDatabase && isTaggedEvent(msgData.event)) {
-          transformedEvent = Object.assign({}, msgData.event);
-          if (transformedEvent.unsigned !== void 0) {
-            transformedEvent.unsigned = Object.assign({}, transformedEvent.unsigned);
-          }
-          delete transformedEvent._localTs;
-          transformedEvent.unsigned = transformedEvent.unsigned || {};
-          transformedEvent.unsigned.age = Date.now() - msgData.event._localTs;
-        } else {
-          transformedEvent = msgData.event;
-        }
-        roomJson.timeline.events.push(transformedEvent);
+        roomJson.timeline.events.push(forDatabase ? msgData.event : untagEvent(msgData.event, now));
       });
       const rollBackState = /* @__PURE__ */ Object.create(null);
       for (let i = roomJson.timeline.events.length - 1; i >= 0; i--) {
@@ -70700,6 +78053,10 @@ var cryptoStoreFactory = () => new MemoryCryptoStore();
 function setCryptoStoreFactory(fac) {
   cryptoStoreFactory = fac;
 }
+async function preloadRustCrypto2() {
+  const RustCrypto2 = await Promise.resolve().then(() => (init_rust_crypto2(), rust_crypto_exports));
+  await RustCrypto2.preloadRustCrypto();
+}
 function amendClientOpts(opts) {
   opts.store = opts.store ?? new MemoryStore({
     localStorage: globalThis.localStorage
@@ -72138,6 +79495,18 @@ content-type/dist/index.js:
    * Copyright(c) 2015 Douglas Christopher Wilson
    * MIT Licensed
    *)
+
+re2js/build/index.js:
+  (*!
+  * re2js
+  * RE2JS is the JavaScript port of RE2, a regular expression engine that provides linear time matching
+  *
+  * @version v2.10.0
+  * @author Oleksii Vasyliev
+  * @homepage https://github.com/le0pard/re2js#readme
+  * @repository [object Object]
+  * @license MIT
+  *)
 
 matrix-widget-api/lib/WidgetApi.js:
 matrix-widget-api/lib/ClientWidgetApi.js:
