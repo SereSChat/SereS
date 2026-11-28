@@ -212,7 +212,7 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Build backup container
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: deploy/backup
           file: deploy/backup/Dockerfile
@@ -221,7 +221,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=backup
 
       - name: Build SereS Rust container
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: Dockerfile
