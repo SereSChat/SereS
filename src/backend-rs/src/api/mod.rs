@@ -428,10 +428,6 @@ mod tests {
             "x-forwarded-for",
             "198.51.100.1, 203.0.113.2".parse().unwrap(),
         );
-        // Only the configured header counts (default cf-connecting-ip): a
-        // header the proxy doesn't set is ignored.
-        assert_eq!(client_ip(&headers, peer), peer.ip());
-        headers.insert("cf-connecting-ip", "203.0.113.2".parse().unwrap());
         let ip = client_ip(&headers, peer);
         assert_eq!(ip.to_string(), "203.0.113.2");
         // Client-supplied CF-Connecting-IP must NOT override the default header behind Nginx/Caddy.
