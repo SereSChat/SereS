@@ -2660,6 +2660,7 @@ fn validate_and_clean_envelope(payload: &Value, members: &[String]) -> Result<Va
     }))
 }
 
+#[cfg(test)]
 fn validate_envelope(payload: &Value, members: &[String]) -> Option<String> {
     validate_and_clean_envelope(payload, members).err()
 }
