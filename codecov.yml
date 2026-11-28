@@ -1,0 +1,51 @@
+codecov:
+  require_ci_to_pass: true
+  notify:
+    after_n_builds: 4
+
+coverage:
+  precision: 2
+  round: down
+  range: "50...90"
+  status:
+    project:
+      default:
+        target: auto
+        threshold: 2%
+        informational: true
+    patch:
+      default:
+        target: auto
+        threshold: 5%
+        informational: true
+
+comment:
+  layout: "reach,diff,flags,files"
+  behavior: default
+  require_changes: false
+
+flags:
+  rust-backend:
+    paths:
+      - src/backend-rs/src/
+    carryforward: true
+  matrix-frontend:
+    paths:
+      - src/frontend/matrix.ts
+      - src/public/matrix.js
+    carryforward: true
+  frontend-security:
+    paths:
+      - src/public/
+    carryforward: true
+  python-legacy:
+    paths:
+      - src/backend/
+    carryforward: true
+
+ignore:
+  - "src/public/pkg/**"
+  - "src/public/assets/**"
+  - "src/public/licenses/**"
+  - "src/public/language/**"
+  - "tests/**"
