@@ -1,0 +1,232 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "ci-${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: true
+
+jobs:
+  rust-backend:
+    name: Rust Backend (fmt, clippy, coverage, check)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy, llvm-tools-preview
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src/backend-rs -> target
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Check formatting
+        run: cargo fmt --check --manifest-path src/backend-rs/Cargo.toml
+
+      - name: Run Clippy
+        # Allow pre-existing result_large_err and items_after_test_module lints in baseline src/api/*.rs
+        # while keeping -D warnings enforced for all other lints.
+        run: cargo clippy --manifest-path src/backend-rs/Cargo.toml --all-targets -- -D warnings -A clippy::result_large_err -A clippy::items_after_test_module
+
+      - name: Run unit & integration tests with LCOV coverage
+        run: cargo llvm-cov --manifest-path src/backend-rs/Cargo.toml --locked --lcov --output-path lcov-rust.info
+
+      - name: Publish Rust coverage summary
+        run: |
+          {
+            echo "### Rust Backend Coverage"
+            echo '```text'
+            cargo llvm-cov report --manifest-path src/backend-rs/Cargo.toml
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify release compilation
+        run: cargo check --release --locked --manifest-path src/backend-rs/Cargo.toml
+
+      - name: Upload Rust coverage to Codecov
+        uses: codecov/codecov-action@v7
+        with:
+          files: lcov-rust.info
+          flags: rust-backend
+          name: rust-backend
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false
+
+  frontend-ts:
+    name: Frontend TypeScript & Security Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: src/matrix/package-lock.json
+
+      - name: Install TypeScript toolchain
+        run: npm --prefix src/matrix ci
+
+      - name: Typecheck frontend TypeScript
+        run: ./src/matrix/node_modules/.bin/tsc -p . --noEmit
+
+      - name: Verify compiled JS parity
+        run: |
+          ./src/matrix/node_modules/.bin/tsc -p .
+          git diff --exit-code -- src/public/
+
+      - name: Run frontend security tests with LCOV coverage
+        if: hashFiles('tests/frontend_security.test.cjs') != ''
+        run: |
+          npx --yes c8 --all --include="src/public/*.js" --exclude="src/public/matrix.js" --reporter=text --reporter=lcov --reports-dir=coverage-frontend node --test tests/frontend_security.test.cjs
+
+      - name: Upload frontend coverage to Codecov
+        if: hashFiles('coverage-frontend/lcov.info') != ''
+        uses: codecov/codecov-action@v7
+        with:
+          files: coverage-frontend/lcov.info
+          flags: frontend-security
+          name: frontend-security
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false
+
+  matrix-tab:
+    name: Matrix Tab (typecheck, regression tests, bundle parity, coverage)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: src/matrix/package-lock.json
+
+      - name: Install Matrix dependencies
+        run: npm --prefix src/matrix ci
+
+      - name: Typecheck Matrix client
+        run: npm --prefix src/matrix run typecheck
+
+      - name: Run Matrix regression tests with LCOV coverage
+        run: |
+          npx --yes c8 --all --include="src/public/matrix.js" --include="src/matrix/*.mjs" --reporter=text --reporter=lcov --reports-dir=coverage-matrix node --test src/matrix/matrix.regression.test.cjs
+
+      - name: Verify Matrix bundle parity
+        run: |
+          npm --prefix src/matrix run build
+          git diff --exit-code -- src/public/matrix.js src/public/pkg/ src/public/licenses/
+
+      - name: Upload Matrix coverage to Codecov
+        uses: codecov/codecov-action@v7
+        with:
+          files: coverage-matrix/lcov.info
+          flags: matrix-frontend
+          name: matrix-frontend
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false
+
+  python-legacy:
+    name: Legacy Python Backend Tests & Coverage
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install Python test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest pytest-cov
+
+      - name: Run pytest with XML coverage
+        run: pytest --cov=src/backend --cov-report=xml:coverage-python.xml --cov-report=term-missing tests/
+
+      - name: Upload Python coverage to Codecov
+        uses: codecov/codecov-action@v7
+        with:
+          files: coverage-python.xml
+          flags: python-legacy
+          name: python-legacy
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false
+
+  shell-and-deploy:
+    name: Shell Scripts & Deploy Security Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Ensure sqlite3 and shellcheck are installed
+        run: |
+          if ! command -v sqlite3 >/dev/null 2>&1 || ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y sqlite3 shellcheck
+          fi
+
+      - name: Check shell script syntax
+        run: |
+          bash -n deploy/install.sh deploy/setup-mailserver.sh
+          sh -n deploy/backup/backup.sh
+
+      - name: Lint shell scripts with ShellCheck
+        run: |
+          shellcheck --severity=error deploy/install.sh deploy/setup-mailserver.sh deploy/backup/backup.sh
+          shellcheck --severity=warning deploy/install.sh deploy/setup-mailserver.sh deploy/backup/backup.sh || true
+
+      - name: Run deploy security regression tests
+        if: hashFiles('tests/deploy_security.test.cjs') != ''
+        run: node --test tests/deploy_security.test.cjs
+
+  docker-build:
+    name: Docker Image Builds
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build backup container
+        uses: docker/build-push-action@v7
+        with:
+          context: deploy/backup
+          file: deploy/backup/Dockerfile
+          push: false
+          cache-from: type=gha,scope=backup
+          cache-to: type=gha,mode=max,scope=backup
+
+      - name: Build SereS Rust container
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          push: false
+          cache-from: type=gha,scope=app
+          cache-to: type=gha,mode=max,scope=app
