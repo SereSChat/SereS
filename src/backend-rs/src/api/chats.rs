@@ -786,12 +786,13 @@ async fn edit_message(
     Path((chat_id, message_id)): Path<(String, String)>,
     Json(body): Json<Value>,
 ) -> axum::response::Response {
-    // Expired disappearing messages are gone here too, not only in the lists.
-    let _ = purge_expired(&state.db).await;
     let me = match user(&state, &headers).await {
         Ok(v) => v,
         Err(e) => return axum::response::IntoResponse::into_response(e),
     };
+    // Expired disappearing messages are gone here too, not only in the lists
+    // (only for logged-in users, so strangers can't make the server search).
+    let _ = purge_expired(&state.db).await;
     let chat = match membership(&state.db, &chat_id, &me.id).await {
         Ok(Some(v)) => v,
         Ok(None) => return error("Chat not found", StatusCode::NOT_FOUND),
@@ -1409,12 +1410,13 @@ async fn single_message(
     headers: HeaderMap,
     Path((chat_id, message_id)): Path<(String, String)>,
 ) -> axum::response::Response {
-    // Expired disappearing messages are gone here too, not only in the lists.
-    let _ = purge_expired(&state.db).await;
     let me = match user(&state, &headers).await {
         Ok(v) => v,
         Err(e) => return axum::response::IntoResponse::into_response(e),
     };
+    // Expired disappearing messages are gone here too, not only in the lists
+    // (only for logged-in users, so strangers can't make the server search).
+    let _ = purge_expired(&state.db).await;
     let chat = match membership(&state.db, &chat_id, &me.id).await {
         Ok(Some(v)) => v,
         Ok(None) => return error("Chat not found", StatusCode::NOT_FOUND),
@@ -1526,12 +1528,13 @@ async fn pin_message(
     Path(chat_id): Path<String>,
     Json(body): Json<Value>,
 ) -> axum::response::Response {
-    // Expired disappearing messages are gone here too, not only in the lists.
-    let _ = purge_expired(&state.db).await;
     let me = match user(&state, &headers).await {
         Ok(v) => v,
         Err(e) => return axum::response::IntoResponse::into_response(e),
     };
+    // Expired disappearing messages are gone here too, not only in the lists
+    // (only for logged-in users, so strangers can't make the server search).
+    let _ = purge_expired(&state.db).await;
     // Each pin posts a system message: limited like sending.
     if state.rate_limited(format!("pin:{}", me.id), 20, 60) {
         return error(
@@ -2021,12 +2024,13 @@ async fn download_file(
     headers: HeaderMap,
     Path((chat_id, file_id)): Path<(String, String)>,
 ) -> axum::response::Response {
-    // Expired disappearing messages are gone here too, not only in the lists.
-    let _ = purge_expired(&state.db).await;
     let me = match user(&state, &headers).await {
         Ok(v) => v,
         Err(e) => return axum::response::IntoResponse::into_response(e),
     };
+    // Expired disappearing messages are gone here too, not only in the lists
+    // (only for logged-in users, so strangers can't make the server search).
+    let _ = purge_expired(&state.db).await;
     let chat = match membership(&state.db, &chat_id, &me.id).await {
         Ok(Some(v)) => v,
         Ok(None) => return error("Chat not found", StatusCode::NOT_FOUND),

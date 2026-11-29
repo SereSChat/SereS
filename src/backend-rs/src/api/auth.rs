@@ -1096,12 +1096,10 @@ async fn change_password(
         .execute(&mut *tx)
         .await
         .is_err()
-        // Other devices are logged out, except the main device: otherwise a
-        // secondary device could remove it and become the main device itself.
-        || sqlx::query("DELETE FROM user_sessions WHERE user_id=? AND token_hash!=? AND token_hash IS NOT (SELECT main_session FROM users WHERE id=?)")
+        // Only the main device gets here (checked above): it logs out the others.
+        || sqlx::query("DELETE FROM user_sessions WHERE user_id=? AND token_hash!=?")
             .bind(&user_id)
             .bind(current_hash)
-            .bind(&user_id)
             .execute(&mut *tx)
             .await
             .is_err()
@@ -1117,11 +1115,6 @@ async fn change_password(
             .await
             .is_err()
         || sqlx::query("DELETE FROM twofa_challenges WHERE user_id=?")
-            .bind(&user_id)
-            .execute(&mut *tx)
-            .await
-            .is_err()
-        || sqlx::query("DELETE FROM device_links WHERE user_id=?")
             .bind(&user_id)
             .execute(&mut *tx)
             .await

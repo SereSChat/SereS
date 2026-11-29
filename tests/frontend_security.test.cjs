@@ -1690,7 +1690,11 @@ test("#73 index.js: LRU caps fileUrls and revokes blob URLs on eviction, logout,
 
   // Open chat with 70 images -> LRU eviction must revoke oldest blob URLs
   env.getById("dm-list").querySelector(".chat-list-item").click();
-  await new Promise((r) => setTimeout(r, 80));
+  // Decrypting 70 images takes a while (more so under coverage in CI): wait
+  // up to 2 s for the eviction instead of a fixed 80 ms.
+  for (let waited = 0; env.revokedObjectUrls.length < 2 && waited < 2000; waited += 20) {
+    await new Promise((r) => setTimeout(r, 20));
+  }
   assert.ok(env.revokedObjectUrls.length >= 2, `Expected LRU eviction to revoke oldest file blob URLs, revoked=${env.revokedObjectUrls.length}`);
 
   // Logout must revoke all remaining blob URLs

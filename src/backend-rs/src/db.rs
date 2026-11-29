@@ -218,6 +218,8 @@ fn ensure_private_db_permissions(path: &Path, create_if_missing: bool) -> Result
             if create_if_missing && !path.exists() {
                 fs::OpenOptions::new()
                     .create(true)
+                    // Never empty a database that appeared in the meantime.
+                    .truncate(false)
                     .write(true)
                     .mode(0o600)
                     .open(path)?;

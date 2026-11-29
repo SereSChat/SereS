@@ -406,11 +406,6 @@ async fn recovery_reset(
             .execute(&mut *tx)
             .await
             .is_err()
-        || sqlx::query("DELETE FROM device_links WHERE user_id=?")
-            .bind(&user_id)
-            .execute(&mut *tx)
-            .await
-            .is_err()
         || tx.commit().await.is_err()
     {
         return db_error();
