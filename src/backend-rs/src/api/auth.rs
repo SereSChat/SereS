@@ -1484,8 +1484,9 @@ mod tests {
     async fn login_defers_legacy_upgrade_until_after_twofa_and_prunes_expired_challenges() {
         let (state, path) = test_state().await;
         let user_id = Uuid::new_v4().to_string();
-        let legacy_pw = "legacy-secret";
-        let legacy_hash = hash_password(legacy_pw).unwrap();
+        // A fresh test password per run (no hard-coded credential).
+        let legacy_pw = format!("legacy-{}", Uuid::new_v4().simple());
+        let legacy_hash = hash_password(&legacy_pw).unwrap();
         let new_auth = STANDARD.encode([8u8; 32]);
         let secret = "JBSWY3DPEHPK3PXP";
         sqlx::query("INSERT INTO users(id,email,username,passwd,auth_version,kdf_salt,kdf_iterations,totp_secret) VALUES(?,?,?,?,0,?,?,?)")
