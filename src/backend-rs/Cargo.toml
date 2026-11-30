@@ -7,7 +7,7 @@ edition = "2024"
 anyhow = "1"
 argon2 = "0.5"
 axum = { version = "0.8", features = ["multipart"] }
-base64 = "0.22"
+base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
 dotenvy = "0.15"
 data-encoding = "2"
