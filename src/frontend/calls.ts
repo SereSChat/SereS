@@ -297,6 +297,33 @@ const SeresCalls = (() => {
     }
   }
 
+  // The TURN login from the server is valid for an hour. In a longer call it
+  // is renewed, so people joining later and reconnects still get a relay.
+  let iceFetchedAt = 0;
+
+  function refreshIce() {
+    if (!active || Date.now() - iceFetchedAt < 30 * 60 * 1000) return;
+    const current = active;
+    iceFetchedAt = Date.now();
+    deps
+      .api("/api/calls/ice")
+      .then((data: any) => {
+        if (active !== current || !Array.isArray(data.ice_servers)) return;
+        current.ice = data.ice_servers as RTCIceServer[];
+        for (const peer of current.peers.values()) {
+          try {
+            peer.pc.setConfiguration({ ...peer.pc.getConfiguration(), iceServers: current.ice });
+          } catch {
+            // This connection keeps its old servers; new ones use the fresh login.
+          }
+        }
+      })
+      .catch(() => {
+        // Tried again in a minute.
+        iceFetchedAt = Date.now() - 29 * 60 * 1000;
+      });
+  }
+
   /** A connection that dropped for a few seconds is negotiated again (ICE restart). */
   function restartLostConnections() {
     if (!active) return;
@@ -541,6 +568,7 @@ const SeresCalls = (() => {
 
   async function enter(call: CallInfo, stream?: MediaStream) {
     const ice = (await deps.api("/api/calls/ice")).ice_servers as RTCIceServer[];
+    iceFetchedAt = Date.now();
     if (active) stopActive(active.stream !== stream);
     active = {
       call,
@@ -552,6 +580,7 @@ const SeresCalls = (() => {
       video: null,
       timer: window.setInterval(() => {
         restartLostConnections();
+        refreshIce();
         renderPanel();
       }, 1000),
     };

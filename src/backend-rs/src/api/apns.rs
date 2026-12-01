@@ -530,9 +530,11 @@ async fn deliver_with<F>(
                 .unwrap_or_default();
             match (status.as_u16(), reason.as_str()) {
                 // Gone or permanently invalid for this topic: remove the token.
+                // (TopicDisallowed is a wrong APNS_TOPIC or key on the server,
+                // not the device's fault: its token is kept.)
                 (410, _)
                 | (_, "BadDeviceToken" | "Unregistered")
-                | (400, "DeviceTokenNotForTopic" | "TopicDisallowed") => {
+                | (400, "DeviceTokenNotForTopic") => {
                     let _ = sqlx::query("DELETE FROM apns_tokens WHERE token=?")
                         .bind(&target.token)
                         .execute(pool)

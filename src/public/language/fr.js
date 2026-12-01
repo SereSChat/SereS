@@ -606,4 +606,5 @@ window.SeresLang.fr = {
   "splash.connect": "Connexion",
   "splash.keys": "Déverrouillage de tes clés",
   "splash.chats": "Déchiffrement de tes discussions",
+  "twofa.codeNeeded": "Ce n'est pas ton appareil principal. Saisis le code à 6 chiffres de ton application d'authentification pour continuer (ou fais-le sur ton appareil principal).",
 };

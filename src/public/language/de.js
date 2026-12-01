@@ -606,4 +606,5 @@ window.SeresLang.de = {
   "splash.connect": "Verbinden",
   "splash.keys": "Schlüssel entsperren",
   "splash.chats": "Chats entschlüsseln",
+  "twofa.codeNeeded": "Das ist nicht dein Hauptgerät. Gib den 6-stelligen Code aus deiner Authenticator-App ein, um fortzufahren (oder mach es auf deinem Hauptgerät).",
 };

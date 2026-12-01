@@ -4942,10 +4942,25 @@
     });
   }
 
+  /**
+   * Removing a second factor from a device that isn't the main device needs
+   * a code from the authenticator app: asks for it when the server says so.
+   */
+  async function postWithTwofaCode(path: string, body: Record<string, unknown>) {
+    try {
+      return await post(path, body);
+    } catch (error) {
+      if (!(error instanceof ApiError) || error.status !== 403) throw error;
+      const code = (window.prompt(t("twofa.codeNeeded")) || "").replace(/\s+/g, "");
+      if (!code) throw error;
+      return await post(path, { ...body, code });
+    }
+  }
+
   function removePasskey(id: string, name: string) {
     if (!window.confirm(t("twofa.removeConfirm", { name }))) return;
     return twofaAction(async () => {
-      await post("/api/2fa/passkeys/delete", { id, old_auth_hash: await twofaPasswordHash() });
+      await postWithTwofaCode("/api/2fa/passkeys/delete", { id, old_auth_hash: await twofaPasswordHash() });
       showAlert(t("twofa.removed"));
     });
   }
@@ -4976,7 +4991,7 @@
   function disableTotp() {
     if (!window.confirm(t("twofa.totpRemoveConfirm"))) return;
     return twofaAction(async () => {
-      await post("/api/2fa/totp/disable", { old_auth_hash: await twofaPasswordHash() });
+      await postWithTwofaCode("/api/2fa/totp/disable", { old_auth_hash: await twofaPasswordHash() });
       showAlert(t("twofa.removed"));
     });
   }

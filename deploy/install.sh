@@ -206,6 +206,12 @@ if [[ $TURN -eq 1 ]]; then
   TURN_SECRET=""
   if $SUDO test -f "$TURN_CONF" && $SUDO grep -q "^$TURN_MARK" "$TURN_CONF"; then
     TURN_SECRET="$($SUDO sed -n 's/^static-auth-secret=//p' "$TURN_CONF" | head -n 1)"
+    # Keep the relay port range of an existing install: its firewall was
+    # opened for that range, and a wider one would break relayed calls.
+    previous_max_port="$($SUDO sed -n 's/^max-port=//p' "$TURN_CONF" | head -n 1)"
+    if [[ "$previous_max_port" =~ ^[0-9]+$ ]] && (( previous_max_port > TURN_MIN_PORT )); then
+      TURN_MAX_PORT="$previous_max_port"
+    fi
   elif $SUDO test -f "$TURN_CONF"; then
     $SUDO cp -n "$TURN_CONF" "$TURN_CONF.before-seres"
   fi
@@ -223,15 +229,22 @@ if [[ $TURN -eq 1 ]]; then
       esac
     fi
   }
-  add_denied_ip "$TURN_HOST"
-  for addr in $(hostname -I 2>/dev/null || true); do
-    add_denied_ip "$addr"
-  done
+  # The host's other addresses are denied as relay peers. Not the relay
+  # address itself: when both callers can only use TURN, each one's peer is
+  # the other's relay on exactly that address, and denying it would make
+  # such calls impossible.
+  RELAY_IPS=" $TURN_HOST "
   if command -v getent >/dev/null; then
     for addr in $(getent ahosts "$TURN_HOST" 2>/dev/null | awk '{print $1}'); do
-      add_denied_ip "$addr"
+      RELAY_IPS="$RELAY_IPS$addr "
     done
   fi
+  for addr in $(hostname -I 2>/dev/null || true); do
+    case "$RELAY_IPS" in
+      *" $addr "*) ;;
+      *) add_denied_ip "$addr" ;;
+    esac
+  done
   HOST_DENIED_LINES=""
   while IFS= read -r host_ip; do
     [[ -n "$host_ip" ]] && HOST_DENIED_LINES="${HOST_DENIED_LINES}denied-peer-ip=$host_ip"$'\n'
@@ -259,7 +272,7 @@ no-tcp-relay
 no-loopback-peers
 no-multicast-peers
 stale-nonce=600
-user-quota=6
+user-quota=12
 total-quota=1200
 simple-log
 syslog

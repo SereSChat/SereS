@@ -606,4 +606,5 @@ window.SeresLang.en = {
   "splash.connect": "Connecting",
   "splash.keys": "Unlocking your keys",
   "splash.chats": "Decrypting your chats",
+  "twofa.codeNeeded": "This isn't your main device. Enter the 6-digit code from your authenticator app to continue (or do this on your main device).",
 };

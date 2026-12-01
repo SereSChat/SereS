@@ -2244,7 +2244,20 @@ async fn share_history(
         if eligible_in_range > 0 && stored == 0 && shares_by_me == 0 {
             return error("No message keys were shared", StatusCode::BAD_REQUEST);
         }
-        if lowest > target_floor {
+        // Can another member still share what lies before my own start? If
+        // nobody can (always so in a direct chat), the sharing ends here;
+        // otherwise it would stay open for good.
+        let others_earlier = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM chat_members WHERE chat_id=? AND user_id NOT IN (?,?) AND MAX(joined_seq,cleared_seq)<?",
+        )
+        .bind(&chat_id)
+        .bind(&me.id)
+        .bind(&target_id)
+        .bind(lowest)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap_or(0);
+        if lowest > target_floor && others_earlier > 0 {
             if lowest >= reset {
                 return error(
                     "You do not have earlier messages to share",
@@ -2279,7 +2292,12 @@ async fn share_history(
             let completed = sqlx::query(
                 "UPDATE chat_members SET cleared_seq=CASE WHEN cleared_seq<=reset_seq THEN MIN(cleared_seq,?) ELSE cleared_seq END,reset_seq=0,reset_cleared_seq=0 WHERE chat_id=? AND user_id=? AND reset_seq>0",
             )
-            .bind(number(&target, "reset_cleared_seq"))
+            // What nobody could share stays hidden instead of unreadable.
+            .bind(if lowest > target_floor {
+                lowest
+            } else {
+                number(&target, "reset_cleared_seq")
+            })
             .bind(&chat_id)
             .bind(&target_id)
             .execute(&mut *tx)
@@ -2469,7 +2487,8 @@ fn upload_daily_limit_bytes() -> i64 {
     std::env::var("SERES_UPLOAD_DAILY_MB")
         .ok()
         .and_then(|v| v.trim().parse::<i64>().ok())
-        .filter(|v| *v >= 0)
+        // 0 or nonsense: the default, as before (0 doesn't turn uploads off).
+        .filter(|v| *v > 0)
         .unwrap_or(DEFAULT_UPLOAD_DAILY_MB)
         .saturating_mul(1024 * 1024)
 }

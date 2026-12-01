@@ -71,6 +71,13 @@ async fn user_keys(
                    AND pa.state IN ('ringing', 'joined')
                    AND pb.state IN ('ringing', 'joined')
              )
+             -- Someone who wrote in one of my chats and left since: their
+             -- messages still have to be verified and decrypted.
+             OR EXISTS (
+                 SELECT 1 FROM chat_members a
+                 JOIN messages m ON m.chat_id = a.chat_id
+                 WHERE a.user_id = ? AND m.sender_id = u.id
+             )
          )"
     );
     let mut users_query = sqlx::query(&sql);
@@ -78,6 +85,7 @@ async fn user_keys(
         users_query = users_query.bind(id);
     }
     users_query = users_query
+        .bind(&me_id)
         .bind(&me_id)
         .bind(&me_id)
         .bind(&me_id)

@@ -171,6 +171,19 @@ async fn fetch(mut url: Url, limit: usize) -> Result<(Url, String, Vec<u8>), ()>
         if !allowed_preview_url(&url) || url.host_str().is_none() {
             return Err(());
         }
+        // An address written out in the URL never reaches the resolver (and
+        // its check), so it is checked here: on every hop and for the image.
+        let literal = match url.host() {
+            Some(url::Host::Ipv4(ip)) => Some(IpAddr::V4(ip)),
+            Some(url::Host::Ipv6(ip)) => Some(IpAddr::V6(ip)),
+            _ => None,
+        };
+        if let Some(ip) = literal
+            && !is_public(ip)
+            && std::env::var("SERES_LINK_ALLOW_PRIVATE").as_deref() != Ok("1")
+        {
+            return Err(());
+        }
         let mut response = LINK_CLIENT
             .get(url.clone())
             .header("Accept", "text/html,application/xhtml+xml,image/*;q=0.8")
@@ -400,6 +413,23 @@ mod tests {
         assert_eq!(page.meta("description").as_deref(), Some("A page"));
         assert_eq!(page.meta("og:image").as_deref(), Some("/pic.png"));
         assert_eq!(page.title.as_deref(), Some("Fallback & more"));
+    }
+
+    #[tokio::test]
+    async fn refuses_addresses_written_out_in_the_url() {
+        // These never reach the DNS resolver, so fetch() has to refuse them itself.
+        for url in [
+            "http://127.0.0.1/",
+            "http://10.0.0.5/",
+            "http://[::1]/",
+            "http://169.254.169.254/",
+            "http://2130706433/",
+        ] {
+            assert!(
+                fetch(Url::parse(url).unwrap(), 1024).await.is_err(),
+                "{url}"
+            );
+        }
     }
 
     #[test]

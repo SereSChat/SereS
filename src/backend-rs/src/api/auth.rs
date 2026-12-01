@@ -580,7 +580,11 @@ async fn register(
     match result {
         Ok(_) => {}
         Err(sqlx::Error::Database(e))
-            if e.is_unique_violation() || e.message() == "Email already in use" =>
+            if e.is_unique_violation()
+                || matches!(
+                    e.message(),
+                    "Email already in use" | "Username already in use"
+                ) =>
         {
             return api_bad_request("Username already taken or email already in use");
         }

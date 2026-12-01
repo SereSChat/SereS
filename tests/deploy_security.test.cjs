@@ -102,7 +102,10 @@ test('install.sh hardens coturn, NodeSource TLS, /etc/turnserver.conf creation, 
 
   assert.match(script, /--proto\s+'=https'\s+--tlsv1\.2/, 'NodeSource curl must require HTTPS and TLS 1.2');
   assert.match(script, /TURN_MAX_PORT=50160/, 'relay port range must expand to 49160-50160');
-  assert.match(script, /^user-quota=6$/m, 'user-quota must be lowered to 6');
+  // 12: one call uses one TURN user for all its peer connections, each with a UDP and a TCP allocation.
+  assert.match(script, /^user-quota=12$/m, 'user-quota must allow a small group call (12)');
+  assert.match(script, /previous_max_port/, 'an existing install keeps its relay port range');
+  assert.doesNotMatch(script, /add_denied_ip "\$TURN_HOST"/, 'the relay address itself must stay reachable for relay-to-relay calls');
   assert.match(script, /^no-tcp-relay$/m, 'coturn config must enable no-tcp-relay');
   assert.match(script, /^no-loopback-peers$/m, 'coturn config must enable no-loopback-peers');
   assert.match(script, /64:ff9b::-64:ff9b::ffff:ffff/, 'coturn must deny NAT64 64:ff9b::/96');

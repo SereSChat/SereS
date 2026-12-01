@@ -144,6 +144,12 @@ pub async fn connect(path: &Path) -> Result<SqlitePool> {
     sqlx::query("CREATE INDEX IF NOT EXISTS idx_messages_rev ON messages(rev)")
         .execute(&pool)
         .await?;
+    // For "did this person write in one of my chats" (keys of former members).
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_messages_chat_sender ON messages(chat_id, sender_id)",
+    )
+    .execute(&pool)
+    .await?;
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS group_bans (chat_id TEXT NOT NULL, user_id TEXT NOT NULL, banned_at TEXT NOT NULL, PRIMARY KEY(chat_id, user_id))",
     )
