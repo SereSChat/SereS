@@ -14,6 +14,34 @@
     <link rel="stylesheet" href="style.css" />
   </head>
   <body>
+    <!-- Shown from the first paint until the chats are decrypted (index.ts: splashStep). -->
+    <div class="app-splash" id="app-splash" role="status" aria-live="polite">
+      <div class="splash-aurora" aria-hidden="true"></div>
+      <div class="splash-core">
+        <svg class="splash-logo" viewBox="0 0 120 120" aria-hidden="true">
+          <defs>
+            <linearGradient id="splash-grad" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0" stop-color="#7ddc4a" />
+              <stop offset="1" stop-color="#19b8a2" />
+            </linearGradient>
+          </defs>
+          <path class="splash-bubble-track" d="M34 89A42 42 0 1 1 52 97.2L26 106Z" />
+          <path class="splash-bubble" pathLength="1" d="M34 89A42 42 0 1 1 52 97.2L26 106Z" />
+          <circle class="splash-orbit" pathLength="1" cx="60" cy="56" r="50" />
+          <g class="splash-lock">
+            <path class="splash-shackle" d="M50 55v-9a10 10 0 0 1 20 0v9" />
+            <rect class="splash-lock-body" x="44" y="54" width="32" height="25" rx="6" />
+            <circle class="splash-keyhole" cx="60" cy="66.5" r="3.4" />
+          </g>
+        </svg>
+        <div class="splash-word" aria-hidden="true"><span>S</span><span>e</span><span>r</span><span>e</span><span>S</span></div>
+        <ol class="splash-steps">
+          <li data-step="connect" class="active"><span class="splash-mark" aria-hidden="true"></span><span data-i18n="splash.connect">Connecting</span></li>
+          <li data-step="keys"><span class="splash-mark" aria-hidden="true"></span><span data-i18n="splash.keys">Unlocking your keys</span></li>
+          <li data-step="chats"><span class="splash-mark" aria-hidden="true"></span><span data-i18n="splash.chats">Decrypting your chats</span></li>
+        </ol>
+      </div>
+    </div>
     <nav class="app-rail" aria-label="Main navigation">
       <button class="rail-nav active" type="button" data-rail-view="chats" aria-label="Chats"><span class="material-symbols-rounded">chat_bubble</span></button>
       <button class="rail-nav" type="button" data-rail-view="friends" aria-label="Friends"><span class="material-symbols-rounded">group</span></button>

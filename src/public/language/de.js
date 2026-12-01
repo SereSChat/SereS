@@ -603,4 +603,7 @@ window.SeresLang.de = {
   "location.unsupported": "Dieser Browser kann den Standort nicht ermitteln.",
   "location.denied": "Der Standortzugriff ist blockiert. Erlaube ihn für diese Seite in den Browsereinstellungen.",
   "location.failed": "Der Standort konnte nicht ermittelt werden. Versuch es draußen oder mit eingeschaltetem WLAN nochmal.",
+  "splash.connect": "Verbinden",
+  "splash.keys": "Schlüssel entsperren",
+  "splash.chats": "Chats entschlüsseln",
 };

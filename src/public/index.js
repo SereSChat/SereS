@@ -1312,6 +1312,7 @@
         $("chat-input-area").classList.remove("modal-hidden");
         $("chat-info-btn").classList.remove("modal-hidden");
         $("messages").textContent = "";
+        $("messages").appendChild(messageSkeleton());
         const input = $("message-input-field");
         input.value = drafts.get(chatId) || "";
         autoGrow(input);
@@ -1330,10 +1331,16 @@
             mergeMessages(data.messages);
             opened.hasMore = data.has_more;
             await renderMessages({ forceBottom: true });
+            // The messages glide in once, in place of the placeholders.
+            const container = $("messages");
+            container.classList.add("messages-enter");
+            container.addEventListener("animationend", () => container.classList.remove("messages-enter"), { once: true });
             markRead();
             $("message-input-field").focus();
         }
         catch (error) {
+            if (current === opened)
+                $("messages").querySelector(".message-skeleton")?.remove();
             showAlert(errorText(error));
         }
     }
@@ -5416,6 +5423,63 @@
             showAlert(t("app.installIos"));
         }
     }
+    // ------------------------------------------------------- loading animation
+    // The splash is in index.html, so it shows from the first paint. Its three
+    // steps follow what boot() really does; when the chats are there the lock
+    // snaps shut and the splash gives way to the app.
+    const SPLASH_STEPS = ["connect", "keys", "chats"];
+    const splashShownAt = performance.now();
+    let splashGone = false;
+    function splashStep(step) {
+        const splash = document.getElementById("app-splash");
+        if (!splash)
+            return;
+        const at = SPLASH_STEPS.indexOf(step);
+        splash.querySelectorAll(".splash-steps li").forEach((item) => {
+            const index = SPLASH_STEPS.indexOf(item.dataset.step);
+            item.classList.toggle("done", index < at);
+            item.classList.toggle("active", index === at);
+        });
+    }
+    /** Finishes the animation (never shorter than a moment, so it doesn't flicker) and removes the splash. */
+    function hideSplash() {
+        const splash = document.getElementById("app-splash");
+        if (!splash || splashGone)
+            return;
+        splashGone = true;
+        const wait = Math.max(0, 350 - (performance.now() - splashShownAt));
+        window.setTimeout(() => {
+            splash.querySelectorAll(".splash-steps li").forEach((item) => {
+                item.classList.remove("active");
+                item.classList.add("done");
+            });
+            splash.classList.add("splash-done");
+            window.setTimeout(() => {
+                splash.classList.add("splash-hide");
+                window.setTimeout(() => splash.remove(), 450);
+            }, 400);
+        }, wait);
+    }
+    /** Placeholder bubbles while the messages of a chat load and decrypt. */
+    function messageSkeleton() {
+        const box = h("div", { className: "message-skeleton", attrs: { "aria-hidden": "true" } });
+        // Widths in percent; "own" bubbles sit on the right.
+        for (const [own, width, lines] of [
+            [false, 46, 1],
+            [false, 62, 2],
+            [true, 38, 1],
+            [false, 54, 1],
+            [true, 58, 2],
+            [true, 30, 1],
+            [false, 44, 1],
+        ]) {
+            const bubble = h("div", { className: "skeleton-bubble" + (own ? " own" : ""), attrs: { style: `width:${width}%` } });
+            for (let i = 0; i < lines; i++)
+                bubble.appendChild(h("span", { className: "skeleton-line" }));
+            box.appendChild(bubble);
+        }
+        return box;
+    }
     async function boot() {
         const matrixLogin = pendingMatrixLogin || new URLSearchParams(window.location.search).has("loginToken");
         const linkToken = new URLSearchParams(window.location.search).get("link");
@@ -5429,8 +5493,11 @@
         cleanLoginRedirect();
         applyTheme();
         setupApp();
+        // Never leave the splash up for good if something goes wrong.
+        window.setTimeout(hideSplash, 20000);
         try {
             me = (await api("/api/me")).user;
+            splashStep("keys");
         }
         catch {
             clearFileUrls();
@@ -5451,6 +5518,7 @@
             return;
         }
         identity = stored;
+        splashStep("chats");
         SeresCrypto.markE2eeUsed();
         await ensureUserKeys([me.id]).catch(() => { });
         if (!userKeys.has(me.id)) {
@@ -5472,6 +5540,7 @@
         if (!matrixLogin && window.innerWidth <= 768)
             document.querySelector(".sidebar")?.classList.add("open");
         await refreshAll();
+        hideSplash();
         if (recoveredBy === "code") {
             // Point to the backup codes, one of them was just used.
             await openSettings();

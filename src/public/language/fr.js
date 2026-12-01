@@ -603,4 +603,7 @@ window.SeresLang.fr = {
   "location.unsupported": "Ce navigateur ne peut pas déterminer la position.",
   "location.denied": "L'accès à la position est bloqué. Autorise-le pour ce site dans les réglages du navigateur.",
   "location.failed": "La position n'a pas pu être déterminée. Réessaie dehors ou avec le Wi-Fi activé.",
+  "splash.connect": "Connexion",
+  "splash.keys": "Déverrouillage de tes clés",
+  "splash.chats": "Déchiffrement de tes discussions",
 };

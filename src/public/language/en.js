@@ -603,4 +603,7 @@ window.SeresLang.en = {
   "location.unsupported": "This browser can't determine the location.",
   "location.denied": "Location access is blocked. Allow it for this site in the browser settings.",
   "location.failed": "The location couldn't be determined. Try again outside or with Wi-Fi on.",
+  "splash.connect": "Connecting",
+  "splash.keys": "Unlocking your keys",
+  "splash.chats": "Decrypting your chats",
 };
