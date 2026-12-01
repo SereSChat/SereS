@@ -721,9 +721,20 @@ test("#64: encryptPrivateKeys uses seres-identity-v2 binding userId/pubEcdh/pubS
     userId: "user-1",
     pubEcdh: ecdhPub,
     pubSign: signPub,
-  });
+  }, 2);
   const parsedV2 = JSON.parse(encV2);
   assert.equal(parsedV2.v, 2);
+
+  // What gets stored by default stays format 1 until the native apps read
+  // format 2 (their password login only decrypts "seres-identity-v1").
+  const encDefault = await SeresCrypto.encryptPrivateKeys(ecdhPriv, signPriv, wrapKey, {
+    userId: "user-1",
+    pubEcdh: ecdhPub,
+    pubSign: signPub,
+  });
+  assert.equal(JSON.parse(encDefault).v, 1);
+  const okDefault = await SeresCrypto.unlockIdentity("user-1", encDefault, wrapKey, ecdhPub, signPub);
+  assert.equal(okDefault.pubSign, signPub);
 
   // Binding mismatch on userId / pubEcdh / pubSign must reject
   await assert.rejects(() =>

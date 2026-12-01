@@ -82,7 +82,11 @@
     }
     async function logoutMatrix() {
         try {
-            await window.SeresMatrix?.logout?.();
+            // A slow or unreachable homeserver must not hold up the SereS logout.
+            await Promise.race([
+                window.SeresMatrix?.logout?.(),
+                new Promise((resolve) => window.setTimeout(resolve, 4000)),
+            ]);
         }
         catch {
             /* Matrix logout best-effort */
@@ -1414,7 +1418,9 @@
         }
         opened.changedKeys = changed;
         for (const [uid, changedUser] of unacceptedKeyChanges) {
-            if (!opened.changedKeys.some((m) => m.id === uid)) {
+            // Only people who are, or wrote, in this chat: not everyone whose key changed somewhere.
+            const here = (details.members || []).some((m) => m.id === uid) || [...opened.messages.values()].some((m) => m.sender_id === uid);
+            if (here && !opened.changedKeys.some((m) => m.id === uid)) {
                 opened.changedKeys.push({ ...changedUser, role: "" });
             }
         }
@@ -4675,8 +4681,10 @@
         finally {
             clearFileUrls();
             revokeOwnAvatar();
-            await logoutMatrix();
+            // The SereS keys go first: they must be gone even if the tab is closed
+            // while the Matrix homeserver is still answering.
             await SeresCrypto.clearIdentities();
+            await logoutMatrix();
             window.location.href = "login.html";
         }
     }
@@ -5379,7 +5387,9 @@
             const fresh = (await api("/api/me")).user;
             let sealed;
             try {
-                sealed = await SeresCrypto.sealPrivateKeys(fresh.enc_private, keys.wrapKey, found.pub, identity);
+                // The iOS/Android app as new device only opens the earlier format.
+                const forApp = SeresDevices.describe(found.user_agent).browser === "SereS App";
+                sealed = await SeresCrypto.sealPrivateKeys(fresh.enc_private, keys.wrapKey, found.pub, identity, forApp);
             }
             catch {
                 showAlert(t("settings.wrongPassword"));
@@ -5517,9 +5527,11 @@
             splashStep("keys");
         }
         catch {
+            // Not logged in (401) was already handled in api(), Matrix logout
+            // included. Anything else (no network, the server restarting) must not
+            // wipe the Matrix session and its keys: there is no backup of them.
             clearFileUrls();
             revokeOwnAvatar();
-            await logoutMatrix();
             goToLogin();
             return;
         }

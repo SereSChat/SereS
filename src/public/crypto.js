@@ -106,7 +106,12 @@ const SeresCrypto = (() => {
     function identityAad(userId, pubEcdh, pubSign, unbound) {
         return encoder.encode(["seres-identity-v2", unbound ? "unbound" : userId || "", pubEcdh, pubSign].join("|"));
     }
-    async function encryptPrivateKeys(ecdhPkcs8, signPkcs8, wrapKey, context) {
+    // What is stored on the server stays in format 1 for now: the iOS/Android
+    // apps only read that one (their password login would fail on format 2).
+    // Format 2 (bound to the account and its public keys) is read already and
+    // becomes the default once the apps understand it.
+    const STORED_IDENTITY_VERSION = 1;
+    async function encryptPrivateKeys(ecdhPkcs8, signPkcs8, wrapKey, context, version = STORED_IDENTITY_VERSION) {
         const derived = await derivePublicSpki(ecdhPkcs8, signPkcs8);
         if (context?.pubEcdh && context.pubEcdh !== derived.pubEcdh) {
             throw new Error("ECDH private key does not match public key");
@@ -117,6 +122,15 @@ const SeresCrypto = (() => {
         const unbound = !context?.userId;
         const iv = randomBytes(12);
         const plain = encoder.encode(JSON.stringify({ ecdh: toB64(ecdhPkcs8), sign: toB64(signPkcs8) }));
+        if (version === 1) {
+            try {
+                const ct = await subtle.encrypt({ name: "AES-GCM", iv, additionalData: encoder.encode("seres-identity-v1") }, wrapKey, plain);
+                return JSON.stringify({ v: 1, iv: toB64(iv), ct: toB64(ct) });
+            }
+            finally {
+                plain.fill(0);
+            }
+        }
         try {
             const ct = await subtle.encrypt({
                 name: "AES-GCM",
@@ -244,7 +258,10 @@ const SeresCrypto = (() => {
         return encoder.encode(["seres-link-seal-v2", userId, devicePub, epub, ecdhB64, signB64].join("\n"));
     }
     /** Main device: decrypts encPrivate with wrapKey, signs, and seals the account keys for the new device. */
-    async function sealPrivateKeys(encPrivate, wrapKey, devicePub, identity) {
+    async function sealPrivateKeys(encPrivate, wrapKey, devicePub, identity, 
+    // For a new device that is the iOS/Android app: it only opens format 1
+    // (no signature, fixed AAD), compared by the six-digit check code.
+    legacy = false) {
         if (!identity?.userId || !identity?.signPriv) {
             throw new Error("Missing identity for sealing keys");
         }
@@ -260,6 +277,16 @@ const SeresCrypto = (() => {
             const iv = randomBytes(12);
             const ecdhB64 = toB64(raw.ecdh);
             const signB64 = toB64(raw.sign);
+            if (legacy) {
+                const plainV1 = encoder.encode(JSON.stringify({ ecdh: ecdhB64, sign: signB64 }));
+                try {
+                    const ct = await subtle.encrypt({ name: "AES-GCM", iv, additionalData: LINK_INFO }, key, plainV1);
+                    return { epub, iv: toB64(iv), ct: toB64(ct) };
+                }
+                finally {
+                    plainV1.fill(0);
+                }
+            }
             const sigBytes = await subtle.sign({ name: "ECDSA", hash: "SHA-256" }, identity.signPriv, linkSigningInput(identity.userId, devicePub, epub, ecdhB64, signB64));
             const plain = encoder.encode(JSON.stringify({ v: 2, ecdh: ecdhB64, sign: signB64, sig: toB64(sigBytes) }));
             try {
@@ -283,17 +310,36 @@ const SeresCrypto = (() => {
             throw new Error("Missing device public key");
         const signerPub = (typeof devicePubOrOpts === "object" && devicePubOrOpts?.signerPubSign) || pubSign;
         const key = await linkKey(privateKey, sealed.epub);
-        const plain = new Uint8Array(await subtle.decrypt({
-            name: "AES-GCM",
-            iv: fromB64(sealed.iv),
-            additionalData: linkAad(userId, devicePub, sealed.epub),
-        }, key, fromB64(sealed.ct)));
+        let plain;
+        let legacy = false;
+        try {
+            plain = new Uint8Array(await subtle.decrypt({
+                name: "AES-GCM",
+                iv: fromB64(sealed.iv),
+                additionalData: linkAad(userId, devicePub, sealed.epub),
+            }, key, fromB64(sealed.ct)));
+        }
+        catch (error) {
+            // Sealed by the iOS/Android app as main device (format 1: fixed AAD, no
+            // signature). The keys are still checked against the account's public
+            // keys below, and both devices showed the same check code.
+            try {
+                plain = new Uint8Array(await subtle.decrypt({ name: "AES-GCM", iv: fromB64(sealed.iv), additionalData: LINK_INFO }, key, fromB64(sealed.ct)));
+                legacy = true;
+            }
+            catch {
+                throw error;
+            }
+        }
         let keys;
         try {
             keys = JSON.parse(decoder.decode(plain));
         }
         finally {
             plain.fill(0);
+        }
+        if (legacy) {
+            return identityFromRaw(userId, { ecdh: fromB64(keys.ecdh), sign: fromB64(keys.sign) }, pubEcdh, pubSign);
         }
         if (keys.v !== 2 || typeof keys.sig !== "string" || !keys.sig) {
             throw new Error("Missing sealed identity signature");
