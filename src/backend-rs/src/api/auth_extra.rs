@@ -9,7 +9,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use data_encoding::BASE32_NOPAD;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use rand::RngCore;
 use serde_json::{Value, json};
 use sha1::Sha1;
@@ -917,7 +917,7 @@ async fn passkey_register(
         Ok(v) => v,
         Err(_) => return error("The passkey could not be verified", StatusCode::BAD_REQUEST),
     };
-    let id = URL_SAFE_NO_PAD.encode(passkey.cred_id().as_ref());
+    let id = URL_SAFE_NO_PAD.encode(passkey.cred_id().as_slice());
     if id.is_empty() || id.len() > 1024 {
         return error("The passkey could not be verified", StatusCode::BAD_REQUEST);
     }
@@ -1219,7 +1219,7 @@ async fn login_second_factor(
                                         return db_error();
                                     };
                                     passkey_update = Some((
-                                        URL_SAFE_NO_PAD.encode(key.cred_id().as_ref()),
+                                        URL_SAFE_NO_PAD.encode(key.cred_id().as_slice()),
                                         serialized,
                                         i64::from(result.counter()),
                                     ));
