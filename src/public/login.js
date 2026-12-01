@@ -335,6 +335,93 @@
             linking.stop = true;
         linking = null;
     }
+    function isText(value, max = 4096) {
+        return typeof value === "string" && value.length > 0 && value.length <= max;
+    }
+    /** Only plain objects keyed by user id; nothing that could touch prototypes. */
+    function cleanMap(value, check) {
+        const out = Object.create(null);
+        if (!value || typeof value !== "object" || Array.isArray(value))
+            return out;
+        for (const [key, item] of Object.entries(value)) {
+            if (!isText(key, 128) || key === "__proto__" || key === "constructor" || key === "prototype")
+                continue;
+            const clean = check(item);
+            if (clean !== null)
+                out[key] = clean;
+        }
+        return out;
+    }
+    function cleanKeyRecord(item) {
+        const r = item;
+        if (!r || typeof r !== "object" || !isText(r.fp, 256) || !isText(r.pub_ecdh) || !isText(r.pub_sign))
+            return null;
+        return { fp: r.fp, pub_ecdh: r.pub_ecdh, pub_sign: r.pub_sign };
+    }
+    function readLocalJson(key) {
+        try {
+            const parsed = JSON.parse(localStorage.getItem(key) || "{}");
+            return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+        }
+        catch {
+            return {};
+        }
+    }
+    /**
+     * Takes over the main device's trusted contact keys after linking (signed by
+     * the account itself, checked in openLinkTrust). The main device's pins win,
+     * since the user already accepted those key changes there; old keys from both
+     * sides are kept so history from before a key change stays readable.
+     */
+    function importLinkTrust(userId, trust) {
+        const box = trust;
+        if (!box || typeof box !== "object" || box.v !== 1)
+            return;
+        const pins = cleanMap(box.pins, (v) => (isText(v, 256) ? v : null));
+        const verified = cleanMap(box.verified, (v) => (isText(v, 256) ? v : null));
+        const pinKeys = cleanMap(box.pinKeys, cleanKeyRecord);
+        const pinHistory = cleanMap(box.pinHistory, (list) => {
+            if (!Array.isArray(list))
+                return null;
+            const entries = list
+                .slice(0, 64)
+                .map((entry) => {
+                const record = cleanKeyRecord(entry);
+                const until = entry?.until;
+                return record && isText(until, 64) && Number.isFinite(Date.parse(until)) ? { ...record, until } : null;
+            })
+                .filter((entry) => entry !== null);
+            return entries.length ? entries : null;
+        });
+        const store = (kind) => "seres-" + kind + ":" + userId;
+        try {
+            const localHistory = readLocalJson(store("pin-history"));
+            for (const [id, list] of Object.entries(pinHistory)) {
+                const merged = Array.isArray(localHistory[id]) ? localHistory[id] : [];
+                for (const entry of list) {
+                    if (!merged.some((old) => old?.fp === entry.fp))
+                        merged.push(entry);
+                }
+                localHistory[id] = merged;
+            }
+            // Only pin keys that belong to the pin they come with.
+            for (const [id, record] of Object.entries(pinKeys)) {
+                if (pins[id] !== record.fp)
+                    delete pinKeys[id];
+            }
+            for (const [id, fp] of Object.entries(verified)) {
+                if (pins[id] !== fp)
+                    delete verified[id];
+            }
+            localStorage.setItem(store("pins"), JSON.stringify({ ...readLocalJson(store("pins")), ...pins }));
+            localStorage.setItem(store("pin-keys"), JSON.stringify({ ...readLocalJson(store("pin-keys")), ...pinKeys }));
+            localStorage.setItem(store("pin-history"), JSON.stringify(localHistory));
+            localStorage.setItem(store("verified"), JSON.stringify({ ...readLocalJson(store("verified")), ...verified }));
+        }
+        catch {
+            /* storage unavailable: the device still works, only old history may stay locked */
+        }
+    }
     /**
      * This device asks to be linked by the main device: it shows a QR code, a
      * link and a short code, then waits for the account keys sealed for it.
@@ -396,6 +483,9 @@
                     const identity = await SeresCrypto.openSealedIdentity(user.id, keys.privateKey, data.sealed, user.pub_ecdh, user.pub_sign, keys.pub);
                     await SeresCrypto.clearIdentities();
                     await SeresCrypto.saveIdentity(identity);
+                    const trust = await SeresCrypto.openLinkTrust(user.id, keys.privateKey, data.sealed, user.pub_sign, keys.pub);
+                    if (trust)
+                        importLinkTrust(user.id, trust);
                     openChats();
                 }
                 catch {

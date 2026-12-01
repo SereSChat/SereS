@@ -844,6 +844,35 @@ test("#65: sealPrivateKeys signs SeresSealedIdentity + binds userId/devicePub AA
   );
 });
 
+test("link trust store: sealed and signed for this link only, ignored when forged", async () => {
+  const env = loadCryptoEnv();
+  const SeresCrypto = env.window.SeresCrypto;
+  const alice = await makeUserAccount(SeresCrypto, "u-alice", "strongpassword1");
+  const bob = await makeUserAccount(SeresCrypto, "u-bob", "strongpassword2");
+  const linkPair = await SeresCrypto.newLinkKeyPair();
+  const otherPair = await SeresCrypto.newLinkKeyPair();
+  const trust = { v: 1, pins: { "u-carol": "fp-new" }, pinHistory: { "u-carol": [{ fp: "fp-old", pub_ecdh: "a", pub_sign: "b", until: "2026-01-01T00:00:00Z" }] } };
+
+  const sealed = await SeresCrypto.sealPrivateKeys(alice.bundle.enc_private, alice.wrapKey, linkPair.pub, alice.identity, false, trust);
+  assert.deepEqual(Object.keys(sealed).sort(), ["ct", "epub", "iv", "trust"]);
+  // The keys themselves still open as before.
+  const opened = await SeresCrypto.openSealedIdentity("u-alice", linkPair.privateKey, sealed, alice.bundle.pub_ecdh, alice.bundle.pub_sign, linkPair.pub);
+  assert.equal(opened.userId, "u-alice");
+  assert.deepEqual(JSON.parse(JSON.stringify(await SeresCrypto.openLinkTrust("u-alice", linkPair.privateKey, sealed, alice.bundle.pub_sign, linkPair.pub))), trust);
+
+  // Other account, other device or a different signer: refused.
+  assert.equal(await SeresCrypto.openLinkTrust("u-evil", linkPair.privateKey, sealed, alice.bundle.pub_sign, linkPair.pub), null);
+  assert.equal(await SeresCrypto.openLinkTrust("u-alice", linkPair.privateKey, sealed, alice.bundle.pub_sign, otherPair.pub), null);
+  const forged = await SeresCrypto.sealPrivateKeys(alice.bundle.enc_private, alice.wrapKey, linkPair.pub, { ...alice.identity, signPriv: bob.identity.signPriv }, false, trust);
+  assert.equal(await SeresCrypto.openLinkTrust("u-alice", linkPair.privateKey, { ...sealed, trust: forged.trust }, alice.bundle.pub_sign, linkPair.pub), null);
+  assert.equal(await SeresCrypto.openLinkTrust("u-alice", linkPair.privateKey, forged, alice.bundle.pub_sign, linkPair.pub), null);
+
+  // The app format carries no trust store.
+  const legacy = await SeresCrypto.sealPrivateKeys(alice.bundle.enc_private, alice.wrapKey, linkPair.pub, alice.identity, true, trust);
+  assert.deepEqual(Object.keys(legacy).sort(), ["ct", "epub", "iv"]);
+  assert.equal(await SeresCrypto.openLinkTrust("u-alice", linkPair.privateKey, legacy, alice.bundle.pub_sign, linkPair.pub), null);
+});
+
 test("#65: linkDevice aborts and calls /api/link/deny on #k= hash mismatch", async () => {
   const deniedIds = [];
   let askedAboutDevice = false;

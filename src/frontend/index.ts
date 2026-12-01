@@ -5827,7 +5827,18 @@
       try {
         // The iOS/Android app as new device only opens the earlier format.
         const forApp = SeresDevices.describe(found.user_agent).browser === "SereS App";
-        sealed = await SeresCrypto.sealPrivateKeys(fresh.enc_private, keys.wrapKey, found.pub, identity, forApp);
+        // A new browser also gets the trusted contact keys (pins and their
+        // history), so it can read messages from before a contact's key change.
+        const trust = forApp
+          ? undefined
+          : {
+              v: 1,
+              pins: readStore("pins"),
+              pinKeys: readJsonStore<Record<string, PinKeyRecord>>("pin-keys", {}),
+              pinHistory: readJsonStore<Record<string, PinHistoryEntry[]>>("pin-history", {}),
+              verified: readStore("verified"),
+            };
+        sealed = await SeresCrypto.sealPrivateKeys(fresh.enc_private, keys.wrapKey, found.pub, identity, forApp, trust);
       } catch {
         showAlert(t("settings.wrongPassword"));
         return;
