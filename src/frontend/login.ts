@@ -42,7 +42,7 @@
     );
     const body: Record<string, unknown> = { nameomail, auth_hash: authHash };
     if (pre.data.legacy) {
-      if (await SeresCrypto.hasUsedE2ee()) {
+      if (await SeresCrypto.hasUsedE2ee(nameomail)) {
         throw new Error(t("login.legacyBlocked"));
       }
       if (!window.confirm(t("login.legacyConfirm"))) {
@@ -190,6 +190,7 @@
       }
       await SeresCrypto.clearIdentities();
       await SeresCrypto.saveIdentity(identity);
+      await SeresCrypto.markE2eeUsed([resolvedUser.username, resolvedUser.email]);
       openChats(extraParams);
     } finally {
       pendingWrapKey = null;
@@ -434,6 +435,7 @@
           );
           await SeresCrypto.clearIdentities();
           await SeresCrypto.saveIdentity(identity);
+          await SeresCrypto.markE2eeUsed([user.username, user.email]);
           openChats();
         } catch {
           await fetch("/api/logout", { method: "POST", credentials: "include" }).catch(() => {});

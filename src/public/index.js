@@ -5548,7 +5548,7 @@
         }
         identity = stored;
         splashStep("chats");
-        SeresCrypto.markE2eeUsed();
+        void SeresCrypto.markE2eeUsed([me.username, me.email]);
         await ensureUserKeys([me.id]).catch(() => { });
         if (!userKeys.has(me.id)) {
             userKeys.set(me.id, { id: me.id, username: me.username, pub_ecdh: me.pub_ecdh, pub_sign: me.pub_sign });
