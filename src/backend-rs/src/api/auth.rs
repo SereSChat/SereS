@@ -1553,7 +1553,7 @@ mod tests {
         // Complete TOTP 2FA via /api/login/2fa and verify deferred upgrade completes.
         let twofa_token = body["two_factor"]["token"].as_str().unwrap().to_owned();
         let totp_code = {
-            use hmac::{Hmac, Mac};
+            use hmac::{Hmac, KeyInit, Mac};
             let decoded = data_encoding::BASE32_NOPAD
                 .decode(secret.as_bytes())
                 .unwrap();
