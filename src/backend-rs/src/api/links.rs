@@ -418,17 +418,20 @@ mod tests {
     #[tokio::test]
     async fn refuses_addresses_written_out_in_the_url() {
         // These never reach the DNS resolver, so fetch() has to refuse them itself.
-        for url in [
-            "http://127.0.0.1/",
-            "http://10.0.0.5/",
-            "http://[::1]/",
-            "http://169.254.169.254/",
-            "http://2130706433/",
+        for host in [
+            "127.0.0.1",
+            "10.0.0.5",
+            "[::1]",
+            "169.254.169.254",
+            "2130706433",
         ] {
-            assert!(
-                fetch(Url::parse(url).unwrap(), 1024).await.is_err(),
-                "{url}"
-            );
+            for scheme in ["http", "https"] {
+                let url = format!("{scheme}://{host}/");
+                assert!(
+                    fetch(Url::parse(&url).unwrap(), 1024).await.is_err(),
+                    "{url}"
+                );
+            }
         }
     }
 
