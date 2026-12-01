@@ -919,28 +919,41 @@ test('SeresMatrix.logout clears client stores, all seres-matrix:* IndexedDB stor
   } finally { e.close(); }
 });
 
-test('encryption indicators use matrix.isRoomEncrypted instead of room.hasEncryptionStateEvent', () => {
+test('encryption indicators use the crypto API and the state event instead of the deprecated isRoomEncrypted', async () => {
   const e = environment();
   try {
     const roomA = e.rooms.get('!a:example.org');
     const roomB = e.rooms.get('!b:example.org');
     roomA.hasEncryptionStateEvent = () => false;
-    roomB.hasEncryptionStateEvent = () => true;
-    e.matrix.isRoomEncrypted = (roomId) => roomId === '!a:example.org';
+    roomB.hasEncryptionStateEvent = () => false;
+    const checked = [];
+    e.matrix.isRoomEncrypted = () => { throw new Error('deprecated isRoomEncrypted must not be used'); };
+    e.matrix.getCrypto = () => ({ isEncryptionEnabledInRoom: async (roomId) => { checked.push(roomId); return roomId === '!a:example.org'; } });
+    e.api.setActive(true);
 
     e.api.renderRoomList();
-    const buttons = Array.from(e.w.document.querySelectorAll('.matrix-room-button'));
-    const btnA = buttons.find((b) => b.textContent.includes('!a:example.org'));
-    const btnB = buttons.find((b) => b.textContent.includes('!b:example.org'));
-    assert.match(btnA.getAttribute('aria-label') || '', /end-to-end encrypted/i);
-    assert.equal(btnB.getAttribute('aria-label'), null);
+    await tick();
+    const label = (id) => Array.from(e.w.document.querySelectorAll('.matrix-room-button'))
+      .find((b) => b.textContent.includes(id)).getAttribute('aria-label');
+    assert.match(label('!a:example.org') || '', /end-to-end encrypted/i);
+    assert.equal(label('!b:example.org'), null);
+    assert.ok(checked.includes('!a:example.org') && checked.includes('!b:example.org'));
 
     e.api.select('!a:example.org');
     e.api.renderRoom();
     assert.match(e.w.document.querySelector('.matrix-room-subtitle').textContent, /End-to-end encrypted/);
     e.api.select('!b:example.org');
     e.api.renderRoom();
+    await tick();
     assert.match(e.w.document.querySelector('.matrix-room-subtitle').textContent, /Not encrypted/);
+
+    // The m.room.encryption state event alone is enough, and a room stays encrypted afterwards.
+    roomB.hasEncryptionStateEvent = () => true;
+    e.api.renderRoom();
+    assert.match(e.w.document.querySelector('.matrix-room-subtitle').textContent, /End-to-end encrypted/);
+    roomB.hasEncryptionStateEvent = () => false;
+    e.api.renderRoom();
+    assert.match(e.w.document.querySelector('.matrix-room-subtitle').textContent, /End-to-end encrypted/);
   } finally { e.close(); }
 });
 
@@ -948,7 +961,8 @@ test('encrypted rooms mark unencrypted events with a warning and suppress plaint
   const e = environment();
   try {
     const matrix = connectable(e);
-    matrix.isRoomEncrypted = (roomId) => roomId === '!b:example.org';
+    e.rooms.get('!a:example.org').hasEncryptionStateEvent = () => false;
+    e.rooms.get('!b:example.org').hasEncryptionStateEvent = () => true;
     await e.api.connect(account);
 
     const room = e.rooms.get('!b:example.org');
@@ -1013,7 +1027,6 @@ test('SSO loginToken callback waits for SereS boot/auth and deduplicates concurr
       getRoom: () => null,
       getRooms: () => [],
       getUserId: () => '@me:example.org',
-      isRoomEncrypted: () => false,
       stopClient() {},
       removeAllListeners() {},
       initRustCrypto: async () => {},
