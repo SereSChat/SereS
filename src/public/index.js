@@ -5428,7 +5428,7 @@
     // steps follow what boot() really does; when the chats are there the lock
     // snaps shut and the splash gives way to the app.
     const SPLASH_STEPS = ["connect", "keys", "chats"];
-    const splashShownAt = performance.now();
+    const splashShownAt = Date.now();
     let splashGone = false;
     function splashStep(step) {
         const splash = document.getElementById("app-splash");
@@ -5447,7 +5447,7 @@
         if (!splash || splashGone)
             return;
         splashGone = true;
-        const wait = Math.max(0, 350 - (performance.now() - splashShownAt));
+        const wait = Math.max(0, 350 - (Date.now() - splashShownAt));
         window.setTimeout(() => {
             splash.querySelectorAll(".splash-steps li").forEach((item) => {
                 item.classList.remove("active");

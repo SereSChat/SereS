@@ -5873,7 +5873,7 @@
   // snaps shut and the splash gives way to the app.
 
   const SPLASH_STEPS = ["connect", "keys", "chats"] as const;
-  const splashShownAt = performance.now();
+  const splashShownAt = Date.now();
   let splashGone = false;
 
   function splashStep(step: (typeof SPLASH_STEPS)[number]) {
@@ -5892,7 +5892,7 @@
     const splash = document.getElementById("app-splash");
     if (!splash || splashGone) return;
     splashGone = true;
-    const wait = Math.max(0, 350 - (performance.now() - splashShownAt));
+    const wait = Math.max(0, 350 - (Date.now() - splashShownAt));
     window.setTimeout(() => {
       splash.querySelectorAll(".splash-steps li").forEach((item) => {
         item.classList.remove("active");
