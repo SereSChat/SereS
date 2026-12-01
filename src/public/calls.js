@@ -228,6 +228,34 @@ const SeresCalls = (() => {
             // No statistics in this browser.
         }
     }
+    // The TURN login from the server is valid for an hour. In a longer call it
+    // is renewed, so people joining later and reconnects still get a relay.
+    let iceFetchedAt = 0;
+    function refreshIce() {
+        if (!active || Date.now() - iceFetchedAt < 30 * 60 * 1000)
+            return;
+        const current = active;
+        iceFetchedAt = Date.now();
+        deps
+            .api("/api/calls/ice")
+            .then((data) => {
+            if (active !== current || !Array.isArray(data.ice_servers))
+                return;
+            current.ice = data.ice_servers;
+            for (const peer of current.peers.values()) {
+                try {
+                    peer.pc.setConfiguration({ ...peer.pc.getConfiguration(), iceServers: current.ice });
+                }
+                catch {
+                    // This connection keeps its old servers; new ones use the fresh login.
+                }
+            }
+        })
+            .catch(() => {
+            // Tried again in a minute.
+            iceFetchedAt = Date.now() - 29 * 60 * 1000;
+        });
+    }
     /** A connection that dropped for a few seconds is negotiated again (ICE restart). */
     function restartLostConnections() {
         if (!active)
@@ -280,6 +308,18 @@ const SeresCalls = (() => {
         if (!active || signal.call_id !== active.call.id)
             return;
         const current = active;
+        const meId = deps.me().id;
+        const sender = current.call.participants.find((p) => p.id === signal.from);
+        if (!sender || sender.state !== "joined" || signal.from === meId) {
+            console.warn("Ignored a call signal from non-joined participant", signal.from);
+            return;
+        }
+        const validRole = (signal.kind === "offer" && signal.from < meId) ||
+            (signal.kind === "answer" && meId < signal.from);
+        if (!validRole) {
+            console.warn("Ignored a call signal with invalid role", signal.kind, signal.from);
+            return;
+        }
         const key = await signKey(signal.from);
         if (!key) {
             const warnKey = `${signal.call_id}:${signal.from}`;
@@ -290,7 +330,6 @@ const SeresCalls = (() => {
             console.warn("Ignored a call signal from unpinned or key-changed peer", signal.from);
             return;
         }
-        const meId = deps.me().id;
         const valid = await SeresCrypto.verifyCall(key, signal.call_id, signal.from, meId, signal.kind, signal.data.sdp, signal.data.sig);
         if (!valid) {
             console.warn("Ignored a call signal with a wrong signature from", signal.from);
@@ -476,6 +515,7 @@ const SeresCalls = (() => {
     }
     async function enter(call, stream) {
         const ice = (await deps.api("/api/calls/ice")).ice_servers;
+        iceFetchedAt = Date.now();
         if (active)
             stopActive(active.stream !== stream);
         active = {
@@ -488,6 +528,7 @@ const SeresCalls = (() => {
             video: null,
             timer: window.setInterval(() => {
                 restartLostConnections();
+                refreshIce();
                 renderPanel();
             }, 1000),
         };
@@ -502,23 +543,31 @@ const SeresCalls = (() => {
     async function start(chatId) {
         if (active && active.call.chat_id === chatId)
             return;
+        let stream;
         try {
-            const stream = await microphone();
+            stream = await microphone();
             const data = await deps.post(`/api/chats/${encodeURIComponent(chatId)}/call`);
             await enter(data.call, stream);
         }
         catch (error) {
+            if (stream && active?.stream !== stream) {
+                stream.getTracks().forEach((track) => track.stop());
+            }
             deps.showAlert(deps.errorText(error));
         }
     }
     async function answer(call) {
+        let stream;
         try {
-            const stream = await microphone();
+            stream = await microphone();
             const data = await deps.post(`/api/calls/${encodeURIComponent(call.id)}/answer`);
             await enter(data.call, stream);
             deps.openChat(call.chat_id);
         }
         catch (error) {
+            if (stream && active?.stream !== stream) {
+                stream.getTracks().forEach((track) => track.stop());
+            }
             deps.showAlert(deps.errorText(error));
         }
     }

@@ -40,6 +40,9 @@ window.SeresLang.en = {
   "login.registerFailed": "An error occurred during registration.",
   "login.created": "Account created, logging in...",
   "login.reloginKeys": "Please log in again on this device.",
+  "login.legacyBlocked": "Legacy plaintext login is blocked because end-to-end encryption has already been used on this browser.",
+  "login.legacyConfirm": "This legacy account does not have end-to-end encryption keys yet. Upgrading will send your password once to migrate your account. Continue?",
+  "login.legacyCancelled": "Legacy login upgrade cancelled.",
 
   "app.addFriend": "Add Friend",
   "app.welcome": "Welcome",
@@ -508,6 +511,7 @@ window.SeresLang.en = {
   "link.checkCompare": "Check code: {code} – only allow it if the new device shows the same code.",
   "link.needPassword": "Enter your password to link this device. It isn't stored on this device.",
   "link.done": "The device is linked.",
+  "link.keyMismatch": "The device's linking key does not match the scanned link. Linking was aborted and denied.",
   "call.reconnecting": "reconnecting…",
   "call.routeRelay": "via relay",
   "call.routeTcp": "via relay (TCP), may lag",
@@ -599,6 +603,8 @@ window.SeresLang.en = {
   "location.unsupported": "This browser can't determine the location.",
   "location.denied": "Location access is blocked. Allow it for this site in the browser settings.",
   "location.failed": "The location couldn't be determined. Try again outside or with Wi-Fi on.",
-  "link.keyMismatch": "The device in this link doesn't match its QR code. It was not linked; start again on the new device.",
-  "msg.untrustedKey": "⚠️ Sent with a new key of this person. Compare and accept the new security code in the chat info to read it.",
+  "splash.connect": "Connecting",
+  "splash.keys": "Unlocking your keys",
+  "splash.chats": "Decrypting your chats",
+  "twofa.codeNeeded": "This isn't your main device. Enter the 6-digit code from your authenticator app to continue (or do this on your main device).",
 };
