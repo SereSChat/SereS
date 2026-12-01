@@ -2,18 +2,18 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const { resolve } = require('node:path');
-const ts = require('typescript');
+const esbuild = require('esbuild');
 const { JSDOM } = require('jsdom');
 const { EventEmitter } = require('node:events');
 const source = readFileSync(resolve(__dirname, '../frontend/matrix.ts'), 'utf8').replace(/^import .*;\r?\n/gm, '');
-const compiled = ts.transpileModule(source + `
+const compiled = esbuild.transformSync(source + `
 window.testApi = { renderRoom, renderRoomList, saveSession, savedSession, cryptoStoreName, matrixServerName, showCall, stop, activate, connect, openMatrixRtc, joinRoomPrompt, joinRoomTarget, parseRoomTarget, handleRoomUpdate, createRoom, inviteToRoom, addJitsi, showJitsi,
   setClient(value) { client = value; },
   select(room, thread = '') { selectedRoomId = room; threadRootId = thread; },
   space(id) { selectedSpaceId = id; },
   markThreadRead, setActive(value) { active = value; },
   drafts, mediaNodes,
-};`, { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.None } }).outputText;
+};`, { loader: 'ts', target: 'es2020' }).code;
 function environment() {
   const dom = new JSDOM('<div class="sidebar"></div><div id="matrix-list"></div><div id="matrix-app-root"></div>', { url: 'https://seres.example/index.html', runScripts: 'outside-only' });
   const w = dom.window;
@@ -583,7 +583,7 @@ function redesignedPage() {
   const dom = new JSDOM(html, { url: 'https://seres.example/index.html', runScripts: 'outside-only' });
   const activations = [];
   dom.window.SeresMatrix = { activate: () => activations.push('activate'), deactivate: () => activations.push('deactivate') };
-  dom.window.eval(ts.transpileModule(script, { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText);
+  dom.window.eval(esbuild.transformSync(script, { loader: 'ts', target: 'es2020' }).code);
   return { dom, w: dom.window, activations };
 }
 

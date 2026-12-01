@@ -20,6 +20,12 @@ updates:
       interval: weekly
       day: monday
     open-pull-requests-limit: 3
+    ignore:
+      # matrix-js-sdk 45.x pins @matrix-org/matrix-sdk-crypto-wasm to exact 18.9.2;
+      # upgrading to 19.x bundles two mismatched JS bindings against one .wasm binary.
+      - dependency-name: "@matrix-org/matrix-sdk-crypto-wasm"
+        versions:
+          - ">= 19.0.0"
     groups:
       minor-and-patch:
         patterns:
