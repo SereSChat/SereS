@@ -584,7 +584,7 @@ window.SeresLang.fr = {
   "approval.useQr": "Ou scanne plutôt un QR code avec ton appareil principal",
   "link.codeLabel": "Code à saisir sur l'appareil principal (si tu ne scannes pas) :",
   "link.checkLabel": "Numéro de contrôle – après le scan, ton appareil principal affiche le même numéro :",
-  "link.checkHint": "Autorise-le seulement si les deux numéros sont identiques.",
+  "link.checkHint": "Autorise-le seulement si les deux numéros sont identiques. L'app SereS n'affiche que les 6 premiers chiffres.",
   "attach.file": "Fichier, photo ou vidéo",
   "location.title": "Position",
   "location.live": "Position en direct",

@@ -5,7 +5,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Changelog</title>
-    <link rel="stylesheet" href="changelog.css?v=20261205" />
+    <link rel="stylesheet" href="changelog.css?v=20261205.2" />
     <link rel="icon" type="image/png" href="assets/favicon.png" />
   </head>
   <body>
@@ -59,9 +59,28 @@
         <div class="version-block">
           <div class="version-dot beta"></div>
           <div class="version-meta">
+            <h2 class="version-number">v1.6.1-beta</h2>
+            <span class="version-date">05.12.2026</span>
+            <span class="badge-beta">Latest Beta</span>
+          </div>
+          <div class="version-card">
+            <div class="change-section">
+              <div class="section-title title-fixed">Fixes</div>
+              <ul class="change-list">
+                <li>Security: many checks on the server and in the browser made stricter (encryption keys, device linking, history sharing, calls, groups, disappearing messages, Matrix sign-out, server setup and backups)</li>
+                <li>Linking two browsers with the short code now shows a 12-digit check number (the SereS app shows the first 6)</li>
+                <li>Reactions, votes and live location updates are recognised by their encrypted content, so the server can no longer hide a real message or show a reaction as one</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+
+        <div class="version-block">
+          <div class="version-dot beta"></div>
+          <div class="version-meta">
             <h2 class="version-number">v1.6.0-beta</h2>
             <span class="version-date">13.11.2026</span>
-            <span class="badge-beta">Latest Beta</span>
+            <span class="badge-beta">Beta</span>
           </div>
           <div class="version-card">
             <div class="change-section">
@@ -550,6 +569,6 @@
       </div>
     </div>
 
-    <script src="changelog.js?v=20261205"></script>
+    <script src="changelog.js?v=20261205.2"></script>
   </body>
 </html>

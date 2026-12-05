@@ -584,7 +584,7 @@ window.SeresLang.en = {
   "approval.useQr": "Or scan a QR code with your main device instead",
   "link.codeLabel": "Code to type in on the main device (if you don't scan):",
   "link.checkLabel": "Check number – after scanning, your main device shows the same number:",
-  "link.checkHint": "Allow it there only if both numbers match.",
+  "link.checkHint": "Allow it there only if both numbers match. The SereS app shows only the first 6 digits.",
   "attach.file": "File, photo or video",
   "location.title": "Location",
   "location.live": "Live location",
