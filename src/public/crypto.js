@@ -262,11 +262,19 @@ const SeresCrypto = (() => {
     function linkSigningInput(userId, devicePub, epub, ecdhB64, signB64) {
         return encoder.encode(["seres-link-seal-v2", userId, devicePub, epub, ecdhB64, signB64].join("\n"));
     }
+    function linkTrustAad(userId, devicePub, epub) {
+        return encoder.encode(["seres-link-trust-v1", userId, devicePub, epub].join("|"));
+    }
+    function linkTrustSigningInput(userId, devicePub, epub, data) {
+        return encoder.encode(["seres-link-trust-v1", userId, devicePub, epub, data].join("\n"));
+    }
     /** Main device: decrypts encPrivate with wrapKey, signs, and seals the account keys for the new device. */
     async function sealPrivateKeys(encPrivate, wrapKey, devicePub, identity, 
     // For a new device that is the iOS/Android app: it only opens format 1
     // (no signature, fixed AAD), compared by the six-digit check code.
-    legacy = false) {
+    legacy = false, 
+    // Web to web only: the contact trust store, signed and sealed alongside.
+    trust) {
         if (!identity?.userId || !identity?.signPriv) {
             throw new Error("Missing identity for sealing keys");
         }
@@ -294,13 +302,22 @@ const SeresCrypto = (() => {
             }
             const sigBytes = await subtle.sign({ name: "ECDSA", hash: "SHA-256" }, identity.signPriv, linkSigningInput(identity.userId, devicePub, epub, ecdhB64, signB64));
             const plain = encoder.encode(JSON.stringify({ v: 2, ecdh: ecdhB64, sign: signB64, sig: toB64(sigBytes) }));
+            let sealed;
             try {
                 const ct = await subtle.encrypt({ name: "AES-GCM", iv, additionalData: linkAad(identity.userId, devicePub, epub) }, key, plain);
-                return { epub, iv: toB64(iv), ct: toB64(ct) };
+                sealed = { epub, iv: toB64(iv), ct: toB64(ct) };
             }
             finally {
                 plain.fill(0);
             }
+            if (trust !== undefined) {
+                const data = JSON.stringify(trust);
+                const trustSig = await subtle.sign({ name: "ECDSA", hash: "SHA-256" }, identity.signPriv, linkTrustSigningInput(identity.userId, devicePub, epub, data));
+                const trustIv = randomBytes(12);
+                const trustCt = await subtle.encrypt({ name: "AES-GCM", iv: trustIv, additionalData: linkTrustAad(identity.userId, devicePub, epub) }, key, encoder.encode(JSON.stringify({ v: 1, data, sig: toB64(trustSig) })));
+                sealed.trust = { iv: toB64(trustIv), ct: toB64(trustCt) };
+            }
+            return sealed;
         }
         finally {
             raw.ecdh.fill(0);
@@ -353,6 +370,32 @@ const SeresCrypto = (() => {
         if (!verified)
             throw new Error("Invalid sealed identity signature");
         return identityFromRaw(userId, { ecdh: fromB64(keys.ecdh), sign: fromB64(keys.sign) }, pubEcdh, pubSign);
+    }
+    /**
+     * New device: opens the contact trust store the main device sealed next to
+     * the keys. Only accepted when signed by the account's own signing key for
+     * exactly this link, so the server can neither forge nor replay it.
+     * Returns null when there is none or it does not check out.
+     */
+    async function openLinkTrust(userId, privateKey, sealed, signerPubSign, devicePub) {
+        const trust = sealed?.trust;
+        if (!trust || typeof trust.iv !== "string" || typeof trust.ct !== "string")
+            return null;
+        const pub = devicePub ?? linkPubByPriv.get(privateKey);
+        if (!pub || !signerPubSign)
+            return null;
+        try {
+            const key = await linkKey(privateKey, sealed.epub);
+            const plain = await subtle.decrypt({ name: "AES-GCM", iv: fromB64(trust.iv), additionalData: linkTrustAad(userId, pub, sealed.epub) }, key, fromB64(trust.ct));
+            const box = JSON.parse(decoder.decode(plain));
+            if (box?.v !== 1 || typeof box.data !== "string" || typeof box.sig !== "string")
+                return null;
+            const ok = await subtle.verify({ name: "ECDSA", hash: "SHA-256" }, await importSignPublic(signerPubSign), fromB64(box.sig), linkTrustSigningInput(userId, pub, sealed.epub, box.data));
+            return ok ? JSON.parse(box.data) : null;
+        }
+        catch {
+            return null;
+        }
     }
     async function rewrapPrivateKeys(encPrivate, oldWrapKey, newWrapKey, context) {
         const raw = await decryptPrivateKeys(encPrivate, oldWrapKey, context);
@@ -759,6 +802,7 @@ const SeresCrypto = (() => {
         linkCheckCode,
         sealPrivateKeys,
         openSealedIdentity,
+        openLinkTrust,
         rewrapPrivateKeys,
         saveIdentity,
         loadIdentity,

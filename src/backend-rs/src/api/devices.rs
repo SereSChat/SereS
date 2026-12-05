@@ -30,6 +30,8 @@ use std::net::SocketAddr;
 pub(crate) const PENDING_SECONDS: i64 = 15 * 60;
 /// A QR code / link / code can be used this long.
 const LINK_SECONDS: i64 = 10 * 60;
+/// Base64 length of the sealed contact trust store (stays under the 2 MB body limit).
+const MAX_LINK_TRUST_CT: usize = 1_500_000;
 const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
 pub fn router() -> Router<AppState> {
@@ -600,11 +602,26 @@ async fn link_approve(
         .and_then(Value::as_str)
         .filter(|v| !v.is_empty() && v.len() <= 8000)
         .ok_or_else(bad)?;
-    let sanitized_sealed = json!({
+    let mut sanitized_sealed = json!({
         "epub": epub,
         "iv": iv,
         "ct": ct,
     });
+    // Optional (web to web): the main device's contact trust store, sealed and
+    // signed for the new device. The server only passes it on.
+    if let Some(trust) = sealed.get("trust").filter(|v| !v.is_null()) {
+        let trust_iv = trust
+            .get("iv")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty() && v.len() <= 40)
+            .ok_or_else(bad)?;
+        let trust_ct = trust
+            .get("ct")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty() && v.len() <= MAX_LINK_TRUST_CT)
+            .ok_or_else(bad)?;
+        sanitized_sealed["trust"] = json!({"iv": trust_iv, "ct": trust_ct});
+    }
     let done = sqlx::query(
         "UPDATE device_links SET state='approved', user_id=?, sealed=? WHERE token_hash=? AND state='waiting' AND expires_at>?",
     )
@@ -850,6 +867,83 @@ mod tests {
         assert_eq!(
             parsed,
             json!({"epub": "epub-val", "iv": "iv-val", "ct": "ct-val"})
+        );
+    }
+
+    #[tokio::test]
+    async fn approve_passes_on_sealed_trust_store_and_rejects_bad_one() {
+        let (_fix, state) = Fixture::new().await;
+        sqlx::query("INSERT INTO users(id,username,enc_private) VALUES('u1','alice','enc')")
+            .execute(&state.db)
+            .await
+            .unwrap();
+        let main_tok = "main-trust-session";
+        sqlx::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,'u1','2999-01-01T00:00:00Z',?,1)")
+            .bind(hash_token(main_tok))
+            .bind(now_iso())
+            .execute(&state.db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE users SET main_session=? WHERE id='u1'")
+            .bind(hash_token(main_tok))
+            .execute(&state.db)
+            .await
+            .unwrap();
+        for id in ["dl-trust-ok", "dl-trust-bad"] {
+            sqlx::query("INSERT INTO device_links(token_hash,code,pub,created_at,expires_at,state) VALUES(?,?,'pub',?,'2999-01-01T00:00:00Z','waiting')")
+                .bind(id)
+                .bind(id.to_uppercase())
+                .bind(now_iso())
+                .execute(&state.db)
+                .await
+                .unwrap();
+        }
+        let headers = || {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::COOKIE,
+                format!("sessioncookie={main_tok}").parse().unwrap(),
+            );
+            headers
+        };
+        let resp = link_approve(
+            State(state.clone()),
+            headers(),
+            Json(json!({
+                "id": "dl-trust-ok",
+                "sealed": {
+                    "epub": "e", "iv": "i", "ct": "c",
+                    "trust": {"iv": "ti", "ct": "tc", "extra": "stripped"}
+                }
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let raw: String =
+            sqlx::query_scalar("SELECT sealed FROM device_links WHERE token_hash='dl-trust-ok'")
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            parsed,
+            json!({"epub": "e", "iv": "i", "ct": "c", "trust": {"iv": "ti", "ct": "tc"}})
+        );
+
+        let err = link_approve(
+            State(state.clone()),
+            headers(),
+            Json(json!({
+                "id": "dl-trust-bad",
+                "sealed": {"epub": "e", "iv": "i", "ct": "c", "trust": {"iv": "ti"}}
+            })),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            axum::response::IntoResponse::into_response(err).status(),
+            StatusCode::BAD_REQUEST
         );
     }
 
