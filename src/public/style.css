@@ -5368,3 +5368,38 @@ body.bright-body .skeleton-bubble::after {
     transform: none;
   }
 }
+
+/* Hover tooltips for icon buttons (tooltip.js). */
+.seres-tooltip {
+  position: fixed;
+  z-index: 10000;
+  left: 0;
+  top: 0;
+  max-width: 260px;
+  padding: 5px 9px;
+  border: 1px solid var(--ui-border, #303838);
+  border-radius: 7px;
+  background: var(--ui-raised-surface, #252c2d);
+  color: var(--ui-text, #e2e6e5);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(2px);
+  transition: opacity 0.12s ease, transform 0.12s ease;
+}
+.seres-tooltip.visible {
+  opacity: 1;
+  transform: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .seres-tooltip { transition: none; }
+}
+@media (hover: none) {
+  .seres-tooltip { display: none; }
+}
