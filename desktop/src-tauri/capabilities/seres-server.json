@@ -2,13 +2,21 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "seres-server",
   "description": "The SereS website may only show notifications. Other websites get no access at all.",
-  "windows": ["main"],
+  "windows": [
+    "main"
+  ],
   "remote": {
-    "urls": ["https://seres-chat.com", "https://seres-chat.com/*", "https://*.seres-chat.com", "https://*.seres-chat.com/*"]
+    "urls": [
+      "https://seres-chat.com",
+      "https://seres-chat.com/*",
+      "https://*.seres-chat.com",
+      "https://*.seres-chat.com/*"
+    ]
   },
   "permissions": [
     "notification:allow-is-permission-granted",
     "notification:allow-request-permission",
-    "notification:allow-notify"
+    "notification:allow-notify",
+    "allow-store-notify"
   ]
 }

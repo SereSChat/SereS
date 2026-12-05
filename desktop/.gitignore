@@ -3,3 +3,4 @@ src-tauri/target/
 src-tauri/gen/
 !package.json
 !package-lock.json
+msix-out/

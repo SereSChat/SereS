@@ -28,6 +28,7 @@ use tauri_plugin_opener::OpenerExt;
 use update::Updates;
 use url::Url;
 
+mod store;
 mod update;
 
 const DEFAULT_SERVER: &str = "https://seres-chat.com";
@@ -103,7 +104,8 @@ fn allow_server<R: Runtime>(app: &AppHandle<R>, server: &str) {
         .remote(server.to_string())
         .permission("notification:allow-is-permission-granted")
         .permission("notification:allow-request-permission")
-        .permission("notification:allow-notify");
+        .permission("notification:allow-notify")
+        .permission("allow-store-notify");
     if let Err(error) = app.add_capability(capability) {
         eprintln!("capability: {error}");
     }
@@ -241,6 +243,11 @@ fn create_main_window<R: Runtime>(
         .visible(false)
         .background_color(tauri::window::Color(0x11, 0x1b, 0x21, 0xff))
         .initialization_script(INIT_SCRIPT)
+        .initialization_script(if cfg!(feature = "store") {
+            store::NOTIFICATION_SCRIPT
+        } else {
+            ""
+        })
         // While an update is required, only the app's own pages may open.
         .on_navigation(move |url| !guard.state::<Updates>().is_required() || is_local(url))
         // Links with target="_blank" (chat links, maps, …) open in the normal browser.
@@ -281,9 +288,11 @@ fn create_main_window<R: Runtime>(
 fn build_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     use tauri_plugin_autostart::ManagerExt;
 
+    // Store build: Windows manages autostart for Store apps (Settings → Apps → Startup).
+    let autostart_menu = !cfg!(feature = "store");
     let open = MenuItem::with_id(app, "open", "SereS öffnen", true, None::<&str>)?;
     let reload = MenuItem::with_id(app, "reload", "Neu laden", true, None::<&str>)?;
-    let autostart_on = app.autolaunch().is_enabled().unwrap_or(false);
+    let autostart_on = autostart_menu && app.autolaunch().is_enabled().unwrap_or(false);
     let autostart = CheckMenuItem::with_id(
         app,
         "autostart",
@@ -296,18 +305,11 @@ fn build_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let quit = MenuItem::with_id(app, "quit", "Beenden", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let separator2 = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(
-        app,
-        &[
-            &open,
-            &reload,
-            &separator,
-            &autostart,
-            &server,
-            &separator2,
-            &quit,
-        ],
-    )?;
+    let menu = Menu::with_items(app, &[&open, &reload, &separator])?;
+    if autostart_menu {
+        menu.append(&autostart)?;
+    }
+    menu.append_items(&[&server, &separator2, &quit])?;
 
     let autostart_item = autostart.clone();
     TrayIconBuilder::with_id("tray")
@@ -366,7 +368,12 @@ fn build_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
 pub fn run() {
     use tauri_plugin_window_state::StateFlags;
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // Turns the website's `new Notification(...)` into Windows notifications.
+    // (The Store build does that itself, see store.rs.)
+    #[cfg(not(feature = "store"))]
+    let builder = builder.plugin(tauri_plugin_notification::init());
+    builder
         // Must come first: a second start only brings the open window to the front.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main(app)
@@ -380,15 +387,14 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec![HIDDEN_ARG]),
         ))
-        // Turns the website's `new Notification(...)` into Windows notifications.
-        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             get_server,
             set_server,
             update::update_info,
             update::update_progress,
-            update::install_update
+            update::install_update,
+            store::store_notify
         ])
         .setup(|app| {
             let start_hidden = std::env::args().any(|arg| arg == HIDDEN_ARG);

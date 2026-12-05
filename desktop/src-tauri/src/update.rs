@@ -11,6 +11,10 @@
 //! local update page until the new installer is downloaded and installed.
 //! The installer is only started if its SHA-256 matches the value from the
 //! server (fetched over https, the same server the app trusts for everything else).
+//! The Microsoft Store build (`--features store`) gets its updates from the
+//! Store: it uses `msstore.version` (if set, because the Store review can take
+//! a few days) and sends the user to `msstore.url` instead of downloading.
+//!
 //! A server without this file (for example a self-hosted one) never locks the app.
 
 use std::{
@@ -41,6 +45,49 @@ pub struct Release {
     pub notes: Option<String>,
     #[serde(default)]
     pub windows: Option<Download>,
+    #[serde(default)]
+    pub msstore: Option<StoreRelease>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct StoreRelease {
+    /// The version available in the Store; falls back to `version`.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// For example `ms-windows-store://pdp/?productid=9N…`.
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+/// Opens the Store's update page when no product link is set.
+const STORE_FALLBACK: &str = "ms-windows-store://downloadsandupdates";
+
+impl Release {
+    /// The version this build must have.
+    pub fn wanted(&self, store: bool) -> &str {
+        let store_version = self
+            .msstore
+            .as_ref()
+            .and_then(|s| s.version.as_deref())
+            .filter(|v| !v.trim().is_empty());
+        match store_version {
+            Some(version) if store => version.trim(),
+            _ => self.version.trim(),
+        }
+    }
+
+    pub fn store_link(&self) -> Result<Url, String> {
+        let link = self
+            .msstore
+            .as_ref()
+            .and_then(|s| s.url.as_deref())
+            .unwrap_or(STORE_FALLBACK);
+        let url = Url::parse(link).map_err(|_| "Ungültiger Store-Link".to_string())?;
+        if url.scheme() != "ms-windows-store" && !link.starts_with("https://apps.microsoft.com/") {
+            return Err("Ungültiger Store-Link".into());
+        }
+        Ok(url)
+    }
 }
 
 /// What the app knows about updates; shared with the update page.
@@ -82,12 +129,12 @@ pub async fn check(server: &str, current: &str) -> Result<Option<Release>, Strin
     let response = response.error_for_status().map_err(|e| e.to_string())?;
     let body = response.bytes().await.map_err(|e| e.to_string())?;
     let release: Release = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
-    Ok(needs_update(current, &release).then_some(release))
+    Ok(needs_update(current, &release, cfg!(feature = "store")).then_some(release))
 }
 
 /// Exactly the server's version is allowed, nothing older and nothing newer.
-pub fn needs_update(current: &str, release: &Release) -> bool {
-    let wanted = release.version.trim();
+pub fn needs_update(current: &str, release: &Release, store: bool) -> bool {
+    let wanted = release.wanted(store);
     !wanted.is_empty() && wanted != current.trim()
 }
 
@@ -125,6 +172,8 @@ pub fn validate(download: &Download) -> Result<Url, String> {
 #[derive(Serialize)]
 pub struct UpdateInfo {
     current: String,
+    /// Store build: the update comes from the Microsoft Store.
+    store: bool,
     release: Option<Release>,
 }
 
@@ -132,6 +181,7 @@ pub struct UpdateInfo {
 pub fn update_info(app: AppHandle, updates: State<'_, Updates>) -> UpdateInfo {
     UpdateInfo {
         current: app.package_info().version.to_string(),
+        store: cfg!(feature = "store"),
         release: updates.required.lock().ok().and_then(|r| r.clone()),
     }
 }
@@ -161,6 +211,14 @@ pub async fn install_update(app: AppHandle) -> Result<(), String> {
         .map_err(|e| e.to_string())?
         .clone()
         .ok_or("Kein Update nötig")?;
+    if cfg!(feature = "store") {
+        use tauri_plugin_opener::OpenerExt;
+        let link = release.store_link()?;
+        return app
+            .opener()
+            .open_url(link.as_str(), None::<&str>)
+            .map_err(|e| e.to_string());
+    }
     let download = release
         .windows
         .clone()
@@ -254,15 +312,35 @@ mod tests {
             version: version.into(),
             notes: None,
             windows: None,
+            msstore: None,
         }
     }
 
     #[test]
     fn only_the_exact_version_is_allowed() {
-        assert!(!needs_update("1.6.0", &release("1.6.0")));
-        assert!(needs_update("1.6.0", &release("1.6.1")));
-        assert!(needs_update("1.6.1", &release("1.6.0")));
-        assert!(!needs_update("1.6.0", &release("")));
+        assert!(!needs_update("1.6.0", &release("1.6.0"), false));
+        assert!(needs_update("1.6.0", &release("1.6.1"), false));
+        assert!(needs_update("1.6.1", &release("1.6.0"), false));
+        assert!(!needs_update("1.6.0", &release(""), false));
+    }
+
+    #[test]
+    fn store_build_follows_the_store_version() {
+        let mut r = release("1.7.0");
+        // No Store entry yet: the Store build follows the normal version.
+        assert!(needs_update("1.6.0", &r, true));
+        r.msstore = Some(StoreRelease {
+            version: Some("1.6.0".into()),
+            url: None,
+        });
+        assert!(!needs_update("1.6.0", &r, true));
+        assert!(needs_update("1.6.0", &r, false));
+        assert_eq!(r.store_link().unwrap().as_str(), STORE_FALLBACK);
+        r.msstore = Some(StoreRelease {
+            version: None,
+            url: Some("https://evil.example/x".into()),
+        });
+        assert!(r.store_link().is_err());
     }
 
     #[test]

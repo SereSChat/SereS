@@ -42,6 +42,34 @@ Releasing a new version:
 4. Merge that PR and update the server (`git pull && docker compose build && docker compose up -d`).
    From then on every Windows app must update.
 
+## Microsoft Store
+
+The CI job "Microsoft-Store-Paket (MSIX)" builds the Store version (`--features store`) and uploads
+`SereS_<version>.0_x64.msix` as the `SereS-Store` artifact. Upload that file in Partner Center.
+The Store signs it, so no own certificate is needed.
+
+Before the first upload, copy the values from Partner Center → Product management → Product
+identity into repository variables (Settings → Secrets and variables → Actions → Variables):
+
+| Variable | Partner Center field | Example |
+| --- | --- | --- |
+| `MSSTORE_IDENTITY_NAME` | Package/Identity/Name | `12345SereS.SereS` |
+| `MSSTORE_PUBLISHER` | Package/Identity/Publisher | `CN=1A2B3C4D-…` |
+| `MSSTORE_PUBLISHER_NAME` | Package/Properties/PublisherDisplayName | `SereS` |
+
+Then run the workflow again ("Run workflow"). Without them the package uses placeholders and the
+Store rejects it.
+
+Differences of the Store version:
+
+- Updates come from the Store. The version lock stays: it uses `msstore.version` from
+  `version.json` and sends the user to `msstore.url` (product link
+  `ms-windows-store://pdp/?productid=<Store ID>`, otherwise the Store's update page). Raise
+  `msstore.version` only once the Store has approved the new version, so nobody is locked out
+  while the review runs.
+- Notifications are shown with the package identity (`src-tauri/src/store.rs`).
+- No "Mit Windows starten" in the tray: Windows manages autostart for Store apps.
+
 ## Security
 
 Only the SereS server may use a native feature, and only notifications

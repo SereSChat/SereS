@@ -31,6 +31,22 @@
       status.textContent = "SereS ist aktuell.";
       return;
     }
+    if (info.store) {
+      // Microsoft Store build: the Store installs the update.
+      const wanted = (info.release.msstore && info.release.msstore.version) || info.release.version;
+      text.textContent =
+        "Version " + wanted + " ist im Microsoft Store verfügbar (du hast " + info.current + "). " +
+        "Bitte aktualisiere SereS im Store. Danach startet die App wieder normal.";
+      status.textContent = "";
+      retry.textContent = "Microsoft Store öffnen";
+      retry.hidden = false;
+      try {
+        await invoke("install_update");
+      } catch (message) {
+        error.textContent = String(message);
+      }
+      return;
+    }
     text.textContent =
       "Version " + info.release.version + " ist da (du hast " + info.current + "). " +
       "Die App kann erst wieder benutzt werden, wenn sie aktualisiert ist.";
