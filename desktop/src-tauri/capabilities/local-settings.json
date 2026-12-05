@@ -1,7 +1,13 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "local-settings",
-  "description": "The app's own settings page (choose the server).",
+  "description": "The app's own pages: choose the server, install a required update.",
   "windows": ["main"],
-  "permissions": ["allow-get-server", "allow-set-server"]
+  "permissions": [
+    "allow-get-server",
+    "allow-set-server",
+    "allow-update-info",
+    "allow-update-progress",
+    "allow-install-update"
+  ]
 }

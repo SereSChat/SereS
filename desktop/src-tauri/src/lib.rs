@@ -25,7 +25,10 @@ use tauri::{
     AppHandle, Manager, Runtime, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_opener::OpenerExt;
+use update::Updates;
 use url::Url;
+
+mod update;
 
 const DEFAULT_SERVER: &str = "https://seres-chat.com";
 const MAIN: &str = "main";
@@ -37,6 +40,8 @@ const HIDDEN_ARG: &str = "--hidden";
 const LOCAL_PAGE: &str = concat!("http", "://tauri.localhost/");
 #[cfg(not(windows))]
 const LOCAL_PAGE: &str = "tauri://localhost/";
+/// How often a running app asks the server whether it must update.
+const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(10 * 60);
 
 /// Lets the website know it runs inside the desktop app (e.g. to hide "download app").
 const INIT_SCRIPT: &str = "Object.defineProperty(window, '__SERES_DESKTOP__', { value: true });";
@@ -123,11 +128,76 @@ fn set_server(app: AppHandle, server: String) -> Result<String, String> {
     }
     fs::write(&file, &server).map_err(|e| e.to_string())?;
     allow_server(&app, &server);
-    if let Some(window) = app.get_webview_window(MAIN) {
-        let url = Url::parse(&server).map_err(|e| e.to_string())?;
-        window.navigate(url).map_err(|e| e.to_string())?;
-    }
+    // The new server may want another app version.
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        check_for_update(&handle).await;
+        open_start(&handle);
+    });
     Ok(server)
+}
+
+// ---------------------------------------------------------------- update lock
+
+fn local_page(page: &str) -> Url {
+    Url::parse(LOCAL_PAGE)
+        .and_then(|base| base.join(page))
+        .expect("local page")
+}
+
+fn is_local(url: &Url) -> bool {
+    Url::parse(LOCAL_PAGE).is_ok_and(|base| base.origin() == url.origin())
+}
+
+/// The page the window should show: the update page while an update is
+/// required, otherwise the SereS server.
+fn start_url<R: Runtime>(app: &AppHandle<R>) -> Url {
+    if app.state::<Updates>().is_required() {
+        local_page("update.html")
+    } else {
+        server_url(app)
+    }
+}
+
+fn open_start<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(window) = app.get_webview_window(MAIN) {
+        let _ = window.navigate(start_url(app));
+    }
+}
+
+/// Asks the server for the required version and remembers the answer.
+/// Returns true when the app is (now) locked. If the server cannot be
+/// reached, the last answer stays.
+async fn check_for_update<R: Runtime>(app: &AppHandle<R>) -> bool {
+    let current = app.package_info().version.to_string();
+    let updates = app.state::<Updates>();
+    match update::check(&server(app), &current).await {
+        Ok(release) => {
+            if let Ok(mut required) = updates.required.lock() {
+                *required = release;
+            }
+        }
+        Err(error) => eprintln!("update check: {error}"),
+    }
+    updates.is_required()
+}
+
+/// Checks again every few minutes; locks the open app as soon as a new version is out.
+fn watch_for_updates<R: Runtime>(app: AppHandle<R>) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(UPDATE_CHECK_EVERY).await;
+            let was_required = app.state::<Updates>().is_required();
+            let required = check_for_update(&app).await;
+            if required != was_required {
+                // Locked: show the update page. Unlocked again: back to SereS.
+                open_start(&app);
+                if required {
+                    show_main(&app);
+                }
+            }
+        }
+    });
 }
 
 // ---------------------------------------------------------------- window
@@ -159,9 +229,10 @@ fn create_main_window<R: Runtime>(
     start_hidden: bool,
 ) -> tauri::Result<WebviewWindow<R>> {
     let opener = app.clone();
+    let guard = app.clone();
     // Started hidden (autostart): the page loads in the background, the window stays in the tray.
     let shown = Arc::new(AtomicBool::new(start_hidden));
-    let window = WebviewWindowBuilder::new(app, MAIN, WebviewUrl::External(server_url(app)))
+    let window = WebviewWindowBuilder::new(app, MAIN, WebviewUrl::External(start_url(app)))
         .title("SereS")
         .inner_size(1200.0, 800.0)
         .min_inner_size(380.0, 500.0)
@@ -170,6 +241,8 @@ fn create_main_window<R: Runtime>(
         .visible(false)
         .background_color(tauri::window::Color(0x11, 0x1b, 0x21, 0xff))
         .initialization_script(INIT_SCRIPT)
+        // While an update is required, only the app's own pages may open.
+        .on_navigation(move |url| !guard.state::<Updates>().is_required() || is_local(url))
         // Links with target="_blank" (chat links, maps, …) open in the normal browser.
         // An empty popup (call window) is allowed, so the call can be moved out.
         .on_new_window(move |url, _features| {
@@ -245,10 +318,8 @@ fn build_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         .on_menu_event(move |app, event| match event.id.as_ref() {
             "open" => show_main(app),
             "reload" => {
-                if let Some(window) = app.get_webview_window(MAIN) {
-                    let _ = window.navigate(server_url(app));
-                    show_main(app);
-                }
+                open_start(app);
+                show_main(app);
             }
             "autostart" => {
                 let launcher = app.autolaunch();
@@ -265,10 +336,8 @@ fn build_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
             "server" => {
                 if let Some(window) = app.get_webview_window(MAIN) {
                     if let Ok(url) = window.url() {
-                        if let Ok(page) = Url::parse(LOCAL_PAGE) {
-                            if url.origin() != page.origin() {
-                                let _ = window.navigate(page);
-                            }
+                        if !is_local(&url) {
+                            let _ = window.navigate(local_page("index.html"));
                         }
                     }
                     show_main(app);
@@ -314,10 +383,24 @@ pub fn run() {
         // Turns the website's `new Notification(...)` into Windows notifications.
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![get_server, set_server])
+        .invoke_handler(tauri::generate_handler![
+            get_server,
+            set_server,
+            update::update_info,
+            update::update_progress,
+            update::install_update
+        ])
         .setup(|app| {
             let start_hidden = std::env::args().any(|arg| arg == HIDDEN_ARG);
+            app.manage(Updates::default());
             allow_server(app.handle(), &server(app.handle()));
+            // Check before the window opens, so an outdated app never shows the chat.
+            // A slow or unreachable server does not hold up the start for long.
+            let handle = app.handle().clone();
+            let _ = tauri::async_runtime::block_on(async move {
+                tokio::time::timeout(Duration::from_secs(5), check_for_update(&handle)).await
+            });
+            watch_for_updates(app.handle().clone());
             create_main_window(app.handle(), start_hidden)?;
             build_tray(app.handle())?;
             Ok(())

@@ -11,12 +11,17 @@
     "windows": [],
     "security": {
       "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost",
-      "capabilities": ["local-settings", "seres-server"]
+      "capabilities": [
+        "local-settings",
+        "seres-server"
+      ]
     }
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis", "msi"],
+    "targets": [
+      "nsis"
+    ],
     "publisher": "SereS",
     "category": "SocialNetworking",
     "shortDescription": "SereS – Ende-zu-Ende-verschlüsselter Messenger",
@@ -37,11 +42,12 @@
       },
       "nsis": {
         "installMode": "currentUser",
-        "languages": ["German", "English", "French"],
+        "languages": [
+          "German",
+          "English",
+          "French"
+        ],
         "displayLanguageSelector": false
-      },
-      "wix": {
-        "language": ["de-DE", "en-US"]
       }
     }
   }

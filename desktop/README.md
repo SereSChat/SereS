@@ -24,18 +24,35 @@ always as new as the server: a web update needs no new installer.
 The website can check `window.__SERES_DESKTOP__` to know it runs inside the app (for example to
 hide the "download app" button).
 
+## Required updates
+
+The server publishes [`src/public/desktop/version.json`](../src/public/desktop/version.json)
+(served at `/desktop/version.json`). The app checks it at start and every 10 minutes. If its own
+version is not **exactly** that version, it is locked on an update page: it downloads the new
+installer, checks its SHA-256 against the value in the JSON, installs it and restarts. Until then
+the chat cannot be opened. A server without this file (for example a self-hosted one) never locks
+the app; an unreachable server does not lock it either.
+
+Releasing a new version:
+
+1. Raise `version` in `src-tauri/tauri.conf.json` (and `Cargo.toml`, `package.json`), merge.
+2. Push a tag `desktop-v<version>` (for example `desktop-v1.6.1`).
+3. CI builds the installer, creates the GitHub release and opens a PR that writes the new
+   version, download link and SHA-256 into `version.json`.
+4. Merge that PR and update the server (`git pull && docker compose build && docker compose up -d`).
+   From then on every Windows app must update.
+
 ## Security
 
 Only the SereS server may use a native feature, and only notifications
 (`src-tauri/capabilities/seres-server.json`). Any other page gets no access. The server setting
-can only be changed from the app's local settings page, never from a website.
+and the update can only be triggered from the app's own local pages, never from a website. An
+update installer is only started when it was downloaded over https and its SHA-256 matches.
 
 ## Build
 
 The CI workflow `.github/workflows/desktop.yml` builds the installers on `windows-latest` for every
-change in `desktop/` and uploads them as the `SereS-Windows` artifact (`.exe` = NSIS installer,
-recommended; `.msi` for managed setups). Pushing a tag `desktop-v1.6.0` also attaches them to a
-GitHub release.
+change in `desktop/` and uploads the installer (`.exe`) as the `SereS-Windows` artifact.
 
 Locally on Windows (needs [Rust](https://rustup.rs) and Node.js 22):
 

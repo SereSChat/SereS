@@ -10,3 +10,7 @@ input:focus { border-color: #00a884; }
 .buttons { display: flex; gap: 10px; justify-content: flex-end; }
 button { padding: 10px 16px; border: 0; border-radius: 8px; background: #00a884; color: #111b21; font-weight: 600; cursor: pointer; }
 button.secondary { background: transparent; color: #00a884; border: 1px solid #2f3b43; }
+.progress { height: 6px; border-radius: 3px; background: #2a3942; overflow: hidden; margin-bottom: 10px; }
+.progress div { height: 100%; width: 0; background: #00a884; transition: width 0.2s ease; }
+.status { margin-bottom: 4px; font-size: 14px; }
+button[hidden] { display: none; }
