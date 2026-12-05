@@ -27,7 +27,12 @@ const SeresCrypto = (() => {
     const MIN_ITERATIONS = 100000;
     const MAX_ITERATIONS = 5000000;
     const MIN_SALT_BYTES = 16;
+    /** Old browser-wide marker (before markers were kept per account). */
     const E2EE_USED_KEY = "seres-e2ee-used";
+    /** Per-account marker: prefix + SHA-256 of the normalised login name. */
+    const E2EE_USED_ACCOUNT_PREFIX = "seres-e2ee-used:";
+    /** Set once the old browser-wide state has been moved to an account. */
+    const E2EE_SCOPED_KEY = "seres-e2ee-scoped";
     const DB_NAME = "seres-keys";
     const STORE = "identity";
     function toB64(data) {
@@ -439,27 +444,71 @@ const SeresCrypto = (() => {
             pubSign: identity.pubSign,
         };
     }
-    function markE2eeUsed() {
+    /** Same rule as the server: login names are matched trimmed and case-insensitive. */
+    function normaliseLoginName(name) {
+        return String(name || "").trim().toLowerCase();
+    }
+    async function e2eeAccountKey(name) {
+        const normalised = normaliseLoginName(name);
+        if (!normalised)
+            return null;
+        const digest = await subtle.digest("SHA-256", encoder.encode("seres-e2ee-used\n" + normalised));
+        const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+        return E2EE_USED_ACCOUNT_PREFIX + hex;
+    }
+    /** True if this browser still has the old browser-wide marker (not yet moved to an account). */
+    function hasUnscopedE2eeState() {
+        if (localStorage.getItem(E2EE_USED_KEY) === "1")
+            return true;
+        if (localStorage.getItem(E2EE_SCOPED_KEY) === "1")
+            return false;
+        for (let i = 0; i < localStorage.length; i++) {
+            const key = localStorage.key(i);
+            if (key &&
+                (key.startsWith("seres-pins:") ||
+                    key.startsWith("seres-pin-keys:") ||
+                    key.startsWith("seres-pin-history:"))) {
+                return true;
+            }
+        }
+        return false;
+    }
+    /**
+     * Remembers that the account with these login names (username, email) uses
+     * end-to-end encryption in this browser. The first call after the update also
+     * moves the old browser-wide marker to this account.
+     */
+    async function markE2eeUsed(names) {
         try {
-            localStorage.setItem(E2EE_USED_KEY, "1");
+            let marked = false;
+            for (const name of names) {
+                const key = await e2eeAccountKey(name || "");
+                if (!key)
+                    continue;
+                localStorage.setItem(key, "1");
+                marked = true;
+            }
+            if (marked) {
+                localStorage.setItem(E2EE_SCOPED_KEY, "1");
+                localStorage.removeItem(E2EE_USED_KEY);
+            }
         }
         catch {
             /* storage unavailable */
         }
     }
-    async function hasUsedE2ee() {
+    /**
+     * Whether the account behind this login name already used end-to-end
+     * encryption in this browser. Used to refuse a downgrade to the old
+     * plaintext-password login. Other accounts in the same browser don't count.
+     */
+    async function hasUsedE2ee(nameomail) {
         try {
-            if (localStorage.getItem(E2EE_USED_KEY) === "1")
+            if (hasUnscopedE2eeState())
                 return true;
-            for (let i = 0; i < localStorage.length; i++) {
-                const key = localStorage.key(i);
-                if (key &&
-                    (key.startsWith("seres-pins:") ||
-                        key.startsWith("seres-pin-keys:") ||
-                        key.startsWith("seres-pin-history:"))) {
-                    return true;
-                }
-            }
+            const key = await e2eeAccountKey(nameomail);
+            if (key && localStorage.getItem(key) === "1")
+                return true;
         }
         catch {
             /* storage unavailable */
@@ -468,7 +517,6 @@ const SeresCrypto = (() => {
     }
     async function saveIdentity(identity) {
         await withStore("readwrite", (store) => store.put(stripTransfer(identity)));
-        markE2eeUsed();
     }
     async function loadIdentity(userId) {
         try {

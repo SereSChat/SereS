@@ -17,6 +17,8 @@ window.SeresLang.de = {
   "consent.deny": "Ablehnen",
 
   "login.title": "Anmelden",
+  "login.tagline": "Ende-zu-Ende-verschlüsselte Chats",
+  "mobile.back": "Zurück zu den Chats",
   "login.registerTitle": "Registrieren",
   "login.username": "Benutzername (3-20 Zeichen)",
   "login.usernameOrEmail": "Benutzername oder E-Mail",
@@ -26,6 +28,7 @@ window.SeresLang.de = {
   "login.tosPrefix": "Ich habe die ",
   "login.tosLink": "Nutzungsbedingungen",
   "login.tosSuffix": " gelesen und stimme ihnen zu",
+  "login.privacyLink": "Datenschutzerklärung",
   "login.loginButton": "Anmelden",
   "login.registerButton": "Registrieren",
   "login.haveAccount": "Du hast schon ein Konto?",
@@ -61,6 +64,7 @@ window.SeresLang.de = {
   "menu.settings": "Einstellungen",
   "menu.discord": "Besuche uns auf Discord",
   "menu.changelog": " Änderungsprotokoll",
+  "menu.privacy": " Datenschutzerklärung",
   "menu.github": "Github-Repositories",
   "menu.logout": "Abmelden",
 
@@ -461,8 +465,6 @@ window.SeresLang.de = {
   "pwPrompt.password": "Gib dein aktuelles Passwort ein, um es zu ändern.",
   "pwPrompt.twofa": "Gib dein Passwort ein, um die Zwei-Faktor-Anmeldung zu ändern.",
   "pwPrompt.codes": "Gib dein Passwort ein, um neue Backup-Codes zu erstellen. Die alten gelten dann nicht mehr.",
-  "app.install": "App installieren",
-  "app.installIos": "So installierst du SereS: Tippe in Safari auf Teilen und dann auf \"Zum Home-Bildschirm\".",
   "notify.installFirst": "Auf iPhone und iPad gehen Benachrichtigungen nur in der installierten App: Tippe in Safari auf Teilen, dann auf \"Zum Home-Bildschirm\", und öffne SereS von dort.",
   "devices.title": "Deine Geräte:",
   "devices.hint": "Neue Anmeldungen musst du auf deinem Hauptgerät erlauben.",

@@ -1,0 +1,15 @@
+{
+  "name": "seres-desktop",
+  "private": true,
+  "version": "1.6.0",
+  "description": "SereS als Windows-App (Tauri)",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "icons": "tauri icon ../src/public/assets/icons/icon-512.png"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.0"
+  }
+}

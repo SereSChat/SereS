@@ -12,8 +12,14 @@
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-title" content="SereS" />
     <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="mobile.css" />
   </head>
   <body>
+    <div class="login-brand" aria-hidden="true">
+      <img class="login-brand-logo" src="assets/icons/icon-192.png" alt="" width="96" height="96" />
+      <div class="login-brand-name">SereS</div>
+      <div class="login-brand-tagline" data-i18n="login.tagline">End-to-end encrypted chats</div>
+    </div>
     <div class="login">
       <div id="landr" class="landr" data-i18n="login.title">Login</div>
       <div class="login-f" id="login-panel">
@@ -43,6 +49,7 @@
         <a id="ahaa"></a>
         <a href="#" class="forgot-link" id="forgot-link" data-i18n="recover.forgot">Forgot password?</a>
         <a href="#" class="forgot-link" id="link-device-link" data-i18n="link.start">Link with your main device (QR code)</a>
+        <a href="privacy.html" class="forgot-link" id="privacy-link" data-i18n="login.privacyLink">Privacy policy</a>
       </div>
 
       <!-- A new login waits until the main device allows it -->

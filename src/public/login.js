@@ -35,7 +35,7 @@
         const { authHash, wrapKey } = await SeresCrypto.deriveAccountKeys(password, pre.data.kdf_salt, pre.data.kdf_iterations);
         const body = { nameomail, auth_hash: authHash };
         if (pre.data.legacy) {
-            if (await SeresCrypto.hasUsedE2ee()) {
+            if (await SeresCrypto.hasUsedE2ee(nameomail)) {
                 throw new Error(t("login.legacyBlocked"));
             }
             if (!window.confirm(t("login.legacyConfirm"))) {
@@ -169,6 +169,7 @@
             }
             await SeresCrypto.clearIdentities();
             await SeresCrypto.saveIdentity(identity);
+            await SeresCrypto.markE2eeUsed([resolvedUser.username, resolvedUser.email]);
             openChats(extraParams);
         }
         finally {
@@ -486,6 +487,7 @@
                     const trust = await SeresCrypto.openLinkTrust(user.id, keys.privateKey, data.sealed, user.pub_sign, keys.pub);
                     if (trust)
                         importLinkTrust(user.id, trust);
+                    await SeresCrypto.markE2eeUsed([user.username, user.email]);
                     openChats();
                 }
                 catch {

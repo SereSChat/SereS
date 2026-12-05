@@ -17,6 +17,8 @@ window.SeresLang.fr = {
   "consent.deny": "Refuser",
 
   "login.title": "Connexion",
+  "login.tagline": "Discussions chiffrées de bout en bout",
+  "mobile.back": "Retour aux discussions",
   "login.registerTitle": "Inscription",
   "login.username": "Nom d'utilisateur (3 à 20 caractères)",
   "login.usernameOrEmail": "Nom d'utilisateur ou e-mail",
@@ -26,6 +28,7 @@ window.SeresLang.fr = {
   "login.tosPrefix": "J'ai lu et j'accepte les ",
   "login.tosLink": "conditions d'utilisation",
   "login.tosSuffix": "",
+  "login.privacyLink": "Politique de confidentialité",
   "login.loginButton": "Se connecter",
   "login.registerButton": "S'inscrire",
   "login.haveAccount": "Tu as déjà un compte ?",
@@ -61,6 +64,7 @@ window.SeresLang.fr = {
   "menu.settings": "Paramètres",
   "menu.discord": "Rejoins-nous sur Discord",
   "menu.changelog": " Journal des modifications",
+  "menu.privacy": " Politique de confidentialité",
   "menu.github": "Dépôts Github",
   "menu.logout": "Se déconnecter",
 
@@ -461,8 +465,6 @@ window.SeresLang.fr = {
   "pwPrompt.password": "Saisis ton mot de passe actuel pour le changer.",
   "pwPrompt.twofa": "Saisis ton mot de passe pour modifier la double authentification.",
   "pwPrompt.codes": "Saisis ton mot de passe pour créer de nouveaux codes de secours. Les anciens ne marcheront plus.",
-  "app.install": "Installer l'app",
-  "app.installIos": "Pour installer SereS : touche Partager dans Safari, puis \"Sur l'écran d'accueil\".",
   "notify.installFirst": "Sur iPhone et iPad, les notifications ne marchent que dans l'app installée : touche Partager dans Safari, puis \"Sur l'écran d'accueil\", et ouvre SereS depuis là.",
   "devices.title": "Tes appareils :",
   "devices.hint": "Les nouvelles connexions doivent être autorisées sur ton appareil principal.",

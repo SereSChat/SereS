@@ -18999,8 +18999,8 @@ var init_room = __esm({
             });
           }).filter((event) => {
             const isEventEncrypted = event.type === EventType.RoomMessageEncrypted;
-            const isRoomEncrypted = this.hasEncryptionStateEvent();
-            return isEventEncrypted || !isRoomEncrypted;
+            const isRoomEncrypted2 = this.hasEncryptionStateEvent();
+            return isEventEncrypted || !isRoomEncrypted2;
           });
           this.client.store.setPendingEvents(this.roomId, pendingEvents);
         }
@@ -78112,6 +78112,8 @@ var drafts = /* @__PURE__ */ new Map();
 var pendingSends = /* @__PURE__ */ new Set();
 var threadReadEvents = /* @__PURE__ */ new Map();
 var pendingThreadReads = /* @__PURE__ */ new Set();
+var encryptedRooms = /* @__PURE__ */ new Set();
+var pendingEncryptionChecks = /* @__PURE__ */ new Set();
 var matrixPrepared = false;
 var authenticating = false;
 var selectedRoomId = "";
@@ -78411,7 +78413,7 @@ function notifyMatrixMessage(event, room) {
   const relation = event.getContent()?.["m.relates_to"];
   const replyThreadId = relation?.rel_type === "m.thread" ? relation.event_id || "" : "";
   if (active && selectedRoomId === room.roomId && threadRootId === replyThreadId && document.visibilityState === "visible") return;
-  const roomEncrypted = !!client.isRoomEncrypted?.(room.roomId);
+  const roomEncrypted = isRoomEncrypted(client, room);
   const unencryptedInEncryptedRoom = roomEncrypted && !event.isEncrypted?.();
   const body = unencryptedInEncryptedRoom ? "Unencrypted message in encrypted room" : event.getContent().body || "New Matrix message";
   window.dispatchEvent(new CustomEvent("seres:notification", { detail: {
@@ -78426,8 +78428,34 @@ function notifyMatrixMessage(event, room) {
     }
   } }));
 }
+function isRoomEncrypted(matrix, room) {
+  if (encryptedRooms.has(room.roomId)) return true;
+  if (room.hasEncryptionStateEvent?.()) {
+    encryptedRooms.add(room.roomId);
+    return true;
+  }
+  refreshRoomEncryption(matrix, room.roomId);
+  return false;
+}
+function refreshRoomEncryption(matrix, roomId) {
+  const crypto2 = matrix.getCrypto?.();
+  if (!crypto2 || pendingEncryptionChecks.has(roomId)) return;
+  pendingEncryptionChecks.add(roomId);
+  const generation = lifecycle;
+  crypto2.isEncryptionEnabledInRoom(roomId).then((encrypted) => {
+    if (!encrypted || generation !== lifecycle || client !== matrix || encryptedRooms.has(roomId)) return;
+    encryptedRooms.add(roomId);
+    renderRoomList();
+    if (active && selectedRoomId === roomId) renderRoom();
+  }).catch(() => {
+  }).finally(() => {
+    if (generation === lifecycle) pendingEncryptionChecks.delete(roomId);
+  });
+}
 async function stop() {
   lifecycle++;
+  encryptedRooms.clear();
+  pendingEncryptionChecks.clear();
   threadReadEvents.clear();
   pendingThreadReads.clear();
   stopObservingThreads?.();
@@ -78519,7 +78547,7 @@ function renderRoomList() {
     const button = h("button", `matrix-room-button${selectedRoomId === room.roomId ? " selected" : ""}`);
     button.type = "button";
     button.append(h("span", "matrix-room-name", room.name || room.roomId));
-    if (matrix.isRoomEncrypted?.(room.roomId)) {
+    if (isRoomEncrypted(matrix, room)) {
       button.append(symbol("lock"));
       button.setAttribute("aria-label", `${room.name || room.roomId}, end-to-end encrypted`);
     }
@@ -78724,7 +78752,7 @@ function renderRoom() {
   }
   const header = h("header", "matrix-room-header");
   const title = h("div", "matrix-room-heading");
-  const roomEncrypted = !!matrix.isRoomEncrypted?.(room.roomId);
+  const roomEncrypted = isRoomEncrypted(matrix, room);
   title.append(h("strong", "", threadRootId ? "Thread" : room.name || room.roomId));
   title.append(h("span", "matrix-room-subtitle", `${room.getJoinedMemberCount()} members | ${roomEncrypted ? "End-to-end encrypted" : "Not encrypted"}`));
   header.append(mobileRoomsButton(), title);

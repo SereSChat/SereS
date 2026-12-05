@@ -35,6 +35,13 @@ Help us refine SereS during the Beta phase! Share your feedback, report bugs, or
 
 ---
 
+## 🖥️ Windows App
+
+A native Windows app with tray icon, Windows notifications and autostart lives in
+[`desktop/`](desktop/README.md). The installers are built by GitHub Actions.
+
+---
+
 ## 🚀 Local Development
 
 Install the stable Rust toolchain, then start the backend from the repository root:
@@ -130,6 +137,16 @@ including profile pictures and attachments, is kept in `./data`, the settings an
   the TURN server relays the encrypted audio (`TURN_URLS` / `TURN_SECRET`, set up by `install.sh`).
 - Calls need `https://` (or `localhost`) because browsers only allow the microphone there. Calls
   only ring while SereS is open in a browser tab.
+
+## 🛡️ Privacy policy
+
+The privacy policy (German and English) is served at `/privacy.html`, for the
+public instance at **https://seres-chat.com/privacy.html**. It is linked on the
+login page and in the user menu. If you run your own instance, fill in the
+highlighted placeholders in `src/public/privacy.html` (operator, contact,
+hosting, log retention) before you publish it.
+
+---
 
 ## 🔒 How the end-to-end encryption works
 

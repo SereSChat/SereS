@@ -17,6 +17,8 @@ window.SeresLang.en = {
   "consent.deny": "Deny",
 
   "login.title": "Login",
+  "login.tagline": "End-to-end encrypted chats",
+  "mobile.back": "Back to the chats",
   "login.registerTitle": "Register",
   "login.username": "Username (3-20 characters)",
   "login.usernameOrEmail": "Username or Email",
@@ -26,6 +28,7 @@ window.SeresLang.en = {
   "login.tosPrefix": "I have read and agree to the ",
   "login.tosLink": "Terms of Service",
   "login.tosSuffix": "",
+  "login.privacyLink": "Privacy policy",
   "login.loginButton": "Login",
   "login.registerButton": "Register",
   "login.haveAccount": "Already have an account?",
@@ -61,6 +64,7 @@ window.SeresLang.en = {
   "menu.settings": "Settings",
   "menu.discord": "Visit us on Discord",
   "menu.changelog": " Changelog",
+  "menu.privacy": " Privacy policy",
   "menu.github": "Github Repositories",
   "menu.logout": "Logout",
 
@@ -461,8 +465,6 @@ window.SeresLang.en = {
   "pwPrompt.password": "Enter your current password to change it.",
   "pwPrompt.twofa": "Enter your password to change two-factor authentication.",
   "pwPrompt.codes": "Enter your password to create new backup codes. The old ones stop working.",
-  "app.install": "Install app",
-  "app.installIos": "To install SereS: tap the share button in Safari, then \"Add to Home Screen\".",
   "notify.installFirst": "On iPhone and iPad, notifications only work in the installed app: tap Share in Safari, then \"Add to Home Screen\", and open SereS from there.",
   "devices.title": "Your devices:",
   "devices.hint": "New logins have to be allowed on your main device.",

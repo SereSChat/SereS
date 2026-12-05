@@ -1212,6 +1212,9 @@
     chatsBadge.textContent = unread ? String(unread) : "";
     const requestsBadge = $("requests-badge");
     requestsBadge.textContent = friends.incoming.length ? String(friends.incoming.length) : "";
+    // The same numbers on the tab bar (the bottom bar on phones).
+    $("rail-chats-badge").textContent = chatsBadge.textContent;
+    $("rail-requests-badge").textContent = requestsBadge.textContent;
     document.title = unread ? `(${unread}) SereS` : "SereS";
     updateFavicon(unread);
   }
@@ -1579,6 +1582,14 @@
     const summary = chats.find((chat) => chat.id === chatId);
     $("current-chat-name").textContent = summary ? summary.name : "";
     $("current-chat-sub").textContent = "";
+    // Phones show the chat's picture in the header and, like the app, no names above direct messages.
+    const headerAvatar = $("chat-header-avatar");
+    headerAvatar.textContent = "";
+    if (summary) {
+      const avatarName = summary.type === "dm" && summary.other_user ? summary.other_user : summary.name;
+      headerAvatar.appendChild(avatarEl(avatarName, { group: summary.type === "group", label: summary.name }));
+    }
+    $("messages").classList.toggle("direct-chat", summary?.type === "dm");
     $("chat-input-area").classList.remove("modal-hidden");
     $("chat-info-btn").classList.remove("modal-hidden");
     $("messages").textContent = "";
@@ -2248,7 +2259,8 @@
     const meta = h("span", { className: "message-meta" });
     if (message.expires_at) meta.appendChild(h("span", { className: "material-symbols-rounded message-expiry", text: "timer", title: t("disappear.expires", { time: formatDateTime(message.expires_at) }) }));
     if (message.edited_at) meta.appendChild(h("span", { className: "message-edited", text: t("msg.edited") }));
-    if (compact) meta.appendChild(h("span", { className: "message-time-inline", text: formatTime(message.created_at) }));
+    // Phones hide the name line above a message, so its time is also shown in the bubble there.
+    meta.appendChild(h("span", { className: "message-time-inline" + (compact ? "" : " message-time-mobile"), text: formatTime(message.created_at) }));
     if (own && message.kind === "e2e") meta.appendChild(ticks(opened, message));
     bubble.appendChild(meta);
     bubble.title = parseTime(message.created_at).toLocaleString(SeresI18n.getLanguage());
@@ -5332,6 +5344,7 @@
     });
     document.querySelectorAll<HTMLElement>(".rail-nav[data-rail-view]").forEach((button) => button.addEventListener("click", () => switchView(button.dataset.railView as "chats" | "friends" | "requests" | "matrix")));
     $("rail-settings").addEventListener("click", openSettings);
+    $("mobile-back").addEventListener("click", () => document.querySelector(".sidebar")?.classList.add("open"));
     $("user-menu-trigger").addEventListener("click", () => $("user-dropdown-menu").classList.toggle("modal-hidden"));
     $("menu-logout").addEventListener("click", (event) => {
       event.preventDefault();
@@ -5345,11 +5358,6 @@
       if (!code) return;
       $("link-code-modal").classList.add("modal-hidden");
       linkDevice({ code });
-    });
-    $("menu-install").addEventListener("click", (event) => {
-      event.preventDefault();
-      $("user-dropdown-menu").classList.add("modal-hidden");
-      installApp();
     });
     $("menu-invite").addEventListener("click", (event) => {
       event.preventDefault();
@@ -5515,6 +5523,8 @@
         window.innerWidth <= 768 &&
         !sidebar.contains(target) &&
         !target.closest(".menu-toggle") &&
+        !target.closest("#mobile-back") &&
+        !target.closest(".app-rail") &&
         !target.closest(".modal-overlay") &&
         current
       ) {
@@ -5862,9 +5872,6 @@
 
   // ------------------------------------------------------------- app
 
-  // The browser's own install dialog (Chrome, Edge), kept until the menu entry is used.
-  let installPrompt: any = null;
-
   function isInstalled() {
     return window.matchMedia("(display-mode: standalone)").matches || (navigator as any).standalone === true;
   }
@@ -5873,34 +5880,13 @@
     return /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
   }
 
-  /** SereS as an installable app: the service worker and the "Install app" menu entry. */
+  /** The service worker (Web Push). SereS doesn't advertise an app download or install. */
   function setupApp() {
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.register("/sw.js").catch((error) => console.warn("Service worker not registered", error));
     }
-    window.addEventListener("beforeinstallprompt", (event) => {
-      event.preventDefault();
-      installPrompt = event;
-      $("menu-install").classList.remove("modal-hidden");
-    });
-    window.addEventListener("appinstalled", () => {
-      installPrompt = null;
-      $("menu-install").classList.add("modal-hidden");
-    });
-    // Safari on iPhone and iPad has no install dialog, only "Add to Home Screen".
-    if (isIos() && !isInstalled()) $("menu-install").classList.remove("modal-hidden");
-  }
-
-  async function installApp() {
-    if (installPrompt) {
-      const prompt = installPrompt;
-      installPrompt = null;
-      prompt.prompt();
-      await prompt.userChoice.catch(() => null);
-      $("menu-install").classList.add("modal-hidden");
-    } else if (isIos()) {
-      showAlert(t("app.installIos"));
-    }
+    // Keeps the browser from showing its own install banner.
+    window.addEventListener("beforeinstallprompt", (event) => event.preventDefault());
   }
 
   // ------------------------------------------------------- loading animation
@@ -6003,7 +5989,7 @@
     }
     identity = stored;
     splashStep("chats");
-    SeresCrypto.markE2eeUsed();
+    void SeresCrypto.markE2eeUsed([me.username, me.email]);
     await ensureUserKeys([me.id]).catch(() => {});
     if (!userKeys.has(me.id)) {
       userKeys.set(me.id, { id: me.id, username: me.username, pub_ecdh: me.pub_ecdh, pub_sign: me.pub_sign });

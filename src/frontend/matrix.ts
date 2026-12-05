@@ -39,6 +39,8 @@ const drafts = new Map<string, string>();
 const pendingSends = new Set<string>();
 const threadReadEvents = new Map<string, string>();
 const pendingThreadReads = new Set<string>();
+const encryptedRooms = new Set<string>();
+const pendingEncryptionChecks = new Set<string>();
 let matrixPrepared = false;
 let authenticating = false;
 let selectedRoomId = "";
@@ -320,7 +322,7 @@ function notifyMatrixMessage(event: sdk.MatrixEvent, room: sdk.Room) {
   const relation = event.getContent()?.["m.relates_to"];
   const replyThreadId = relation?.rel_type === "m.thread" ? relation.event_id || "" : "";
   if (active && selectedRoomId === room.roomId && threadRootId === replyThreadId && document.visibilityState === "visible") return;
-  const roomEncrypted = !!client.isRoomEncrypted?.(room.roomId);
+  const roomEncrypted = isRoomEncrypted(client, room);
   const unencryptedInEncryptedRoom = roomEncrypted && !event.isEncrypted?.();
   const body = unencryptedInEncryptedRoom
     ? "Unencrypted message in encrypted room"
@@ -338,8 +340,38 @@ function notifyMatrixMessage(event: sdk.MatrixEvent, room: sdk.Room) {
   } }));
 }
 
+// Replaces the deprecated client.isRoomEncrypted(). A room counts as encrypted if it
+// has an m.room.encryption state event or the crypto backend says so. Once a room is
+// known to be encrypted it stays encrypted for this session (no downgrade).
+function isRoomEncrypted(matrix: sdk.MatrixClient, room: sdk.Room): boolean {
+  if (encryptedRooms.has(room.roomId)) return true;
+  if (room.hasEncryptionStateEvent?.()) {
+    encryptedRooms.add(room.roomId);
+    return true;
+  }
+  refreshRoomEncryption(matrix, room.roomId);
+  return false;
+}
+
+function refreshRoomEncryption(matrix: sdk.MatrixClient, roomId: string) {
+  const crypto = matrix.getCrypto?.();
+  if (!crypto || pendingEncryptionChecks.has(roomId)) return;
+  pendingEncryptionChecks.add(roomId);
+  const generation = lifecycle;
+  crypto.isEncryptionEnabledInRoom(roomId).then((encrypted) => {
+    if (!encrypted || generation !== lifecycle || client !== matrix || encryptedRooms.has(roomId)) return;
+    encryptedRooms.add(roomId);
+    renderRoomList();
+    if (active && selectedRoomId === roomId) renderRoom();
+  }).catch(() => { /* keep the current indicator */ }).finally(() => {
+    if (generation === lifecycle) pendingEncryptionChecks.delete(roomId);
+  });
+}
+
 async function stop() {
   lifecycle++;
+  encryptedRooms.clear();
+  pendingEncryptionChecks.clear();
   threadReadEvents.clear();
   pendingThreadReads.clear();
   stopObservingThreads?.();
@@ -426,7 +458,7 @@ function renderRoomList() {
     const button = h("button", `matrix-room-button${selectedRoomId === room.roomId ? " selected" : ""}`);
     button.type = "button";
     button.append(h("span", "matrix-room-name", room.name || room.roomId));
-    if (matrix.isRoomEncrypted?.(room.roomId)) {
+    if (isRoomEncrypted(matrix, room)) {
       button.append(symbol("lock"));
       button.setAttribute("aria-label", `${room.name || room.roomId}, end-to-end encrypted`);
     }
@@ -638,7 +670,7 @@ function renderRoom() {
 
   const header = h("header", "matrix-room-header");
   const title = h("div", "matrix-room-heading");
-  const roomEncrypted = !!matrix.isRoomEncrypted?.(room.roomId);
+  const roomEncrypted = isRoomEncrypted(matrix, room);
   title.append(h("strong", "", threadRootId ? "Thread" : room.name || room.roomId));
   title.append(h("span", "matrix-room-subtitle", `${room.getJoinedMemberCount()} members | ${roomEncrypted ? "End-to-end encrypted" : "Not encrypted"}`));
   header.append(mobileRoomsButton(), title);

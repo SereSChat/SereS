@@ -993,18 +993,59 @@ test("#66: loginWith refuses legacy plaintext submission if E2EE was used and re
   assert.equal(confirmCalls, 1, "legacy login must prompt explicit confirmation");
   assert.equal(loginCalls.length, 0, "must not submit /api/login when confirm is cancelled");
 
-  // Case 2: E2EE identity was previously used on this origin -> refuse even if confirm would return true
+  const tryLegacyLogin = async (env, name) => {
+    await env.fireDomContentLoaded();
+    env.getById("email").value = name;
+    env.getById("password").value = "secret-password";
+    env.getById("login").click();
+    await new Promise((r) => setTimeout(r, 50));
+  };
+
+  // Case 2: this account already used E2EE in this browser -> refuse even if confirm would return true
   confirmResult = true;
   env = makeLoginEnv();
   const acct = await makeUserAccount(env.window.SeresCrypto, "u-prev", "secret-password");
   await env.window.SeresCrypto.saveIdentity(acct.identity);
+  await env.window.SeresCrypto.markE2eeUsed(["alice", "alice@example.org"]);
   await env.window.SeresCrypto.clearIdentities(); // even after logout!
-  await env.fireDomContentLoaded();
-  env.getById("email").value = "alice";
-  env.getById("password").value = "secret-password";
-  env.getById("login").click();
-  await new Promise((r) => setTimeout(r, 50));
-  assert.equal(loginCalls.length, 0, "must refuse legacy plaintext login when E2EE was ever used on origin");
+  await tryLegacyLogin(env, "  ALICE ");
+  assert.equal(loginCalls.length, 0, "must refuse legacy plaintext login when this account used E2EE before");
+  assert.equal(confirmCalls, 0, "must refuse before asking");
+
+  // Case 2b: same account, logging in with its email
+  env = makeLoginEnv();
+  await env.window.SeresCrypto.markE2eeUsed(["alice", "alice@example.org"]);
+  await tryLegacyLogin(env, "Alice@Example.org");
+  assert.equal(loginCalls.length, 0, "the email marks the same account");
+
+  // Case 3: only a different account used E2EE in this browser -> allowed after confirm
+  env = makeLoginEnv();
+  await env.window.SeresCrypto.markE2eeUsed(["bob", "bob@example.org"]);
+  assert.equal(env.window.localStorage.getItem("seres-e2ee-used"), null, "no browser-wide marker any more");
+  await tryLegacyLogin(env, "alice");
+  assert.equal(confirmCalls, 1, "other accounts in this browser must not block");
+  assert.equal(loginCalls.length, 1, "legacy upgrade goes ahead for an unrelated account");
+
+  // Case 4: old browser-wide marker from before the update (not moved yet) -> still refused
+  env = makeLoginEnv();
+  env.window.localStorage.setItem("seres-e2ee-used", "1");
+  await tryLegacyLogin(env, "alice");
+  assert.equal(loginCalls.length, 0, "old browser-wide marker keeps blocking until it is moved to an account");
+
+  // Case 5: old marker is moved to the first account that opens its chats
+  env = makeLoginEnv();
+  env.window.localStorage.setItem("seres-e2ee-used", "1");
+  env.window.localStorage.setItem("seres-pin-keys:u-bob", "{}");
+  await env.window.SeresCrypto.markE2eeUsed(["bob", null]);
+  assert.equal(env.window.localStorage.getItem("seres-e2ee-used"), null, "old marker is removed after the move");
+  assert.equal(await env.window.SeresCrypto.hasUsedE2ee("bob"), true);
+  await tryLegacyLogin(env, "alice");
+  assert.equal(loginCalls.length, 1, "after the move other accounts are no longer blocked");
+
+  // Case 6: old pin data without any marker (very old browser) -> refused until moved
+  env = makeLoginEnv();
+  env.window.localStorage.setItem("seres-pins:u-old", "{}");
+  assert.equal(await env.window.SeresCrypto.hasUsedE2ee("alice"), true);
 });
 
 // =========================================================================
