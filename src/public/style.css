@@ -5369,3 +5369,17 @@ body.bright-body .skeleton-bubble::after {
     transform: none;
   }
 }
+
+/* Delete account: red so it is not pressed by mistake. */
+.modal-buttons .confirm-btn.danger-btn {
+  background-color: #ea0038 !important;
+  color: #ffffff !important;
+}
+
+.modal-buttons .confirm-btn.danger-btn:hover {
+  background-color: #c4002f !important;
+}
+
+#settings-modal .settings-section .modal-btn.secondary-btn.danger-btn {
+  color: #ea0038 !important;
+}

@@ -4218,6 +4218,51 @@
             warning.textContent = errorText(error);
         }
     }
+    /** Deletes the own account on the server, then everything SereS keeps in this browser. */
+    async function deleteAccount() {
+        const warning = $("delete-account-warning");
+        const confirmName = $("delete-account-confirm").value.trim();
+        const password = $("delete-account-password").value;
+        const code = $("delete-account-code").value.replace(/\s+/g, "");
+        warning.textContent = "";
+        if (confirmName.toLowerCase() !== me.username.toLowerCase()) {
+            warning.textContent = t("account.deleteNameMismatch");
+            return;
+        }
+        if (!password) {
+            warning.textContent = t("twofa.needPassword");
+            return;
+        }
+        warning.textContent = t("account.deleting");
+        try {
+            const pre = await post("/api/prelogin", { nameomail: me.username });
+            const keys = await SeresCrypto.deriveAccountKeys(password, pre.kdf_salt, pre.kdf_iterations);
+            await post("/api/account/delete", { old_auth_hash: keys.authHash, ...(code ? { code } : {}) });
+        }
+        catch (error) {
+            warning.textContent = error instanceof ApiError && error.status === 403 ? t("account.deleteNeedsCode") : errorText(error);
+            return;
+        }
+        try {
+            await unsubscribePush();
+        }
+        catch {
+            /* the server already removed the push registrations */
+        }
+        clearFileUrls();
+        revokeOwnAvatar();
+        for (const name of ["pins", "pin-keys", "pin-history", "verified"]) {
+            try {
+                localStorage.removeItem(pinStoreKey(name));
+            }
+            catch {
+                /* storage unavailable */
+            }
+        }
+        await SeresCrypto.clearIdentities();
+        await logoutMatrix();
+        window.location.href = "login.html?deleted=1";
+    }
     // ------------------------------------------------------------- invites
     function inviteUrl(token) {
         return new URL("/?invite=" + encodeURIComponent(token), window.location.origin).href;
@@ -4399,6 +4444,7 @@
     function showOwnName() {
         $("my-username-display").textContent = nameOf(me);
         $("password-username").value = me.username;
+        $("delete-account-username").value = me.username;
         $("mobile-username").textContent = nameOf(me);
         if (!current)
             $("current-chat-name").textContent = t("app.welcomeUser", { name: nameOf(me) });
@@ -5017,6 +5063,10 @@
         $("password-form").addEventListener("submit", (event) => {
             event.preventDefault();
             changePassword();
+        });
+        $("delete-account-form").addEventListener("submit", (event) => {
+            event.preventDefault();
+            deleteAccount();
         });
         // Shows the cookie banner again (above the settings) to change the decision.
         $("cookie-settings-btn").addEventListener("click", () => {

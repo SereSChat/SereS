@@ -1954,3 +1954,41 @@ test("#65: twelve-digit link check code starts with the six-digit code the app s
     assert.ok(long.startsWith(short + " "), `${long} should start with ${short}`);
   }
 });
+
+test("delete account: needs the exact username, sends the password hash, then clears the browser", async () => {
+  const tmpEnv = loadCryptoEnv();
+  const alice = await makeUserAccount(tmpEnv.window.SeresCrypto, "u-alice", "alice-pw-123");
+  const calls = [];
+  const { env } = await setupIndexApp({
+    meUser: { id: alice.userId, username: "alice", pub_ecdh: alice.bundle.pub_ecdh, pub_sign: alice.bundle.pub_sign, enc_private: alice.bundle.enc_private },
+    usersKeysMap: { [alice.userId]: { id: alice.userId, username: "alice", pub_ecdh: alice.bundle.pub_ecdh, pub_sign: alice.bundle.pub_sign, previous_keys: [] } },
+    extraFetch: async (reqUrl, opts) => {
+      if (reqUrl === "/api/prelogin") {
+        return { ok: true, status: 200, json: async () => ({ success: true, kdf_salt: alice.salt, kdf_iterations: 100000 }) };
+      }
+      if (reqUrl === "/api/account/delete") {
+        calls.push(JSON.parse(opts.body));
+        return { ok: true, status: 200, json: async () => ({ success: true, message: "Account deleted" }) };
+      }
+      return null;
+    },
+  });
+  await env.window.SeresCrypto.saveIdentity(alice.identity);
+  await env.fireDomContentLoaded();
+  await new Promise((r) => setTimeout(r, 30));
+
+  const submit = () => env.getById("delete-account-form").dispatchEvent({ type: "submit", preventDefault() {}, target: null });
+  env.getById("delete-account-confirm").value = "bob";
+  env.getById("delete-account-password").value = "alice-pw-123";
+  submit();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(calls.length, 0, "a wrong username must not delete anything");
+
+  env.getById("delete-account-confirm").value = "Alice";
+  submit();
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].old_auth_hash, alice.authHash);
+  assert.equal(await env.window.SeresCrypto.loadIdentity(alice.userId), null, "the keys in this browser are gone");
+  assert.ok(env.navigations.some((u) => u.endsWith("/login.html?deleted=1")), "goes to the login page");
+});

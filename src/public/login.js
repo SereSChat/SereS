@@ -820,6 +820,10 @@
         if (reason === "keys") {
             setWarning(t("login.reloginKeys"));
         }
+        if (params.get("deleted") === "1") {
+            window.history.replaceState({}, document.title, window.location.pathname);
+            setWarning(t("account.deleted"));
+        }
         const toggleBtn = document.createElement("button");
         toggleBtn.className = "theme-toggle-floating";
         toggleBtn.type = "button";
