@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="de">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>SereS – Server</title>
+    <link rel="stylesheet" href="settings.css" />
+  </head>
+  <body>
+    <main class="card">
+      <img src="icon.png" alt="" class="logo" />
+      <h1>Server wählen</h1>
+      <p>Die App öffnet diesen SereS-Server. Für die offizielle Seite einfach <b>seres-chat.com</b> lassen.</p>
+      <form id="form">
+        <input id="server" type="text" autocomplete="url" spellcheck="false" placeholder="seres-chat.com" required />
+        <p id="error" class="error" role="alert"></p>
+        <div class="buttons">
+          <button type="button" id="reset" class="secondary">Standard</button>
+          <button type="submit">Speichern und öffnen</button>
+        </div>
+      </form>
+    </main>
+    <script src="settings.js"></script>
+  </body>
+</html>

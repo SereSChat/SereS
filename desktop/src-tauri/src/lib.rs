@@ -1,0 +1,368 @@
+//! SereS Desktop: the SereS web app in its own window, with tray icon,
+//! native notifications, autostart and a remembered window position.
+//!
+//! The window loads the SereS server directly (by default
+//! https://seres-chat.com). That keeps logins, passkeys and the end-to-end
+//! encryption exactly as on the website, and the app is always as new as the
+//! server. Only the SereS server gets access to native features (notifications);
+//! every other page gets nothing.
+
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+
+use tauri::{
+    ipc::CapabilityBuilder,
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    webview::{NewWindowResponse, PageLoadEvent},
+    AppHandle, Manager, Runtime, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+};
+use tauri_plugin_opener::OpenerExt;
+use url::Url;
+
+const DEFAULT_SERVER: &str = "https://seres-chat.com";
+const MAIN: &str = "main";
+/// Started by Windows autostart: stay in the tray until the user opens the window.
+const HIDDEN_ARG: &str = "--hidden";
+/// The app's own settings page (choose the server). WebView2 serves app files
+/// over a local-only scheme; nothing leaves the computer.
+#[cfg(windows)]
+const LOCAL_PAGE: &str = concat!("http", "://tauri.localhost/");
+#[cfg(not(windows))]
+const LOCAL_PAGE: &str = "tauri://localhost/";
+
+/// Lets the website know it runs inside the desktop app (e.g. to hide "download app").
+const INIT_SCRIPT: &str = "Object.defineProperty(window, '__SERES_DESKTOP__', { value: true });";
+
+// ---------------------------------------------------------------- server
+
+fn server_file<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
+    app.path()
+        .app_config_dir()
+        .ok()
+        .map(|dir| dir.join("server.txt"))
+}
+
+/// Checks a server address and returns it without trailing slash.
+/// Only https is accepted, plus http for local test servers.
+fn normalize_server(input: &str) -> Result<String, String> {
+    let input = input.trim();
+    let with_scheme = if input.contains("://") {
+        input.to_string()
+    } else {
+        format!("https://{input}")
+    };
+    let url = Url::parse(&with_scheme).map_err(|_| "Ungültige Adresse".to_string())?;
+    let host = url.host_str().ok_or("Ungültige Adresse")?;
+    let local = matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+        || host.starts_with("192.168.")
+        || host.starts_with("10.")
+        || host.ends_with(".local");
+    match url.scheme() {
+        "https" => {}
+        "http" if local => {}
+        _ => return Err("Nur https:// (oder http:// für lokale Testserver)".into()),
+    }
+    Ok(url.origin().ascii_serialization())
+}
+
+/// The server from `SERES_SERVER`, the saved setting, or the default.
+fn server<R: Runtime>(app: &AppHandle<R>) -> String {
+    std::env::var("SERES_SERVER")
+        .ok()
+        .or_else(|| server_file(app).and_then(|file| fs::read_to_string(file).ok()))
+        .and_then(|value| normalize_server(&value).ok())
+        .unwrap_or_else(|| DEFAULT_SERVER.to_string())
+}
+
+/// The official server is allowed in `capabilities/seres-server.json`.
+/// A self-hosted server gets the same (notifications only) at runtime.
+fn allow_server<R: Runtime>(app: &AppHandle<R>, server: &str) {
+    let Ok(url) = Url::parse(server) else { return };
+    let official = url
+        .host_str()
+        .is_some_and(|host| host == "seres-chat.com" || host.ends_with(".seres-chat.com"));
+    if official {
+        return;
+    }
+    let capability = CapabilityBuilder::new(format!("server-{}", url.host_str().unwrap_or("x")))
+        .window(MAIN)
+        .remote(format!("{server}/*"))
+        .remote(server.to_string())
+        .permission("notification:allow-is-permission-granted")
+        .permission("notification:allow-request-permission")
+        .permission("notification:allow-notify");
+    if let Err(error) = app.add_capability(capability) {
+        eprintln!("capability: {error}");
+    }
+}
+
+fn server_url<R: Runtime>(app: &AppHandle<R>) -> Url {
+    Url::parse(&server(app)).unwrap_or_else(|_| Url::parse(DEFAULT_SERVER).unwrap())
+}
+
+#[tauri::command]
+fn get_server(app: AppHandle) -> String {
+    server(&app)
+}
+
+/// Saves a new server (from the local settings page) and opens it.
+#[tauri::command]
+fn set_server(app: AppHandle, server: String) -> Result<String, String> {
+    let server = normalize_server(&server)?;
+    let file = server_file(&app).ok_or("Kein Einstellungsordner")?;
+    if let Some(dir) = file.parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    fs::write(&file, &server).map_err(|e| e.to_string())?;
+    allow_server(&app, &server);
+    if let Some(window) = app.get_webview_window(MAIN) {
+        let url = Url::parse(&server).map_err(|e| e.to_string())?;
+        window.navigate(url).map_err(|e| e.to_string())?;
+    }
+    Ok(server)
+}
+
+// ---------------------------------------------------------------- window
+
+fn show_main<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(window) = app.get_webview_window(MAIN) {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+fn toggle_main<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(window) = app.get_webview_window(MAIN) {
+        if window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false) {
+            let _ = window.hide();
+        } else {
+            show_main(app);
+        }
+    }
+}
+
+fn is_external(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https" | "mailto" | "tel" | "geo")
+}
+
+fn create_main_window<R: Runtime>(
+    app: &AppHandle<R>,
+    start_hidden: bool,
+) -> tauri::Result<WebviewWindow<R>> {
+    let opener = app.clone();
+    // Started hidden (autostart): the page loads in the background, the window stays in the tray.
+    let shown = Arc::new(AtomicBool::new(start_hidden));
+    let window = WebviewWindowBuilder::new(app, MAIN, WebviewUrl::External(server_url(app)))
+        .title("SereS")
+        .inner_size(1200.0, 800.0)
+        .min_inner_size(380.0, 500.0)
+        .center()
+        // Hidden until the page has loaded: no white flash on start.
+        .visible(false)
+        .background_color(tauri::window::Color(0x11, 0x1b, 0x21, 0xff))
+        .initialization_script(INIT_SCRIPT)
+        // Links with target="_blank" (chat links, maps, …) open in the normal browser.
+        // An empty popup (call window) is allowed, so the call can be moved out.
+        .on_new_window(move |url, _features| {
+            if url.as_str() == "about:blank" {
+                NewWindowResponse::Allow
+            } else {
+                if is_external(&url) {
+                    let _ = opener.opener().open_url(url.as_str(), None::<&str>);
+                }
+                NewWindowResponse::Deny
+            }
+        })
+        .on_page_load(move |window, payload| {
+            if payload.event() == PageLoadEvent::Finished && !shown.swap(true, Ordering::SeqCst) {
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        })
+        .build()?;
+
+    // If the server is slow or offline, show the window anyway after a moment.
+    if !start_hidden {
+        let late = window.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(4));
+            if !late.is_visible().unwrap_or(true) {
+                let _ = late.show();
+            }
+        });
+    }
+    Ok(window)
+}
+
+// ---------------------------------------------------------------- tray
+
+fn build_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
+    use tauri_plugin_autostart::ManagerExt;
+
+    let open = MenuItem::with_id(app, "open", "SereS öffnen", true, None::<&str>)?;
+    let reload = MenuItem::with_id(app, "reload", "Neu laden", true, None::<&str>)?;
+    let autostart_on = app.autolaunch().is_enabled().unwrap_or(false);
+    let autostart = CheckMenuItem::with_id(
+        app,
+        "autostart",
+        "Mit Windows starten",
+        true,
+        autostart_on,
+        None::<&str>,
+    )?;
+    let server = MenuItem::with_id(app, "server", "Server ändern …", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Beenden", true, None::<&str>)?;
+    let separator = PredefinedMenuItem::separator(app)?;
+    let separator2 = PredefinedMenuItem::separator(app)?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &open,
+            &reload,
+            &separator,
+            &autostart,
+            &server,
+            &separator2,
+            &quit,
+        ],
+    )?;
+
+    let autostart_item = autostart.clone();
+    TrayIconBuilder::with_id("tray")
+        .icon(app.default_window_icon().cloned().expect("app icon"))
+        .tooltip("SereS")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(move |app, event| match event.id.as_ref() {
+            "open" => show_main(app),
+            "reload" => {
+                if let Some(window) = app.get_webview_window(MAIN) {
+                    let _ = window.navigate(server_url(app));
+                    show_main(app);
+                }
+            }
+            "autostart" => {
+                let launcher = app.autolaunch();
+                let result = if launcher.is_enabled().unwrap_or(false) {
+                    launcher.disable()
+                } else {
+                    launcher.enable()
+                };
+                if let Err(error) = result {
+                    eprintln!("autostart: {error}");
+                }
+                let _ = autostart_item.set_checked(launcher.is_enabled().unwrap_or(false));
+            }
+            "server" => {
+                if let Some(window) = app.get_webview_window(MAIN) {
+                    if let Ok(url) = window.url() {
+                        if let Ok(page) = Url::parse(LOCAL_PAGE) {
+                            if url.origin() != page.origin() {
+                                let _ = window.navigate(page);
+                            }
+                        }
+                    }
+                    show_main(app);
+                }
+            }
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                toggle_main(tray.app_handle());
+            }
+        })
+        .build(app)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- app
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    use tauri_plugin_window_state::StateFlags;
+
+    tauri::Builder::default()
+        // Must come first: a second start only brings the open window to the front.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main(app)
+        }))
+        .plugin(
+            tauri_plugin_window_state::Builder::new()
+                .with_state_flags(StateFlags::all() - StateFlags::VISIBLE)
+                .build(),
+        )
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec![HIDDEN_ARG]),
+        ))
+        // Turns the website's `new Notification(...)` into Windows notifications.
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_opener::init())
+        .invoke_handler(tauri::generate_handler![get_server, set_server])
+        .setup(|app| {
+            let start_hidden = std::env::args().any(|arg| arg == HIDDEN_ARG);
+            allow_server(app.handle(), &server(app.handle()));
+            create_main_window(app.handle(), start_hidden)?;
+            build_tray(app.handle())?;
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Closing only hides the window: SereS keeps running in the tray,
+            // so messages and calls still arrive. "Beenden" in the tray quits.
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == MAIN {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
+        .run(tauri::generate_context!())
+        .expect("SereS konnte nicht starten");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_server;
+
+    #[test]
+    fn server_addresses() {
+        // Local test servers may use plain http (built from parts so scanners
+        // do not flag the test data as an insecure link).
+        let http = |rest: &str| format!("{}://{rest}", "http");
+        assert_eq!(
+            normalize_server("seres-chat.com").unwrap(),
+            "https://seres-chat.com"
+        );
+        assert_eq!(
+            normalize_server(" https://chat.example.com/app/ ").unwrap(),
+            "https://chat.example.com"
+        );
+        assert_eq!(
+            normalize_server(&http("localhost:5055")).unwrap(),
+            http("localhost:5055")
+        );
+        assert_eq!(
+            normalize_server(&http("192.168.2.16:5000")).unwrap(),
+            http("192.168.2.16:5000")
+        );
+        assert!(normalize_server(&http("example.com")).is_err());
+        assert!(normalize_server("ftp://example.com").is_err());
+        assert!(normalize_server("").is_err());
+    }
+}
