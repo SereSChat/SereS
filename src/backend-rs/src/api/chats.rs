@@ -1248,80 +1248,7 @@ async fn delete_chat_for(state: &AppState, me: &User, chat_id: &str) -> axum::re
             Err(_) => return db_error(),
         };
         if remaining.is_empty() {
-            if sqlx::query(
-                "DELETE FROM message_key_shares WHERE message_id IN (SELECT id FROM messages WHERE chat_id=?)",
-            )
-            .bind(chat_id)
-            .execute(&mut *tx)
-            .await
-            .is_err()
-                || sqlx::query("DELETE FROM receipts WHERE chat_id=?")
-                    .bind(chat_id)
-                    .execute(&mut *tx)
-                    .await
-                    .is_err()
-                || sqlx::query("DELETE FROM scheduled_messages WHERE chat_id=?")
-                    .bind(chat_id)
-                    .execute(&mut *tx)
-                    .await
-                    .is_err()
-                || sqlx::query("DELETE FROM group_bans WHERE chat_id=?")
-                    .bind(chat_id)
-                    .execute(&mut *tx)
-                    .await
-                    .is_err()
-                || sqlx::query(
-                    "DELETE FROM call_signals WHERE call_id IN (SELECT id FROM calls WHERE chat_id=?)",
-                )
-                .bind(chat_id)
-                .execute(&mut *tx)
-                .await
-                .is_err()
-                || sqlx::query(
-                    "DELETE FROM call_participants WHERE call_id IN (SELECT id FROM calls WHERE chat_id=?)",
-                )
-                .bind(chat_id)
-                .execute(&mut *tx)
-                .await
-                .is_err()
-                || sqlx::query("DELETE FROM calls WHERE chat_id=?")
-                    .bind(chat_id)
-                    .execute(&mut *tx)
-                    .await
-                    .is_err()
-                || sqlx::query("DELETE FROM group_avatars WHERE chat_id=?")
-                    .bind(chat_id)
-                    .execute(&mut *tx)
-                    .await
-                    .is_err()
-                || sqlx::query(
-                    "DELETE FROM file_blobs WHERE id IN (SELECT id FROM files WHERE chat_id=?)",
-                )
-                .bind(chat_id)
-                .execute(&mut *tx)
-                .await
-                .is_err()
-                || sqlx::query("DELETE FROM files WHERE chat_id=?")
-                    .bind(chat_id)
-                    .execute(&mut *tx)
-                    .await
-                    .is_err()
-                || sqlx::query("DELETE FROM pinned_messages WHERE chat_id=?")
-                    .bind(chat_id)
-                    .execute(&mut *tx)
-                    .await
-                    .is_err()
-                || sqlx::query("DELETE FROM messages WHERE chat_id=?")
-                    .bind(chat_id)
-                    .execute(&mut *tx)
-                    .await
-                    .is_err()
-                || sqlx::query("DELETE FROM chats WHERE id=?")
-                    .bind(chat_id)
-                    .execute(&mut *tx)
-                    .await
-                    .is_err()
-            {
+            if purge_chat(&mut tx, chat_id).await.is_err() {
                 return db_error();
             }
         } else {
@@ -1390,6 +1317,104 @@ async fn delete_chat_for(state: &AppState, me: &User, chat_id: &str) -> axum::re
         crate::api::apns::calls_stopped_ringing(state.db.clone(), None);
     }
     json_ok(json!({"message":"Chat deleted successfully"})).into_response()
+}
+/// Removes a chat with everything in it (messages, files, calls, pins...).
+async fn purge_chat(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    chat_id: &str,
+) -> Result<(), sqlx::Error> {
+    for sql in [
+        "DELETE FROM message_key_shares WHERE message_id IN (SELECT id FROM messages WHERE chat_id=?)",
+        "DELETE FROM receipts WHERE chat_id=?",
+        "DELETE FROM scheduled_messages WHERE chat_id=?",
+        "DELETE FROM group_bans WHERE chat_id=?",
+        "DELETE FROM call_signals WHERE call_id IN (SELECT id FROM calls WHERE chat_id=?)",
+        "DELETE FROM call_participants WHERE call_id IN (SELECT id FROM calls WHERE chat_id=?)",
+        "DELETE FROM calls WHERE chat_id=?",
+        "DELETE FROM group_avatars WHERE chat_id=?",
+        "DELETE FROM file_blobs WHERE id IN (SELECT id FROM files WHERE chat_id=?)",
+        "DELETE FROM files WHERE chat_id=?",
+        "DELETE FROM pinned_messages WHERE chat_id=?",
+        "DELETE FROM messages WHERE chat_id=?",
+        "DELETE FROM chat_members WHERE chat_id=?",
+        "DELETE FROM chats WHERE id=?",
+    ] {
+        sqlx::query(sql).bind(chat_id).execute(&mut **tx).await?;
+    }
+    Ok(())
+}
+
+/// Deleting an account: direct chats go completely (the other person can't
+/// write to a deleted account anyway), groups lose this member (the oldest
+/// member becomes owner, an empty group goes), and everything this account
+/// sent or uploaded in the remaining groups is emptied.
+pub(crate) async fn remove_user_from_chats(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    user_id: &str,
+    display_name: &str,
+) -> Result<(), sqlx::Error> {
+    let chats = sqlx::query(
+        "SELECT c.id, c.type, c.owner_id, m.role FROM chat_members m JOIN chats c ON c.id=m.chat_id WHERE m.user_id=?",
+    )
+    .bind(user_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    for chat in chats {
+        let chat_id: String = chat.try_get("id")?;
+        if chat.try_get::<String, _>("type")? != "group" {
+            purge_chat(tx, &chat_id).await?;
+            continue;
+        }
+        sqlx::query("DELETE FROM chat_members WHERE chat_id=? AND user_id=?")
+            .bind(&chat_id)
+            .bind(user_id)
+            .execute(&mut **tx)
+            .await?;
+        crate::api::calls::remove_user_from_chat_calls(tx, &chat_id, user_id).await?;
+        let next_owner = sqlx::query_scalar::<_, String>(
+            "SELECT user_id FROM chat_members WHERE chat_id=? ORDER BY CASE WHEN role='owner' THEN 0 ELSE 1 END, joined_at, user_id COLLATE NOCASE LIMIT 1",
+        )
+        .bind(&chat_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let Some(next_owner) = next_owner else {
+            purge_chat(tx, &chat_id).await?;
+            continue;
+        };
+        let was_owner = chat.try_get::<Option<String>, _>("owner_id")?.as_deref() == Some(user_id)
+            || chat.try_get::<String, _>("role")? == "owner";
+        if was_owner {
+            sqlx::query("UPDATE chats SET owner_id=? WHERE id=?")
+                .bind(&next_owner)
+                .bind(&chat_id)
+                .execute(&mut **tx)
+                .await?;
+            sqlx::query("UPDATE chat_members SET role='owner' WHERE chat_id=? AND user_id=?")
+                .bind(&chat_id)
+                .bind(&next_owner)
+                .execute(&mut **tx)
+                .await?;
+        }
+        system_message(tx, &chat_id, "left", json!({"actor": display_name})).await?;
+    }
+    let rev = next_rev(tx).await?;
+    sqlx::query("UPDATE messages SET deleted=1,payload=NULL,rev=? WHERE sender_id=? AND deleted=0")
+        .bind(rev)
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await?;
+    for sql in [
+        "DELETE FROM file_blobs WHERE id IN (SELECT id FROM files WHERE uploader_id=?)",
+        "DELETE FROM files WHERE uploader_id=?",
+        "DELETE FROM message_key_shares WHERE recipient_id=?1 OR sharer_id=?1",
+        "DELETE FROM scheduled_messages WHERE sender_id=?",
+        "DELETE FROM receipts WHERE user_id=?",
+        "DELETE FROM group_bans WHERE user_id=?",
+        "DELETE FROM call_signals WHERE from_id=?1 OR to_id=?1",
+    ] {
+        sqlx::query(sql).bind(user_id).execute(&mut **tx).await?;
+    }
+    Ok(())
 }
 async fn target_member(pool: &SqlitePool, body: &Value) -> ApiResult<(String, String)> {
     let name = body

@@ -405,6 +405,21 @@ const SeresCrypto = (() => {
     return digits.slice(0, 3) + " " + digits.slice(3);
   }
 
+  /**
+   * Twelve digits for linking between two browsers: the first six are the
+   * same as linkCheckCode (the app shows only those), the other six come from
+   * further bytes of the same hash. A server would have to find a key that
+   * matches all twelve within the few minutes a link is open, which a table
+   * of six-digit codes no longer gets it.
+   */
+  async function linkCheckCodeLong(publicB64: string): Promise<string> {
+    const digest = new Uint8Array(await subtle.digest("SHA-256", encoder.encode("seres-link-check-v1|" + publicB64)));
+    const part = (i: number) => String(((digest[i] << 16) | (digest[i + 1] << 8) | digest[i + 2]) % 1000000).padStart(6, "0");
+    const a = part(0);
+    const b = part(3);
+    return [a.slice(0, 3), a.slice(3), b.slice(0, 3), b.slice(3)].join(" ");
+  }
+
   function linkAad(userId: string, devicePub: string, epub: string) {
     return encoder.encode(["seres-link-v2", userId, devicePub, epub].join("|"));
   }
@@ -1153,6 +1168,7 @@ const SeresCrypto = (() => {
     newLinkKeyPair,
     linkPubHash,
     linkCheckCode,
+    linkCheckCodeLong,
     sealPrivateKeys,
     openSealedIdentity,
     openLinkTrust,
