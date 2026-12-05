@@ -48,17 +48,10 @@ The CI job "Microsoft-Store-Paket (MSIX)" builds the Store version (`--features 
 `SereS_<version>.0_x64.msix` as the `SereS-Store` artifact. Upload that file in Partner Center.
 The Store signs it, so no own certificate is needed.
 
-Before the first upload, copy the values from Partner Center → Product management → Product
-identity into repository variables (Settings → Secrets and variables → Actions → Variables):
-
-| Variable | Partner Center field | Example |
-| --- | --- | --- |
-| `MSSTORE_IDENTITY_NAME` | Package/Identity/Name | `12345SereS.SereS` |
-| `MSSTORE_PUBLISHER` | Package/Identity/Publisher | `CN=1A2B3C4D-…` |
-| `MSSTORE_PUBLISHER_NAME` | Package/Properties/PublisherDisplayName | `SereS` |
-
-Then run the workflow again ("Run workflow"). Without them the package uses placeholders and the
-Store rejects it.
+The product identity from Partner Center (Product management → Product identity) is in
+[`msix/store-identity.json`](msix/store-identity.json). If it changes (for example a new publisher
+display name), update that file, or set the repository variables `MSSTORE_IDENTITY_NAME`,
+`MSSTORE_PUBLISHER` or `MSSTORE_PUBLISHER_NAME`, which take precedence.
 
 Differences of the Store version:
 

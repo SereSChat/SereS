@@ -8,9 +8,13 @@ param(
 )
 $ErrorActionPreference = "Stop"
 
-if (-not $IdentityName) { $IdentityName = "SereS.SereS"; Write-Warning "MSSTORE_IDENTITY_NAME fehlt, Platzhalter wird benutzt" }
-if (-not $Publisher) { $Publisher = "CN=SereS"; Write-Warning "MSSTORE_PUBLISHER fehlt, Platzhalter wird benutzt" }
-if (-not $PublisherName) { $PublisherName = "SereS" }
+# Product identity from Partner Center (public values, not secrets).
+# Repository variables override the file.
+$identity = Get-Content msix/store-identity.json -Raw | ConvertFrom-Json
+if (-not $IdentityName) { $IdentityName = $identity.identityName }
+if (-not $Publisher) { $Publisher = $identity.publisher }
+if (-not $PublisherName) { $PublisherName = $identity.publisherName }
+Write-Host "Identity: $IdentityName / $Publisher / $PublisherName"
 
 $conf = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
 # The Store wants four numbers, the last one 0.
