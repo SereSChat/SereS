@@ -1,30 +1,29 @@
 <!doctype html>
-<html lang="de">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>SereS – Datenschutzerklärung / Privacy Policy</title>
-    <meta name="description" content="Datenschutzerklärung von SereS / Privacy policy of SereS" />
+    <title>SereS – Privacy Policy</title>
+    <meta name="description" content="Datenschutzerklärung von SereS / Privacy policy of SereS / Politique de confidentialité de SereS" />
     <link rel="icon" type="image/png" href="assets/favicon.png" />
     <style>
-      :root { color-scheme: light dark; --bg: #f6f7fb; --card: #ffffff; --text: #1d2130; --muted: #5b6275; --accent: #5865f2; --line: #e2e5ee; --mark: #fff3bf; }
-      @media (prefers-color-scheme: dark) { :root { --bg: #14161d; --card: #1d2029; --text: #e8eaf2; --muted: #a2a8b8; --accent: #8c96ff; --line: #2c303c; --mark: #5c4b00; } }
+      :root { color-scheme: light dark; --bg: #f6f7fb; --card: #ffffff; --text: #1d2130; --muted: #5b6275; --accent: #5865f2; --line: #e2e5ee; }
+      @media (prefers-color-scheme: dark) { :root { --bg: #14161d; --card: #1d2029; --text: #e8eaf2; --muted: #a2a8b8; --accent: #8c96ff; --line: #2c303c; } }
       * { box-sizing: border-box; }
+      [hidden] { display: none !important; }
       body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
       main { max-width: 820px; margin: 0 auto; padding: 24px 18px 64px; }
       .top { display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-between; align-items: center; margin-bottom: 18px; }
       .top a { color: var(--accent); text-decoration: none; font-weight: 600; }
-      .langs a { margin-left: 14px; }
-      article { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 8px 26px 26px; margin-bottom: 28px; }
+      .top select { font: inherit; color: var(--text); background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; }
+      article { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 8px 26px 26px; }
       h1 { font-size: 1.8rem; margin: 18px 0 4px; }
       h2 { font-size: 1.2rem; margin: 28px 0 6px; padding-top: 14px; border-top: 1px solid var(--line); }
       h3 { font-size: 1rem; margin: 18px 0 4px; }
-      p, li { color: var(--text); }
       .muted { color: var(--muted); }
       ul { padding-left: 1.3em; }
       li { margin: 4px 0; }
       a { color: var(--accent); }
-      mark { background: var(--mark); color: inherit; padding: 0 3px; border-radius: 3px; }
       .box { border-left: 4px solid var(--accent); padding: 4px 14px; margin: 14px 0; background: color-mix(in srgb, var(--accent) 8%, transparent); border-radius: 6px; }
     </style>
   </head>
@@ -32,11 +31,13 @@
     <main>
       <nav class="top">
         <a href="index.html">← SereS</a>
-        <span class="langs"><a href="#de" hreflang="de">Deutsch</a><a href="#en" hreflang="en">English</a></span>
+        <select id="privacy-language" aria-label="Language / Sprache / Langue" hidden>
+          <option value="de">Deutsch</option>
+          <option value="en">English</option>
+          <option value="fr">Français</option>
+        </select>
       </nav>
-
-      <!-- ===================== DEUTSCH ===================== -->
-      <article id="de" lang="de">
+      <article id="de" data-lang="de" lang="de" hidden>
         <h1>Datenschutzerklärung</h1>
         <p class="muted">Stand: 5. Dezember 2026</p>
 
@@ -45,11 +46,9 @@
         </div>
 
         <h2>1. Wer ist verantwortlich?</h2>
-        <p>Verantwortlich für die Bearbeitung deiner Daten auf dieser SereS-Instanz ist:</p>
-        <p><mark>[Name / Firma]</mark><br /><mark>[Strasse und Hausnummer]</mark><br /><mark>[PLZ Ort], Schweiz</mark><br />E-Mail: <mark>[datenschutz@example.ch]</mark></p>
-        <p>Wir sitzen in der Schweiz. Es gilt das Schweizer Datenschutzgesetz (DSG). Für Nutzerinnen und Nutzer in der EU und im EWR gilt zusätzlich die Datenschutz-Grundverordnung (DSGVO).</p>
-        <p><mark>[Falls nötig: Vertreter in der EU nach Art. 27 DSGVO – Name, Adresse, E-Mail]</mark></p>
-        <p>SereS ist Open Source. Wer SereS auf einem eigenen Server betreibt, ist für diesen Server selbst verantwortlich. Diese Erklärung gilt für die Instanz unter <a href="https://seres-chat.com">seres-chat.com</a> und für die SereS-Apps, die sich mit ihr verbinden.</p>
+        <p>Verantwortlich ist das SereS-Team, das die Instanz unter <a href="https://beta.seres-chat.com">beta.seres-chat.com</a> (erreichbar auch über seres-chat.com) und die SereS-Apps betreibt. Wir sitzen in der Schweiz. Es gilt das Schweizer Datenschutzgesetz (DSG). Für Nutzerinnen und Nutzer in der EU und im EWR gilt zusätzlich die Datenschutz-Grundverordnung (DSGVO).</p>
+        <p><strong>Kontakt:</strong> Eröffne ein Ticket auf unserem <a href="https://discord.gg/vx3vKcp2Kq" rel="noopener noreferrer">Discord-Server</a>. Du findest uns auch auf <a href="https://github.com/SereSChat/SereS" rel="noopener noreferrer">GitHub</a>.</p>
+        <p>SereS ist Open Source. Wer SereS auf einem eigenen Server betreibt, ist für diesen Server selbst verantwortlich.</p>
 
         <h2>2. Welche Daten wir speichern</h2>
 
@@ -71,7 +70,7 @@
 
         <h3>Nachrichten, Dateien und Chats</h3>
         <ul>
-          <li>Inhalte von Nachrichten, Dateien, Bildern, Sprachnachrichten, Umfragen, Standorten (einmalig oder live), Link-Vorschauen und geplanten Nachrichten sind <strong>Ende-zu-Ende-verschlüsselt</strong>. Wir speichern sie nur verschlüsselt, bis sie zugestellt bzw. gelöscht sind.</li>
+          <li>Inhalte von Nachrichten, Dateien, Bildern, Sprachnachrichten, Umfragen, Standorten (einmalig oder live), Link-Vorschauen und geplanten Nachrichten sind <strong>Ende-zu-Ende-verschlüsselt</strong>. Wir speichern sie nur verschlüsselt.</li>
           <li>Was wir sehen können (Metadaten): in welchem Chat wer wann etwas geschickt hat, die Grösse von Dateien, ob eine Nachricht bearbeitet oder gelöscht wurde, Zustell- und Lesebestätigungen, angepinnte Nachrichten und Einstellungen für verschwindende Nachrichten.</li>
           <li>Bei Gruppen: Name, Gruppenbild, Mitglieder, Rollen, Einladungslinks und Sperren. Gruppenname und Gruppenbild sind nicht Ende-zu-Ende-verschlüsselt.</li>
         </ul>
@@ -85,16 +84,12 @@
         <h3>Anrufe</h3>
         <ul>
           <li>Wer wann in welchem Chat angerufen hat, wer teilgenommen hat und wie lange.</li>
-          <li>Ton, Video und Bildschirmfreigabe gehen verschlüsselt (WebRTC) direkt zwischen den Geräten. Klappt das nicht direkt, leitet unser TURN-Server die verschlüsselten Daten weiter. Er kann den Inhalt nicht sehen, aber die IP-Adressen der Geräte.</li>
+          <li>Ton, Video und Bildschirmfreigabe gehen verschlüsselt (WebRTC) direkt zwischen den Geräten. Klappt das nicht direkt, leitet unser TURN-Server die verschlüsselten Daten weiter. Er kann den Inhalt nicht sehen, aber die IP-Adressen der Geräte. Er schreibt Verbindungen mit IP-Adressen ins Systemprotokoll des Servers.</li>
           <li>Die Verbindungsdaten zum Aufbau eines Anrufs werden kurz nach dem Anruf gelöscht.</li>
         </ul>
 
-        <h3>IP-Adressen und Protokolle</h3>
-        <ul>
-          <li>Deine IP-Adresse wird kurzzeitig im Arbeitsspeicher genutzt, um Missbrauch zu bremsen (zum Beispiel zu viele Anmeldeversuche). Sie wird nicht in der Datenbank gespeichert.</li>
-          <li>Der TURN-Server schreibt Verbindungen (mit IP-Adressen) ins Systemprotokoll. Diese Protokolle werden nach <mark>[X Tagen]</mark> gelöscht.</li>
-          <li><mark>[Falls zutreffend: Unser Hoster bzw. Cloudflare sieht beim Verbindungsaufbau ebenfalls deine IP-Adresse und kann sie kurz protokollieren, siehe Abschnitt 4.]</mark></li>
-        </ul>
+        <h3>IP-Adressen</h3>
+        <p>Deine IP-Adresse wird kurzzeitig im Arbeitsspeicher genutzt, um Missbrauch zu bremsen (zum Beispiel zu viele Anmeldeversuche). Sie wird nicht in unserer Datenbank gespeichert. Cloudflare sieht sie beim Verbindungsaufbau ebenfalls (siehe Abschnitt 4).</p>
 
         <h3>Auf deinem Gerät</h3>
         <ul>
@@ -107,21 +102,19 @@
         <ul>
           <li>Um SereS bereitzustellen: Konto, Anmeldung, Chats, Anrufe, Geräte koppeln, Benachrichtigungen.</li>
           <li>Für Sicherheit: Schutz vor Missbrauch und Angriffen, Wiederherstellung deines Kontos.</li>
-          <li>Um dir E-Mails zu schicken, die du anforderst (Passwort zurücksetzen). Wir schicken keine Werbung.</li>
+          <li>Um dir E-Mails zu schicken, die du anforderst (Passwort zurücksetzen, Absender no-reply@seres-chat.com). Wir schicken keine Werbung.</li>
         </ul>
         <p><strong>Rechtsgrundlagen (DSGVO):</strong> Vertrag bzw. Nutzung des Dienstes (Art. 6 Abs. 1 lit. b), berechtigtes Interesse an einem sicheren Betrieb (Art. 6 Abs. 1 lit. f) und deine Einwilligung für Push-Benachrichtigungen und gespeicherte Einstellungen (Art. 6 Abs. 1 lit. a). Eine Einwilligung kannst du jederzeit widerrufen. Nach dem Schweizer DSG bearbeiten wir Daten nur für diese erkennbaren Zwecke und nicht mehr als nötig.</p>
 
         <h2>4. Dienste anderer Anbieter</h2>
         <ul>
-          <li><strong>Hosting:</strong> Der Server läuft bei <mark>[Hoster / eigener Server, Land]</mark>.</li>
-          <li><mark>[Falls genutzt:] <strong>Cloudflare</strong> (Cloudflare, Inc., USA) leitet die Verbindung zu unserem Server weiter (Tunnel). Cloudflare sieht dabei deine IP-Adresse und technische Verbindungsdaten, aber nicht den Inhalt deiner Nachrichten.</mark></li>
-          <li><strong>Verbindungsprüfung bei Anrufen (STUN):</strong> Damit Geräte sich direkt verbinden können, fragt die App einen STUN-Server nach der eigenen öffentlichen IP-Adresse. Das ist <mark>[unser eigener Server / stun.cloudflare.com]</mark>.</li>
+          <li><strong>Cloudflare</strong> (Cloudflare, Inc., USA) leitet die Verbindung zu unserem Server weiter und schützt ihn vor Angriffen. Cloudflare sieht dabei deine IP-Adresse und technische Verbindungsdaten, aber nicht den Inhalt deiner Nachrichten.</li>
+          <li><strong>Verbindungsprüfung bei Anrufen (STUN):</strong> Damit Geräte sich direkt verbinden können, fragt die App einen STUN-Server nach der eigenen öffentlichen IP-Adresse. Das ist unser eigener Server oder der STUN-Dienst von Cloudflare.</li>
           <li><strong>Push-Benachrichtigungen im Browser:</strong> Wenn du sie einschaltest, schickt dein Browser-Hersteller sie zu (zum Beispiel Google, Mozilla, Apple oder Microsoft). Die Benachrichtigung ist für dein Gerät verschlüsselt und enthält nur, wer schreibt oder anruft, nie den Text einer Nachricht.</li>
           <li><strong>Push-Benachrichtigungen in der iOS-App:</strong> Apple (Apple Push Notification Service) stellt sie zu. Dabei sieht Apple den Namen der Person bzw. Gruppe, die schreibt oder anruft, aber nie den Text einer Nachricht.</li>
           <li><strong>Link-Vorschau:</strong> Wenn du einen Link schickst, ruft unser Server die Seite ab und liest Titel, Beschreibung und ein kleines Bild. Die Website sieht dabei nur unseren Server, nicht dich. Wir speichern den Link nicht. Die Vorschau reist verschlüsselt in deiner Nachricht mit.</li>
           <li><strong>Karten für Standorte:</strong> Zeigt die App einen geteilten Standort an, lädt dein Gerät Kartenbilder von OpenStreetMap (OpenStreetMap Foundation, Grossbritannien). OpenStreetMap sieht dabei deine IP-Adresse und den Kartenausschnitt. Tippst du auf „In Google Maps / Apple Karten öffnen“, gelten deren Datenschutzregeln.</li>
           <li><strong>Matrix (freiwillig):</strong> Wenn du im Matrix-Bereich ein Matrix-Konto verbindest, spricht dein Gerät direkt mit dem Matrix-Server, den du wählst. Unser Server bekommt davon nichts. Für diese Daten gelten die Regeln deines Matrix-Servers. Das gilt auch für Anruf-Links zu Jitsi Meet oder Element Call.</li>
-          <li><strong>E-Mail:</strong> E-Mails verschicken wir über <mark>[unseren eigenen Mailserver / Anbieter]</mark>.</li>
         </ul>
         <p><strong>Übermittlung ins Ausland:</strong> Einige dieser Anbieter sitzen ausserhalb der Schweiz und der EU, vor allem in den USA. Wir übermitteln Daten dorthin nur, wenn ein angemessener Schutz besteht, zum Beispiel über das Swiss-U.S. bzw. EU-U.S. Data Privacy Framework oder Standardvertragsklauseln. Für Grossbritannien gibt es einen Angemessenheitsbeschluss.</p>
 
@@ -135,13 +128,13 @@
         </ul>
 
         <h2>6. Konto löschen</h2>
-        <p>Schreib uns von der E-Mail-Adresse deines Kontos an <mark>[datenschutz@example.ch]</mark>. Wir löschen dein Konto und die dazugehörigen Daten innerhalb von 30 Tagen. Nachrichten, die du an andere geschickt hast, bleiben bei ihnen (verschlüsselt) erhalten, so wie bei jedem Messenger.</p>
+        <p>Eröffne ein Ticket auf unserem <a href="https://discord.gg/vx3vKcp2Kq" rel="noopener noreferrer">Discord-Server</a> und nenne deinen Benutzernamen. Damit wir sicher sind, dass das Konto dir gehört, bestätigen wir die Anfrage über die E-Mail-Adresse deines Kontos. Wir löschen dein Konto und die dazugehörigen Daten innerhalb von 30 Tagen. Nachrichten, die du an andere geschickt hast, bleiben bei ihnen (verschlüsselt) erhalten, so wie bei jedem Messenger.</p>
 
         <h2>7. Sicherheit</h2>
         <p>Verbindungen laufen verschlüsselt (HTTPS). Inhalte sind Ende-zu-Ende-verschlüsselt, und die Schlüssel verlassen dein Gerät nur verschlüsselt. SereS warnt dich, wenn sich der Schlüssel eines Kontakts ändert. Trotzdem gibt es keine absolute Sicherheit. Schütze dein Passwort und deine Geräte.</p>
 
         <h2>8. Deine Rechte</h2>
-        <p>Du kannst jederzeit Auskunft über deine Daten verlangen, falsche Daten berichtigen und Daten löschen lassen. Nach der DSGVO hast du zudem das Recht auf Einschränkung, Datenübertragbarkeit und Widerspruch. Schreib uns dafür an <mark>[datenschutz@example.ch]</mark>.</p>
+        <p>Du kannst jederzeit Auskunft über deine Daten verlangen, falsche Daten berichtigen und Daten löschen lassen. Nach der DSGVO hast du zudem das Recht auf Einschränkung, Datenübertragbarkeit und Widerspruch. Melde dich dafür über ein Ticket auf unserem <a href="https://discord.gg/vx3vKcp2Kq" rel="noopener noreferrer">Discord-Server</a>.</p>
         <p>Du kannst dich auch bei einer Aufsichtsbehörde beschweren: in der Schweiz beim Eidgenössischen Datenschutz- und Öffentlichkeitsbeauftragten (EDÖB, <a href="https://www.edoeb.admin.ch" rel="noopener noreferrer">edoeb.admin.ch</a>), in der EU bei der Datenschutzbehörde deines Landes.</p>
 
         <h2>9. Kinder</h2>
@@ -150,9 +143,7 @@
         <h2>10. Änderungen</h2>
         <p>Wenn sich SereS ändert, passen wir diese Erklärung an. Das Datum oben zeigt den aktuellen Stand. Bei wichtigen Änderungen informieren wir dich in der App.</p>
       </article>
-
-      <!-- ===================== ENGLISH ===================== -->
-      <article id="en" lang="en">
+      <article id="en" data-lang="en" lang="en">
         <h1>Privacy Policy</h1>
         <p class="muted">Last updated: 5 December 2026</p>
 
@@ -161,11 +152,9 @@
         </div>
 
         <h2>1. Who is responsible?</h2>
-        <p>The controller for your data on this SereS instance is:</p>
-        <p><mark>[Name / company]</mark><br /><mark>[Street and number]</mark><br /><mark>[Postcode, town], Switzerland</mark><br />E-mail: <mark>[privacy@example.ch]</mark></p>
-        <p>We are based in Switzerland. The Swiss Federal Act on Data Protection (FADP) applies. For users in the EU and EEA, the General Data Protection Regulation (GDPR) applies as well.</p>
-        <p><mark>[If required: EU representative under Art. 27 GDPR – name, address, e-mail]</mark></p>
-        <p>SereS is open source. Anyone running SereS on their own server is responsible for that server. This policy covers the instance at <a href="https://seres-chat.com">seres-chat.com</a> and the SereS apps that connect to it.</p>
+        <p>The controller is the SereS team, which runs the instance at <a href="https://beta.seres-chat.com">beta.seres-chat.com</a> (also reachable via seres-chat.com) and the SereS apps. We are based in Switzerland. The Swiss Federal Act on Data Protection (FADP) applies. For users in the EU and EEA, the General Data Protection Regulation (GDPR) applies as well.</p>
+        <p><strong>Contact:</strong> Open a ticket on our <a href="https://discord.gg/vx3vKcp2Kq" rel="noopener noreferrer">Discord server</a>. You can also find us on <a href="https://github.com/SereSChat/SereS" rel="noopener noreferrer">GitHub</a>.</p>
+        <p>SereS is open source. Anyone running SereS on their own server is responsible for that server.</p>
 
         <h2>2. What we store</h2>
 
@@ -187,7 +176,7 @@
 
         <h3>Messages, files and chats</h3>
         <ul>
-          <li>The contents of messages, files, images, voice messages, polls, locations (one-off or live), link previews and scheduled messages are <strong>end-to-end encrypted</strong>. We only store them encrypted until they are delivered or deleted.</li>
+          <li>The contents of messages, files, images, voice messages, polls, locations (one-off or live), link previews and scheduled messages are <strong>end-to-end encrypted</strong>. We only store them encrypted.</li>
           <li>What we can see (metadata): who sent something in which chat and when, file sizes, whether a message was edited or deleted, delivery and read receipts, pinned messages and disappearing-message settings.</li>
           <li>For groups: name, group picture, members, roles, invite links and bans. Group names and pictures are not end-to-end encrypted.</li>
         </ul>
@@ -201,16 +190,12 @@
         <h3>Calls</h3>
         <ul>
           <li>Who called in which chat and when, who took part and for how long.</li>
-          <li>Audio, video and screen sharing travel encrypted (WebRTC) directly between devices. If a direct connection doesn't work, our TURN server relays the encrypted data. It can't see the content, but it does see the devices' IP addresses.</li>
+          <li>Audio, video and screen sharing travel encrypted (WebRTC) directly between devices. If a direct connection doesn't work, our TURN server relays the encrypted data. It can't see the content, but it does see the devices' IP addresses. It writes connections with IP addresses to the server's system log.</li>
           <li>The data used to set up a call is deleted shortly after the call.</li>
         </ul>
 
-        <h3>IP addresses and logs</h3>
-        <ul>
-          <li>Your IP address is used briefly in memory to slow down abuse (for example, too many login attempts). It is not stored in the database.</li>
-          <li>The TURN server writes connections (with IP addresses) to the system log. These logs are deleted after <mark>[X days]</mark>.</li>
-          <li><mark>[If applicable: our hosting provider or Cloudflare also sees your IP address when you connect and may log it briefly, see section 4.]</mark></li>
-        </ul>
+        <h3>IP addresses</h3>
+        <p>Your IP address is used briefly in memory to slow down abuse (for example, too many login attempts). It is not stored in our database. Cloudflare also sees it when you connect (see section 4).</p>
 
         <h3>On your device</h3>
         <ul>
@@ -223,21 +208,19 @@
         <ul>
           <li>To provide SereS: account, login, chats, calls, device linking and notifications.</li>
           <li>For security: protecting against abuse and attacks, and recovering your account.</li>
-          <li>To send e-mails you ask for (password reset). We don't send marketing e-mails.</li>
+          <li>To send e-mails you ask for (password reset, sender no-reply@seres-chat.com). We don't send marketing e-mails.</li>
         </ul>
         <p><strong>Legal bases (GDPR):</strong> contract / use of the service (Art. 6(1)(b)), our legitimate interest in running a secure service (Art. 6(1)(f)) and your consent for push notifications and stored preferences (Art. 6(1)(a)). You can withdraw consent at any time. Under the Swiss FADP we only process data for these recognisable purposes and no more than necessary.</p>
 
         <h2>4. Services from other providers</h2>
         <ul>
-          <li><strong>Hosting:</strong> The server runs at <mark>[hosting provider / own server, country]</mark>.</li>
-          <li><mark>[If used:] <strong>Cloudflare</strong> (Cloudflare, Inc., USA) forwards the connection to our server (tunnel). Cloudflare sees your IP address and technical connection data, but not the content of your messages.</mark></li>
-          <li><strong>Connection check for calls (STUN):</strong> So devices can connect directly, the app asks a STUN server for its own public IP address. This is <mark>[our own server / stun.cloudflare.com]</mark>.</li>
+          <li><strong>Cloudflare</strong> (Cloudflare, Inc., USA) forwards the connection to our server and protects it against attacks. Cloudflare sees your IP address and technical connection data, but not the content of your messages.</li>
+          <li><strong>Connection check for calls (STUN):</strong> So devices can connect directly, the app asks a STUN server for its own public IP address. This is our own server or Cloudflare's STUN service.</li>
           <li><strong>Browser push notifications:</strong> If you turn them on, your browser vendor delivers them (for example Google, Mozilla, Apple or Microsoft). The notification is encrypted for your device and only says who is writing or calling, never the text of a message.</li>
           <li><strong>Push notifications in the iOS app:</strong> Apple (Apple Push Notification service) delivers them. Apple can see the name of the person or group writing or calling, but never the text of a message.</li>
           <li><strong>Link previews:</strong> When you send a link, our server fetches the page and reads its title, description and a small image. The website only sees our server, not you. We don't store the link. The preview travels encrypted inside your message.</li>
           <li><strong>Maps for locations:</strong> When the app shows a shared location, your device loads map images from OpenStreetMap (OpenStreetMap Foundation, United Kingdom). OpenStreetMap sees your IP address and the map area. If you tap "Open in Google Maps / Apple Maps", their privacy rules apply.</li>
           <li><strong>Matrix (optional):</strong> If you connect a Matrix account in the Matrix tab, your device talks directly to the Matrix server you choose. Our server receives none of it. The rules of your Matrix server apply to that data. The same goes for call links to Jitsi Meet or Element Call.</li>
-          <li><strong>E-mail:</strong> We send e-mails through <mark>[our own mail server / provider]</mark>.</li>
         </ul>
         <p><strong>Transfers abroad:</strong> Some of these providers are outside Switzerland and the EU, mainly in the USA. We only transfer data there where adequate protection exists, for example through the Swiss-U.S. or EU-U.S. Data Privacy Framework or standard contractual clauses. The United Kingdom has an adequacy decision.</p>
 
@@ -251,13 +234,13 @@
         </ul>
 
         <h2>6. Deleting your account</h2>
-        <p>Write to us at <mark>[privacy@example.ch]</mark> from your account's e-mail address. We delete your account and its data within 30 days. Messages you sent to others stay with them (encrypted), as with any messenger.</p>
+        <p>Open a ticket on our <a href="https://discord.gg/vx3vKcp2Kq" rel="noopener noreferrer">Discord server</a> and give your username. To make sure the account is yours, we confirm the request through your account's e-mail address. We delete your account and its data within 30 days. Messages you sent to others stay with them (encrypted), as with any messenger.</p>
 
         <h2>7. Security</h2>
         <p>Connections are encrypted (HTTPS). Content is end-to-end encrypted, and keys only leave your device in encrypted form. SereS warns you when a contact's key changes. Still, no system is perfectly secure. Protect your password and your devices.</p>
 
         <h2>8. Your rights</h2>
-        <p>You can ask at any time what data we hold about you, have wrong data corrected and have data deleted. Under the GDPR you also have the right to restriction, data portability and to object. Write to us at <mark>[privacy@example.ch]</mark>.</p>
+        <p>You can ask at any time what data we hold about you, have wrong data corrected and have data deleted. Under the GDPR you also have the right to restriction, data portability and to object. Contact us through a ticket on our <a href="https://discord.gg/vx3vKcp2Kq" rel="noopener noreferrer">Discord server</a>.</p>
         <p>You can also complain to a supervisory authority: in Switzerland the Federal Data Protection and Information Commissioner (FDPIC, <a href="https://www.edoeb.admin.ch" rel="noopener noreferrer">edoeb.admin.ch</a>), in the EU the data protection authority of your country.</p>
 
         <h2>9. Children</h2>
@@ -266,6 +249,114 @@
         <h2>10. Changes</h2>
         <p>When SereS changes, we update this policy. The date at the top shows the current version. We tell you in the app about important changes.</p>
       </article>
+      <article id="fr" data-lang="fr" lang="fr" hidden>
+        <h1>Politique de confidentialité</h1>
+        <p class="muted">Mise à jour : 5 décembre 2026</p>
+
+        <div class="box">
+          <p><strong>En bref :</strong> tes messages, fichiers, messages vocaux, sondages et positions sont chiffrés de bout en bout. Nous ne pouvons pas les lire. Nous ne conservons que ce dont SereS a besoin pour fonctionner : ton compte, tes contacts et tes discussions, ainsi que des données techniques comme les horodatages. Il n'y a ni publicité, ni pistage, ni outil d'analyse. Nous ne vendons aucune donnée.</p>
+        </div>
+
+        <h2>1. Qui est responsable ?</h2>
+        <p>Le responsable est l'équipe SereS, qui exploite l'instance <a href="https://beta.seres-chat.com">beta.seres-chat.com</a> (aussi accessible via seres-chat.com) et les applications SereS. Nous sommes établis en Suisse. La loi suisse sur la protection des données (LPD) s'applique. Pour les utilisateurs de l'UE et de l'EEE, le Règlement général sur la protection des données (RGPD) s'applique également.</p>
+        <p><strong>Contact :</strong> ouvre un ticket sur notre <a href="https://discord.gg/vx3vKcp2Kq" rel="noopener noreferrer">serveur Discord</a>. Tu nous trouves aussi sur <a href="https://github.com/SereSChat/SereS" rel="noopener noreferrer">GitHub</a>.</p>
+        <p>SereS est open source. Quiconque exploite SereS sur son propre serveur est responsable de ce serveur.</p>
+
+        <h2>2. Les données que nous conservons</h2>
+
+        <h3>Compte</h3>
+        <ul>
+          <li>Nom d'utilisateur, adresse e-mail, nom affiché, texte de statut et photo de profil.</li>
+          <li>Ton mot de passe uniquement sous forme d'empreinte irréversible (hash). Nous ne connaissons pas ton mot de passe.</li>
+          <li>Tes clés publiques et ta clé privée. Ton appareil chiffre la clé privée avec ton mot de passe avant de nous l'envoyer ; nous ne pouvons pas l'ouvrir. Nous gardons les anciennes clés publiques pour que les anciens messages puissent encore être vérifiés.</li>
+          <li>Si tu les configures : le secret de la connexion à deux facteurs (TOTP), la partie publique de tes passkeys et tes codes de secours (chiffrés).</li>
+          <li>La date de création du compte.</li>
+        </ul>
+        <p>Les autres utilisateurs voient ton nom d'utilisateur, ton nom affiché, ton texte de statut et ta photo de profil. Ces données ne sont pas chiffrées de bout en bout.</p>
+
+        <h3>Appareils et connexions</h3>
+        <ul>
+          <li>Pour chaque appareil connecté : un jeton de connexion (conservé chez nous uniquement sous forme de hash), le navigateur ou le système (user agent), la date de connexion et la dernière utilisation. Tu vois cette liste sous « Tes appareils ».</li>
+          <li>Lors de l'association d'un nouvel appareil par code QR ou lien : une entrée de courte durée, supprimée à son expiration.</li>
+        </ul>
+
+        <h3>Messages, fichiers et discussions</h3>
+        <ul>
+          <li>Le contenu des messages, fichiers, images, messages vocaux, sondages, positions (ponctuelles ou en direct), aperçus de liens et messages programmés est <strong>chiffré de bout en bout</strong>. Nous ne le conservons que sous forme chiffrée.</li>
+          <li>Ce que nous pouvons voir (métadonnées) : qui a envoyé quelque chose dans quelle discussion et quand, la taille des fichiers, si un message a été modifié ou supprimé, les accusés de réception et de lecture, les messages épinglés et les réglages des messages éphémères.</li>
+          <li>Pour les groupes : nom, photo du groupe, membres, rôles, liens d'invitation et bannissements. Le nom et la photo du groupe ne sont pas chiffrés de bout en bout.</li>
+        </ul>
+
+        <h3>Contacts et statut</h3>
+        <ul>
+          <li>Amitiés, demandes d'ami, liens d'invitation, personnes bloquées et mises en sourdine.</li>
+          <li>Quand tu étais en ligne pour la dernière fois. Tu peux le masquer dans les réglages.</li>
+        </ul>
+
+        <h3>Appels</h3>
+        <ul>
+          <li>Qui a appelé dans quelle discussion et quand, qui a participé et combien de temps.</li>
+          <li>L'audio, la vidéo et le partage d'écran passent chiffrés (WebRTC) directement entre les appareils. Si la connexion directe échoue, notre serveur TURN relaie les données chiffrées. Il ne voit pas le contenu, mais il voit les adresses IP des appareils. Il inscrit les connexions avec les adresses IP dans le journal système du serveur.</li>
+          <li>Les données servant à établir un appel sont supprimées peu après l'appel.</li>
+        </ul>
+
+        <h3>Adresses IP</h3>
+        <p>Ton adresse IP est utilisée brièvement en mémoire pour freiner les abus (par exemple trop de tentatives de connexion). Elle n'est pas enregistrée dans notre base de données. Cloudflare la voit aussi lors de la connexion (voir la section 4).</p>
+
+        <h3>Sur ton appareil</h3>
+        <ul>
+          <li>Un cookie de connexion (strictement nécessaire, valable jusqu'à 90 jours).</li>
+          <li>Tes clés et des données en cache dans le stockage du navigateur ou de l'application.</li>
+          <li>La langue et le thème. Nous ne les gardons après la fermeture du navigateur que si tu l'acceptes dans le bandeau cookies.</li>
+        </ul>
+
+        <h2>3. Pourquoi nous utilisons ces données</h2>
+        <ul>
+          <li>Pour fournir SereS : compte, connexion, discussions, appels, association d'appareils et notifications.</li>
+          <li>Pour la sécurité : protection contre les abus et les attaques, récupération de ton compte.</li>
+          <li>Pour t'envoyer les e-mails que tu demandes (réinitialisation du mot de passe, expéditeur no-reply@seres-chat.com). Nous n'envoyons pas de publicité.</li>
+        </ul>
+        <p><strong>Bases légales (RGPD) :</strong> contrat / utilisation du service (art. 6, par. 1, let. b), intérêt légitime à un fonctionnement sûr (art. 6, par. 1, let. f) et ton consentement pour les notifications push et les préférences enregistrées (art. 6, par. 1, let. a). Tu peux retirer ton consentement à tout moment. Selon la LPD suisse, nous ne traitons les données que pour ces finalités reconnaissables et pas plus que nécessaire.</p>
+
+        <h2>4. Services d'autres fournisseurs</h2>
+        <ul>
+          <li><strong>Cloudflare</strong> (Cloudflare, Inc., États-Unis) transmet la connexion vers notre serveur et le protège contre les attaques. Cloudflare voit ton adresse IP et des données techniques de connexion, mais pas le contenu de tes messages.</li>
+          <li><strong>Vérification de connexion pour les appels (STUN) :</strong> pour que les appareils puissent se connecter directement, l'application demande à un serveur STUN sa propre adresse IP publique. Il s'agit de notre propre serveur ou du service STUN de Cloudflare.</li>
+          <li><strong>Notifications push dans le navigateur :</strong> si tu les actives, l'éditeur de ton navigateur les distribue (par exemple Google, Mozilla, Apple ou Microsoft). La notification est chiffrée pour ton appareil et indique seulement qui écrit ou appelle, jamais le texte d'un message.</li>
+          <li><strong>Notifications push dans l'app iOS :</strong> Apple (Apple Push Notification service) les distribue. Apple voit alors le nom de la personne ou du groupe qui écrit ou appelle, mais jamais le texte d'un message.</li>
+          <li><strong>Aperçus de liens :</strong> quand tu envoies un lien, notre serveur récupère la page et lit son titre, sa description et une petite image. Le site ne voit que notre serveur, pas toi. Nous ne conservons pas le lien. L'aperçu voyage chiffré dans ton message.</li>
+          <li><strong>Cartes pour les positions :</strong> quand l'application affiche une position partagée, ton appareil charge des images de carte depuis OpenStreetMap (OpenStreetMap Foundation, Royaume-Uni). OpenStreetMap voit ton adresse IP et la zone de la carte. Si tu touches « Ouvrir dans Google Maps / Plans d'Apple », leurs règles de confidentialité s'appliquent.</li>
+          <li><strong>Matrix (facultatif) :</strong> si tu connectes un compte Matrix dans l'onglet Matrix, ton appareil communique directement avec le serveur Matrix que tu choisis. Notre serveur ne reçoit rien. Les règles de ton serveur Matrix s'appliquent à ces données. Il en va de même pour les liens d'appel Jitsi Meet ou Element Call.</li>
+        </ul>
+        <p><strong>Transferts à l'étranger :</strong> certains de ces fournisseurs sont situés hors de Suisse et de l'UE, surtout aux États-Unis. Nous n'y transférons des données que si une protection adéquate existe, par exemple via le Swiss-U.S. ou EU-U.S. Data Privacy Framework ou des clauses contractuelles types. Le Royaume-Uni bénéficie d'une décision d'adéquation.</p>
+
+        <h2>5. Durée de conservation</h2>
+        <ul>
+          <li><strong>Compte :</strong> jusqu'à ce que tu le fasses supprimer.</li>
+          <li><strong>Messages et fichiers :</strong> jusqu'à leur suppression, leur disparition (messages éphémères) ou la suppression de la discussion. Les messages supprimés sont vidés immédiatement ; seul un emplacement vide subsiste.</li>
+          <li><strong>Connexions :</strong> 90 jours au maximum, ou jusqu'à ta déconnexion. La déconnexion supprime aussi les inscriptions push de cet appareil.</li>
+          <li><strong>Liens de réinitialisation du mot de passe :</strong> valables 60 minutes.</li>
+          <li><strong>Sauvegardes :</strong> nous sauvegardons la base de données tous les 7 jours et gardons les 4 dernières sauvegardes. Les données supprimées disparaissent donc aussi des sauvegardes au plus tard après environ 5 semaines. Dans les sauvegardes aussi, les messages restent chiffrés.</li>
+        </ul>
+
+        <h2>6. Supprimer ton compte</h2>
+        <p>Ouvre un ticket sur notre <a href="https://discord.gg/vx3vKcp2Kq" rel="noopener noreferrer">serveur Discord</a> en indiquant ton nom d'utilisateur. Pour nous assurer que le compte t'appartient, nous confirmons la demande via l'adresse e-mail de ton compte. Nous supprimons ton compte et les données associées dans un délai de 30 jours. Les messages que tu as envoyés à d'autres restent chez eux (chiffrés), comme avec toute messagerie.</p>
+
+        <h2>7. Sécurité</h2>
+        <p>Les connexions sont chiffrées (HTTPS). Le contenu est chiffré de bout en bout, et les clés ne quittent ton appareil que sous forme chiffrée. SereS t'avertit quand la clé d'un contact change. Aucune sécurité n'est toutefois absolue. Protège ton mot de passe et tes appareils.</p>
+
+        <h2>8. Tes droits</h2>
+        <p>Tu peux à tout moment demander quelles données nous détenons sur toi, faire corriger des données inexactes et faire supprimer des données. Selon le RGPD, tu as aussi le droit à la limitation, à la portabilité et à l'opposition. Contacte-nous via un ticket sur notre <a href="https://discord.gg/vx3vKcp2Kq" rel="noopener noreferrer">serveur Discord</a>.</p>
+        <p>Tu peux aussi déposer une plainte auprès d'une autorité de contrôle : en Suisse auprès du Préposé fédéral à la protection des données et à la transparence (PFPDT, <a href="https://www.edoeb.admin.ch" rel="noopener noreferrer">edoeb.admin.ch</a>), dans l'UE auprès de l'autorité de protection des données de ton pays.</p>
+
+        <h2>9. Enfants</h2>
+        <p>SereS est autorisé dès 13 ans (voir les conditions d'utilisation). Dans certains pays, les moins de 16 ans ont besoin du consentement de leurs parents.</p>
+
+        <h2>10. Modifications</h2>
+        <p>Quand SereS évolue, nous adaptons cette politique. La date en haut indique la version actuelle. Nous t'informons dans l'application des changements importants.</p>
+      </article>
     </main>
+    <script src="i18n.js?v=20261205"></script>
+    <script src="privacy.js?v=20261205"></script>
   </body>
 </html>

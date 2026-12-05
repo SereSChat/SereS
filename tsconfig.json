@@ -26,6 +26,7 @@
     "src/frontend/calls.ts",
     "src/frontend/login.ts",
     "src/frontend/index.ts",
-    "src/frontend/changelog.ts"
+    "src/frontend/changelog.ts",
+    "src/frontend/privacy.ts"
   ]
 }
