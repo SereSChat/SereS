@@ -1,0 +1,193 @@
+name: Desktop (Windows)
+
+on:
+  push:
+    branches: [main]
+    tags: ["desktop-v*"]
+    paths: ["desktop/**", ".github/workflows/desktop.yml"]
+  pull_request:
+    branches: [main]
+    paths: ["desktop/**", ".github/workflows/desktop.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "desktop-${{ github.ref }}"
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows-App bauen
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> target
+
+      - name: Install Tauri CLI
+        working-directory: desktop
+        run: npm ci
+
+      - name: Check formatting
+        run: cargo fmt --check --manifest-path desktop/src-tauri/Cargo.toml
+
+      - name: Run Clippy
+        run: cargo clippy --locked --manifest-path desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml
+
+      - name: Check tag matches app version
+        if: startsWith(github.ref, 'refs/tags/desktop-v')
+        shell: bash
+        run: |
+          version=$(node -p "require('./desktop/src-tauri/tauri.conf.json').version")
+          if [ "desktop-v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME passt nicht zur Version $version in tauri.conf.json"
+            exit 1
+          fi
+
+      - name: Build installer
+        working-directory: desktop
+        run: npx tauri build --ci
+
+      - name: Upload installers
+        uses: actions/upload-artifact@v7
+        with:
+          name: SereS-Windows
+          path: |
+            desktop/src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: error
+
+  store:
+    name: Microsoft-Store-Paket (MSIX)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> target
+          key: store
+
+      - name: Install Tauri CLI
+        working-directory: desktop
+        run: npm ci
+
+      - name: Run Clippy (Store build)
+        run: cargo clippy --locked --manifest-path desktop/src-tauri/Cargo.toml --all-targets --features store -- -D warnings
+
+      - name: Build app (Store build)
+        working-directory: desktop
+        run: npx tauri build --ci --no-bundle --features store
+
+      # Identity from Partner Center → Product identity, saved as repository
+      # variables (Settings → Secrets and variables → Actions → Variables).
+      - name: Pack MSIX
+        working-directory: desktop
+        env:
+          MSSTORE_IDENTITY_NAME: ${{ vars.MSSTORE_IDENTITY_NAME }}
+          MSSTORE_PUBLISHER: ${{ vars.MSSTORE_PUBLISHER }}
+          MSSTORE_PUBLISHER_NAME: ${{ vars.MSSTORE_PUBLISHER_NAME }}
+        run: ./msix/build-msix.ps1
+
+      - name: Upload MSIX
+        uses: actions/upload-artifact@v7
+        with:
+          name: SereS-Store
+          path: desktop/msix-out/*.msix
+          if-no-files-found: error
+
+  release:
+    name: Release und Pflicht-Update vorbereiten
+    if: startsWith(github.ref, 'refs/tags/desktop-v')
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: SereS-Windows
+          path: dist
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "SereS für Windows ${TAG#desktop-v}" \
+            --notes "Installer für Windows 10 und 11." dist/*.exe
+
+      # The apps only update once this PR is merged and the server is updated
+      # (git pull && docker compose build && docker compose up -d).
+      - name: Open PR for desktop/version.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#desktop-v}"
+          file=$(ls dist/*.exe | head -1)
+          name=$(basename "$file")
+          sum=$(sha256sum "$file" | cut -d' ' -f1)
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$name"
+          VERSION="$version" URL="$url" SUM="$sum" node -e '
+            const fs = require("fs");
+            const p = "src/public/desktop/version.json";
+            const data = JSON.parse(fs.readFileSync(p, "utf8"));
+            data.version = process.env.VERSION;
+            data.windows = { url: process.env.URL, sha256: process.env.SUM };
+            fs.writeFileSync(p, JSON.stringify(data, null, 2) + "\n");
+          '
+          branch="desktop-update-$version"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git commit -am "Windows-App: Pflicht-Update auf $version"
+          git push origin "$branch"
+          {
+            echo "Neue Windows-Version **$version**."
+            echo
+            echo "Nach dem Merge und Server-Update müssen alle Windows-Apps auf $version aktualisieren."
+            echo
+            echo "- Installer: $url"
+            echo "- SHA-256: \`$sum\`"
+          } > body.md
+          gh api "repos/$GITHUB_REPOSITORY/pulls" -f title="Windows-App: Pflicht-Update auf $version" \
+            -f head="$branch" -f base=main -F body=@body.md \
+            || echo "::warning::PR konnte nicht erstellt werden (Actions dürfen evtl. keine PRs anlegen). Branch $branch ist gepusht."

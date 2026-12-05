@@ -1,0 +1,12 @@
+{
+  "version": "1.6.0",
+  "notes": "Erste Windows-Version.",
+  "windows": {
+    "url": "https://github.com/SereSChat/SereS/releases/download/desktop-v1.6.0/SereS_1.6.0_x64-setup.exe",
+    "sha256": ""
+  },
+  "msstore": {
+    "version": "1.6.0",
+    "url": "ms-windows-store://downloadsandupdates"
+  }
+}

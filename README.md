@@ -35,6 +35,13 @@ Help us refine SereS during the Beta phase! Share your feedback, report bugs, or
 
 ---
 
+## 🖥️ Windows App
+
+A native Windows app with tray icon, Windows notifications and autostart lives in
+[`desktop/`](desktop/README.md). The installers are built by GitHub Actions.
+
+---
+
 ## 🚀 Local Development
 
 Install the stable Rust toolchain, then start the backend from the repository root:
