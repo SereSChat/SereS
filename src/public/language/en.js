@@ -26,6 +26,7 @@ window.SeresLang.en = {
   "login.tosPrefix": "I have read and agree to the ",
   "login.tosLink": "Terms of Service",
   "login.tosSuffix": "",
+  "login.privacyLink": "Privacy policy",
   "login.loginButton": "Login",
   "login.registerButton": "Register",
   "login.haveAccount": "Already have an account?",
@@ -61,6 +62,7 @@ window.SeresLang.en = {
   "menu.settings": "Settings",
   "menu.discord": "Visit us on Discord",
   "menu.changelog": " Changelog",
+  "menu.privacy": " Privacy policy",
   "menu.github": "Github Repositories",
   "menu.logout": "Logout",
 
