@@ -10,7 +10,7 @@
   <Identity Name="{{IDENTITY_NAME}}" Publisher="{{PUBLISHER}}" Version="{{VERSION}}" ProcessorArchitecture="x64" />
 
   <Properties>
-    <DisplayName>SereS</DisplayName>
+    <DisplayName>{{DISPLAY_NAME}}</DisplayName>
     <PublisherDisplayName>{{PUBLISHER_NAME}}</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
@@ -28,7 +28,7 @@
   <Applications>
     <Application Id="SereS" Executable="SereS.exe" EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
-        DisplayName="SereS"
+        DisplayName="{{DISPLAY_NAME}}"
         Description="SereS – Ende-zu-Ende-verschlüsselter Messenger"
         BackgroundColor="transparent"
         Square150x150Logo="Assets\Square150x150Logo.png"

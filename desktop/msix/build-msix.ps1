@@ -14,6 +14,10 @@ $identity = Get-Content msix/store-identity.json -Raw | ConvertFrom-Json
 if (-not $IdentityName) { $IdentityName = $identity.identityName }
 if (-not $Publisher) { $Publisher = $identity.publisher }
 if (-not $PublisherName) { $PublisherName = $identity.publisherName }
+# Must be a name reserved for the product in Partner Center.
+$DisplayName = if ($env:MSSTORE_DISPLAY_NAME) { $env:MSSTORE_DISPLAY_NAME } else { $identity.displayName }
+if (-not $DisplayName) { $DisplayName = "SereS" }
+Write-Host "Display name: $DisplayName"
 Write-Host "Identity: $IdentityName / $Publisher / $PublisherName"
 
 $conf = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
@@ -35,6 +39,7 @@ $escape = { param($s) [System.Security.SecurityElement]::Escape($s) }
   Replace("{{IDENTITY_NAME}}", (& $escape $IdentityName)).
   Replace("{{PUBLISHER}}", (& $escape $Publisher)).
   Replace("{{PUBLISHER_NAME}}", (& $escape $PublisherName)).
+  Replace("{{DISPLAY_NAME}}", (& $escape $DisplayName)).
   Replace("{{VERSION}}", $version) |
   Set-Content (Join-Path $dir "AppxManifest.xml") -Encoding UTF8
 
