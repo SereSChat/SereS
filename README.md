@@ -140,11 +140,12 @@ including profile pictures and attachments, is kept in `./data`, the settings an
 
 ## 🛡️ Privacy policy
 
-The privacy policy (German and English) is served at `/privacy.html`, for the
-public instance at **https://seres-chat.com/privacy.html**. It is linked on the
-login page and in the user menu. If you run your own instance, fill in the
-highlighted placeholders in `src/public/privacy.html` (operator, contact,
-hosting, log retention) before you publish it.
+The privacy policy is served at `/privacy.html`, for the public instance at
+**https://beta.seres-chat.com/privacy.html**. It has German, English and French
+and shows one language at a time, following the language chosen in SereS
+(`#de`, `#en` or `#fr` in the address picks one). It is linked on the login page
+and in the user menu. If you run your own instance, change the operator and
+contact details in `src/public/privacy.html` before you publish it.
 
 ---
 
