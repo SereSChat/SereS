@@ -42,7 +42,7 @@
         <p class="muted">Stand: 5. Dezember 2026</p>
 
         <div class="box">
-          <p><strong>Kurz gesagt:</strong> Deine Nachrichten, Dateien, Sprachnachrichten, Umfragen und Standorte sind Ende-zu-Ende-verschlüsselt. Wir können sie nicht lesen. Wir speichern nur, was SereS zum Funktionieren braucht: dein Konto, deine Kontakte und Chats sowie technische Angaben wie Zeitpunkte. Es gibt keine Werbung, kein Tracking und keine Analyse-Tools. Wir verkaufen keine Daten.</p>
+          <p><strong>Kurz gesagt:</strong> Deine Nachrichten, Dateien, Sprachnachrichten, Umfragen und Standorte sind Ende-zu-Ende-verschlüsselt. Wir können sie nicht lesen, ausser du schickst uns beim Melden eine Nachricht selbst mit. Wir speichern nur, was SereS zum Funktionieren braucht: dein Konto, deine Kontakte und Chats sowie technische Angaben wie Zeitpunkte. Es gibt keine Werbung, kein Tracking und keine Analyse-Tools. Wir verkaufen keine Daten.</p>
         </div>
 
         <h2>1. Wer ist verantwortlich?</h2>
@@ -88,6 +88,13 @@
           <li>Die Verbindungsdaten zum Aufbau eines Anrufs werden kurz nach dem Anruf gelöscht.</li>
         </ul>
 
+        <h3>Meldungen</h3>
+        <ul>
+          <li>Wenn du ein Konto oder eine Nachricht meldest, speichern wir: wer meldet, wer gemeldet wird, den Grund, deine freiwilligen Angaben und den Zeitpunkt.</li>
+          <li>Meldest du eine Nachricht, schickt dein Gerät deren entschlüsselten Text nur mit, wenn du das Häkchen dafür gesetzt lässt. Sonst nichts aus dem Chat. Wir speichern ausserdem, in welchem Chat und wann die Nachricht geschickt wurde.</li>
+          <li>Die gemeldete Person erfährt nicht, wer sie gemeldet hat. Die Meldungen sehen nur die Admins von SereS.</li>
+        </ul>
+
         <h3>IP-Adressen</h3>
         <p>Deine IP-Adresse wird kurzzeitig im Arbeitsspeicher genutzt, um Missbrauch zu bremsen (zum Beispiel zu viele Anmeldeversuche). Sie wird nicht in unserer Datenbank gespeichert. Cloudflare sieht sie beim Verbindungsaufbau ebenfalls (siehe Abschnitt 4).</p>
 
@@ -101,7 +108,7 @@
         <h2>3. Wofür wir die Daten nutzen</h2>
         <ul>
           <li>Um SereS bereitzustellen: Konto, Anmeldung, Chats, Anrufe, Geräte koppeln, Benachrichtigungen.</li>
-          <li>Für Sicherheit: Schutz vor Missbrauch und Angriffen, Wiederherstellung deines Kontos.</li>
+          <li>Für Sicherheit: Schutz vor Missbrauch und Angriffen, Wiederherstellung deines Kontos, Bearbeitung von Meldungen.</li>
           <li>Um dir E-Mails zu schicken, die du anforderst (Passwort zurücksetzen, Absender no-reply@seres-chat.com). Wir schicken keine Werbung.</li>
         </ul>
         <p><strong>Rechtsgrundlagen (DSGVO):</strong> Vertrag bzw. Nutzung des Dienstes (Art. 6 Abs. 1 lit. b), berechtigtes Interesse an einem sicheren Betrieb (Art. 6 Abs. 1 lit. f) und deine Einwilligung für Push-Benachrichtigungen und gespeicherte Einstellungen (Art. 6 Abs. 1 lit. a). Eine Einwilligung kannst du jederzeit widerrufen. Nach dem Schweizer DSG bearbeiten wir Daten nur für diese erkennbaren Zwecke und nicht mehr als nötig.</p>
@@ -109,6 +116,7 @@
         <h2>4. Dienste anderer Anbieter</h2>
         <ul>
           <li><strong>Cloudflare</strong> (Cloudflare, Inc., USA) leitet die Verbindung zu unserem Server weiter und schützt ihn vor Angriffen. Cloudflare sieht dabei deine IP-Adresse und technische Verbindungsdaten, aber nicht den Inhalt deiner Nachrichten.</li>
+          <li><strong>Discord</strong> (Discord Inc., USA): Geht eine Meldung ein, bekommt unser Team einen kurzen Hinweis in einem Discord-Kanal. Er enthält nur den Benutzernamen des gemeldeten Kontos und den Grund, nie den Text einer Nachricht und nicht, wer gemeldet hat.</li>
           <li><strong>Verbindungsprüfung bei Anrufen (STUN):</strong> Damit Geräte sich direkt verbinden können, fragt die App einen STUN-Server nach der eigenen öffentlichen IP-Adresse. Das ist unser eigener Server oder der STUN-Dienst von Cloudflare.</li>
           <li><strong>Push-Benachrichtigungen im Browser:</strong> Wenn du sie einschaltest, schickt dein Browser-Hersteller sie zu (zum Beispiel Google, Mozilla, Apple oder Microsoft). Die Benachrichtigung ist für dein Gerät verschlüsselt und enthält nur, wer schreibt oder anruft, nie den Text einer Nachricht.</li>
           <li><strong>Push-Benachrichtigungen in der iOS-App:</strong> Apple (Apple Push Notification Service) stellt sie zu. Dabei sieht Apple den Namen der Person bzw. Gruppe, die schreibt oder anruft, aber nie den Text einer Nachricht.</li>
@@ -124,6 +132,7 @@
           <li><strong>Nachrichten und Dateien:</strong> bis sie gelöscht werden, verschwinden (verschwindende Nachrichten) oder der Chat entfernt wird. Gelöschte Nachrichten werden sofort geleert; nur ein leerer Platzhalter bleibt.</li>
           <li><strong>Anmeldungen:</strong> höchstens 90 Tage, oder bis du dich abmeldest. Mit der Abmeldung werden auch die Push-Anmeldungen dieses Geräts gelöscht.</li>
           <li><strong>Links zum Zurücksetzen des Passworts:</strong> gelten 60 Minuten.</li>
+          <li><strong>Meldungen:</strong> bis sie bearbeitet sind, danach noch 90 Tage.</li>
           <li><strong>Sicherungskopien:</strong> Wir sichern die Datenbank alle 7 Tage und behalten die letzten 4 Sicherungen. Gelöschte Daten sind deshalb nach spätestens etwa 5 Wochen auch aus den Sicherungen verschwunden. Auch in den Sicherungen sind Nachrichten nur verschlüsselt.</li>
         </ul>
 
@@ -148,7 +157,7 @@
         <p class="muted">Last updated: 5 December 2026</p>
 
         <div class="box">
-          <p><strong>In short:</strong> Your messages, files, voice messages, polls and locations are end-to-end encrypted. We can't read them. We only store what SereS needs to work: your account, your contacts and chats, and technical details such as timestamps. There are no ads, no tracking and no analytics tools. We don't sell data.</p>
+          <p><strong>In short:</strong> Your messages, files, voice messages, polls and locations are end-to-end encrypted. We can't read them, unless you send us a message yourself when you report it. We only store what SereS needs to work: your account, your contacts and chats, and technical details such as timestamps. There are no ads, no tracking and no analytics tools. We don't sell data.</p>
         </div>
 
         <h2>1. Who is responsible?</h2>
@@ -194,6 +203,13 @@
           <li>The data used to set up a call is deleted shortly after the call.</li>
         </ul>
 
+        <h3>Reports</h3>
+        <ul>
+          <li>When you report an account or a message, we store who reports, who is reported, the reason, any details you add and the time.</li>
+          <li>When you report a message, your device only sends its decrypted text along if you leave the box for it ticked. Nothing else from the chat is sent. We also store in which chat and when the message was sent.</li>
+          <li>The reported person is not told who reported them. Only the SereS admins see reports.</li>
+        </ul>
+
         <h3>IP addresses</h3>
         <p>Your IP address is used briefly in memory to slow down abuse (for example, too many login attempts). It is not stored in our database. Cloudflare also sees it when you connect (see section 4).</p>
 
@@ -207,7 +223,7 @@
         <h2>3. Why we use the data</h2>
         <ul>
           <li>To provide SereS: account, login, chats, calls, device linking and notifications.</li>
-          <li>For security: protecting against abuse and attacks, and recovering your account.</li>
+          <li>For security: protecting against abuse and attacks, recovering your account, and handling reports.</li>
           <li>To send e-mails you ask for (password reset, sender no-reply@seres-chat.com). We don't send marketing e-mails.</li>
         </ul>
         <p><strong>Legal bases (GDPR):</strong> contract / use of the service (Art. 6(1)(b)), our legitimate interest in running a secure service (Art. 6(1)(f)) and your consent for push notifications and stored preferences (Art. 6(1)(a)). You can withdraw consent at any time. Under the Swiss FADP we only process data for these recognisable purposes and no more than necessary.</p>
@@ -215,6 +231,7 @@
         <h2>4. Services from other providers</h2>
         <ul>
           <li><strong>Cloudflare</strong> (Cloudflare, Inc., USA) forwards the connection to our server and protects it against attacks. Cloudflare sees your IP address and technical connection data, but not the content of your messages.</li>
+          <li><strong>Discord</strong> (Discord Inc., USA): When a report comes in, our team gets a short note in a Discord channel. It only contains the username of the reported account and the reason, never the text of a message and not who reported it.</li>
           <li><strong>Connection check for calls (STUN):</strong> So devices can connect directly, the app asks a STUN server for its own public IP address. This is our own server or Cloudflare's STUN service.</li>
           <li><strong>Browser push notifications:</strong> If you turn them on, your browser vendor delivers them (for example Google, Mozilla, Apple or Microsoft). The notification is encrypted for your device and only says who is writing or calling, never the text of a message.</li>
           <li><strong>Push notifications in the iOS app:</strong> Apple (Apple Push Notification service) delivers them. Apple can see the name of the person or group writing or calling, but never the text of a message.</li>
@@ -230,6 +247,7 @@
           <li><strong>Messages and files:</strong> until they are deleted, disappear (disappearing messages) or the chat is removed. Deleted messages are emptied immediately; only an empty placeholder remains.</li>
           <li><strong>Logins:</strong> at most 90 days, or until you log out. Logging out also deletes that device's push registrations.</li>
           <li><strong>Password reset links:</strong> valid for 60 minutes.</li>
+          <li><strong>Reports:</strong> until they are handled, then 90 more days.</li>
           <li><strong>Backups:</strong> We back up the database every 7 days and keep the last 4 backups. Deleted data is therefore gone from the backups after about 5 weeks at the latest. Messages are encrypted in the backups too.</li>
         </ul>
 
@@ -254,7 +272,7 @@
         <p class="muted">Mise à jour : 5 décembre 2026</p>
 
         <div class="box">
-          <p><strong>En bref :</strong> tes messages, fichiers, messages vocaux, sondages et positions sont chiffrés de bout en bout. Nous ne pouvons pas les lire. Nous ne conservons que ce dont SereS a besoin pour fonctionner : ton compte, tes contacts et tes discussions, ainsi que des données techniques comme les horodatages. Il n'y a ni publicité, ni pistage, ni outil d'analyse. Nous ne vendons aucune donnée.</p>
+          <p><strong>En bref :</strong> tes messages, fichiers, messages vocaux, sondages et positions sont chiffrés de bout en bout. Nous ne pouvons pas les lire, sauf si tu nous joins toi-même un message en le signalant. Nous ne conservons que ce dont SereS a besoin pour fonctionner : ton compte, tes contacts et tes discussions, ainsi que des données techniques comme les horodatages. Il n'y a ni publicité, ni pistage, ni outil d'analyse. Nous ne vendons aucune donnée.</p>
         </div>
 
         <h2>1. Qui est responsable ?</h2>
@@ -300,6 +318,13 @@
           <li>Les données servant à établir un appel sont supprimées peu après l'appel.</li>
         </ul>
 
+        <h3>Signalements</h3>
+        <ul>
+          <li>Quand tu signales un compte ou un message, nous conservons qui signale, qui est signalé, le motif, les détails que tu ajoutes et l'heure.</li>
+          <li>Quand tu signales un message, ton appareil n'en joint le texte déchiffré que si tu laisses la case cochée. Rien d'autre du chat n'est envoyé. Nous conservons aussi dans quelle discussion et quand le message a été envoyé.</li>
+          <li>La personne signalée ne sait pas qui l'a signalée. Seuls les admins de SereS voient les signalements.</li>
+        </ul>
+
         <h3>Adresses IP</h3>
         <p>Ton adresse IP est utilisée brièvement en mémoire pour freiner les abus (par exemple trop de tentatives de connexion). Elle n'est pas enregistrée dans notre base de données. Cloudflare la voit aussi lors de la connexion (voir la section 4).</p>
 
@@ -313,7 +338,7 @@
         <h2>3. Pourquoi nous utilisons ces données</h2>
         <ul>
           <li>Pour fournir SereS : compte, connexion, discussions, appels, association d'appareils et notifications.</li>
-          <li>Pour la sécurité : protection contre les abus et les attaques, récupération de ton compte.</li>
+          <li>Pour la sécurité : protection contre les abus et les attaques, récupération de ton compte, traitement des signalements.</li>
           <li>Pour t'envoyer les e-mails que tu demandes (réinitialisation du mot de passe, expéditeur no-reply@seres-chat.com). Nous n'envoyons pas de publicité.</li>
         </ul>
         <p><strong>Bases légales (RGPD) :</strong> contrat / utilisation du service (art. 6, par. 1, let. b), intérêt légitime à un fonctionnement sûr (art. 6, par. 1, let. f) et ton consentement pour les notifications push et les préférences enregistrées (art. 6, par. 1, let. a). Tu peux retirer ton consentement à tout moment. Selon la LPD suisse, nous ne traitons les données que pour ces finalités reconnaissables et pas plus que nécessaire.</p>
@@ -321,6 +346,7 @@
         <h2>4. Services d'autres fournisseurs</h2>
         <ul>
           <li><strong>Cloudflare</strong> (Cloudflare, Inc., États-Unis) transmet la connexion vers notre serveur et le protège contre les attaques. Cloudflare voit ton adresse IP et des données techniques de connexion, mais pas le contenu de tes messages.</li>
+          <li><strong>Discord</strong> (Discord Inc., États-Unis) : quand un signalement arrive, notre équipe reçoit une courte note dans un salon Discord. Elle contient seulement le nom d'utilisateur du compte signalé et le motif, jamais le texte d'un message ni qui l'a signalé.</li>
           <li><strong>Vérification de connexion pour les appels (STUN) :</strong> pour que les appareils puissent se connecter directement, l'application demande à un serveur STUN sa propre adresse IP publique. Il s'agit de notre propre serveur ou du service STUN de Cloudflare.</li>
           <li><strong>Notifications push dans le navigateur :</strong> si tu les actives, l'éditeur de ton navigateur les distribue (par exemple Google, Mozilla, Apple ou Microsoft). La notification est chiffrée pour ton appareil et indique seulement qui écrit ou appelle, jamais le texte d'un message.</li>
           <li><strong>Notifications push dans l'app iOS :</strong> Apple (Apple Push Notification service) les distribue. Apple voit alors le nom de la personne ou du groupe qui écrit ou appelle, mais jamais le texte d'un message.</li>
@@ -336,6 +362,7 @@
           <li><strong>Messages et fichiers :</strong> jusqu'à leur suppression, leur disparition (messages éphémères) ou la suppression de la discussion. Les messages supprimés sont vidés immédiatement ; seul un emplacement vide subsiste.</li>
           <li><strong>Connexions :</strong> 90 jours au maximum, ou jusqu'à ta déconnexion. La déconnexion supprime aussi les inscriptions push de cet appareil.</li>
           <li><strong>Liens de réinitialisation du mot de passe :</strong> valables 60 minutes.</li>
+          <li><strong>Signalements :</strong> jusqu'à leur traitement, puis encore 90 jours.</li>
           <li><strong>Sauvegardes :</strong> nous sauvegardons la base de données tous les 7 jours et gardons les 4 dernières sauvegardes. Les données supprimées disparaissent donc aussi des sauvegardes au plus tard après environ 5 semaines. Dans les sauvegardes aussi, les messages restent chiffrés.</li>
         </ul>
 

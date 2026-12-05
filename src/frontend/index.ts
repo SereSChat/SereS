@@ -15,6 +15,8 @@
     pub_ecdh: string;
     pub_sign: string;
     enc_private: string;
+    // Listed in SERES_ADMINS on the server: sees the reports.
+    is_admin?: boolean;
   }
 
   interface Member extends UserRef {
@@ -1369,6 +1371,10 @@
         "floating-item",
         action("remove", () => post("/api/friends/remove", { username: user.username }), t("friends.removeConfirm", { name: nameOf(user) })),
       ) : null,
+      button(t("report.menu"), "floating-item danger", () => {
+        closeFloatingMenus();
+        openReportModal(user);
+      }),
       isBlocked ? null : button(
         t("friends.block"),
         "floating-item danger",
@@ -3164,6 +3170,12 @@
         ? item(t("msg.menuEdit"), () => startEdit(opened, message, view))
         : null,
       own ? item(t("msg.menuInfo"), () => openMessageInfo(opened, message, view)) : null,
+      !own && message.sender_id && message.sender_id !== me.id && message.sender
+        ? item(t("report.menu"), () => openReportModal(
+            { id: message.sender_id!, username: message.sender!, display_name: message.sender_display },
+            { chatId: opened.id, messageId: message.id, text: readable ? reportText(view) : "" },
+          ), true)
+        : null,
       own
         ? item(
             t("msg.menuDelete"),
@@ -4444,6 +4456,7 @@
           await refreshAll();
           reopen();
         }),
+        button(t("report.menu"), "pill-btn danger", () => openReportModal(user)),
         data.blocked
           ? button(t("friends.unblock"), "pill-btn", async () => {
               await unblockUser(user);
@@ -4464,6 +4477,143 @@
       );
     }
     $("profile-modal").classList.remove("modal-hidden");
+  }
+
+  // ------------------------------------------------------------ reports
+
+  interface ReportedMessage {
+    chatId: string;
+    messageId: string;
+    text: string;
+  }
+
+  const REPORT_REASONS = ["spam", "harassment", "illegal", "impersonation", "other"];
+  let reporting: { user: UserRef; message?: ReportedMessage } | null = null;
+
+  /** What a reported message shows: its text, or what kind of attachment it is. */
+  function reportText(view: Shown) {
+    const file = view.content?.file;
+    const parts = [view.text || ""];
+    if (file) parts.push(`[${file.kind || "file"}${file.name ? ": " + file.name : ""}]`);
+    if (view.content?.poll) parts.push(`[poll: ${view.content.poll.question || ""}]`);
+    return parts.filter(Boolean).join(" ").slice(0, 4000);
+  }
+
+  function openReportModal(user: UserRef, message?: ReportedMessage) {
+    closeFloatingMenus();
+    reporting = { user, message };
+    $("report-title").textContent = t(message ? "report.titleMessage" : "report.titleUser", { name: nameOf(user) });
+    const select = $("report-reason") as HTMLSelectElement;
+    select.textContent = "";
+    for (const reason of REPORT_REASONS) {
+      select.appendChild(h("option", { text: t("report.reason." + reason), attrs: { value: reason } }));
+    }
+    ($("report-details") as HTMLTextAreaElement).value = "";
+    ($("report-include") as HTMLInputElement).checked = true;
+    const alreadyBlocked = friends.blocked.some((blocked) => blocked.id === user.id);
+    ($("report-block") as HTMLInputElement).checked = false;
+    $("report-block-row").classList.toggle("modal-hidden", alreadyBlocked);
+    $("report-message-box").classList.toggle("modal-hidden", !message);
+    $("report-quote").textContent = message ? message.text || t("report.noText") : "";
+    $("report-warning").textContent = "";
+    $("report-modal").classList.remove("modal-hidden");
+  }
+
+  async function sendReport() {
+    if (!reporting) return;
+    const { user, message } = reporting;
+    const include = ($("report-include") as HTMLInputElement).checked;
+    const block = ($("report-block") as HTMLInputElement).checked && !$("report-block-row").classList.contains("modal-hidden");
+    try {
+      await post("/api/reports", {
+        username: user.username,
+        reason: ($("report-reason") as HTMLSelectElement).value,
+        details: ($("report-details") as HTMLTextAreaElement).value.trim() || null,
+        message: message
+          ? { chat_id: message.chatId, message_id: message.messageId, text: include ? message.text || null : null }
+          : null,
+      });
+      if (block) await post("/api/block", { username: user.username });
+    } catch (error) {
+      $("report-warning").textContent = errorText(error);
+      return;
+    }
+    reporting = null;
+    $("report-modal").classList.add("modal-hidden");
+    showAlert(t(block ? "report.sentBlocked" : "report.sent", { name: nameOf(user) }));
+    if (block) {
+      chatsSignature = "";
+      await refreshAll();
+    }
+  }
+
+  let reportsStatus: "open" | "done" = "open";
+
+  async function openReports(status: "open" | "done" = reportsStatus) {
+    reportsStatus = status;
+    $("reports-open-tab").className = "pill-btn" + (status === "open" ? "" : " secondary");
+    $("reports-done-tab").className = "pill-btn" + (status === "done" ? "" : " secondary");
+    const list = $("reports-list");
+    list.textContent = t("common.loading");
+    $("reports-modal").classList.remove("modal-hidden");
+    let data: any;
+    try {
+      data = await api("/api/admin/reports?status=" + status);
+    } catch (error) {
+      list.textContent = errorText(error);
+      return;
+    }
+    $("reports-open-tab").textContent = t("reports.open") + (data.open ? ` (${data.open})` : "");
+    list.textContent = "";
+    if (!data.reports.length) {
+      list.appendChild(h("p", { className: "settings-hint", text: t("reports.empty") }));
+      return;
+    }
+    for (const report of data.reports) list.appendChild(reportCard(report));
+  }
+
+  function reportCard(report: any) {
+    const reported = report.reported || {};
+    const who = reported.username ? "@" + reported.username : t("reports.deletedUser");
+    const card = h("div", { className: "report-card" }, [
+      h("div", { className: "report-head" }, [
+        h("strong", { text: who }),
+        h("span", { className: "report-reason", text: t("report.reason." + report.reason) }),
+        h("span", { className: "report-time", text: formatDateTime(report.created_at) }),
+      ]),
+      h("p", {
+        className: "settings-hint",
+        text: t("reports.meta", { reporter: report.reporter?.username ? "@" + report.reporter.username : "?", count: String(reported.reports || 1) }),
+      }),
+      report.details ? h("p", { className: "report-details", text: report.details }) : null,
+      report.message
+        ? h("div", { className: "report-quote" }, [
+            h("span", { className: "settings-hint", text: t("reports.messageFrom", { time: report.message.sent_at ? formatDateTime(report.message.sent_at) : "?" }) }),
+            h("p", { text: report.message.text || t("reports.notSent") }),
+          ])
+        : null,
+      report.status === "done"
+        ? h("p", { className: "settings-hint", text: t("reports.handled", { name: report.handled_by || "?", time: report.handled_at ? formatDateTime(report.handled_at) : "" }) + (report.note ? " – " + report.note : "") })
+        : null,
+    ]);
+    const actions = h("div", { className: "report-actions" }, [
+      reported.username ? button(t("profile.view"), "pill-btn secondary", () => openProfile(reported.username)) : null,
+      button(t(report.status === "done" ? "reports.reopen" : "reports.markDone"), "pill-btn", async () => {
+        const note = report.status === "done" ? null : window.prompt(t("reports.notePrompt"), "");
+        if (note === null && report.status !== "done") return;
+        try {
+          await post("/api/admin/reports/" + encodeURIComponent(report.id), {
+            status: report.status === "done" ? "open" : "done",
+            note: note || null,
+          });
+        } catch (error) {
+          showAlert(errorText(error));
+        }
+        openReports();
+      }),
+    ]);
+    card.appendChild(actions);
+    return card;
   }
 
   // ------------------------------------------------------------- modals
@@ -5072,6 +5222,7 @@
       $(id).textContent = "";
     });
     $("display-name-current").textContent = nameOf(me);
+    $("reports-section").classList.toggle("modal-hidden", !me.is_admin);
     showOwnStatus();
     ["display-name-modal", "status-modal", "avatar-modal", "password-modal"].forEach(closeSubModal);
     showCookieStatus();
@@ -5415,6 +5566,17 @@
       btn.addEventListener("click", () => closeSubModal(btn.closest<HTMLElement>(".modal-overlay")!.id));
     });
     $("upload-avatar-btn").addEventListener("click", uploadAvatar);
+    $("report-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      sendReport();
+    });
+    // The list opens instead of the settings, so profiles opened from it show on top.
+    $("reports-open-btn").addEventListener("click", () => {
+      $("settings-modal").classList.add("modal-hidden");
+      openReports("open");
+    });
+    $("reports-open-tab").addEventListener("click", () => openReports("open"));
+    $("reports-done-tab").addEventListener("click", () => openReports("done"));
     $("theme-toggle-btn").addEventListener("click", toggleTheme);
     $("twofa-form").addEventListener("submit", (event) => event.preventDefault());
     $("twofa-add-passkey").addEventListener("click", addPasskey);

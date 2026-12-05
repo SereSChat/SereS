@@ -9,6 +9,7 @@ mod links;
 mod password_reset;
 mod profile;
 pub(crate) mod push;
+pub(crate) mod reports;
 mod social;
 
 use axum::{
@@ -44,6 +45,7 @@ pub fn router() -> Router<AppState> {
         .merge(profile::router())
         .merge(push::router())
         .merge(apns::router())
+        .merge(reports::router())
         .merge(social::router())
 }
 
