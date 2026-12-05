@@ -353,6 +353,11 @@ fn own_user(row: &SqliteRow) -> Value {
             .map(Value::String)
             .unwrap_or(Value::Null),
     );
+    // Admins see the reports of users and messages (SERES_ADMINS).
+    let username: String = row.try_get("username").unwrap_or_default();
+    if crate::api::reports::is_admin(&username) {
+        user.insert("is_admin".into(), Value::Bool(true));
+    }
     user.insert(
         "show_last_seen".into(),
         Value::Bool(row.try_get::<i64, _>("show_last_seen").unwrap_or(1) != 0),

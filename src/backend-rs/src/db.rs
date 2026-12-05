@@ -209,6 +209,13 @@ pub async fn connect(path: &Path) -> Result<SqlitePool> {
         .execute(&pool).await?;
     sqlx::query("CREATE TABLE IF NOT EXISTS user_settings (user_id TEXT PRIMARY KEY, show_last_seen INTEGER NOT NULL DEFAULT 1)")
         .execute(&pool).await?;
+    // Reports of users and messages (api/reports.rs). message_text is the
+    // decrypted text the reporter chose to send along.
+    sqlx::query("CREATE TABLE IF NOT EXISTS reports (id TEXT PRIMARY KEY, reporter_id TEXT NOT NULL, reported_id TEXT NOT NULL, reason TEXT NOT NULL, details TEXT, chat_id TEXT, message_id TEXT, message_text TEXT, message_sent_at TEXT, status TEXT NOT NULL DEFAULT 'open', note TEXT, handled_by TEXT, handled_at TEXT, created_at TEXT NOT NULL)")
+        .execute(&pool).await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_reports_status ON reports(status, created_at)")
+        .execute(&pool)
+        .await?;
     sqlx::query("INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1')")
         .execute(&pool)
         .await?;

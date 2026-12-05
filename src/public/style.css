@@ -5368,3 +5368,49 @@ body.bright-body .skeleton-bubble::after {
     transform: none;
   }
 }
+
+/* Reporting users and messages, and the reports list for admins. */
+#report-form select,
+#report-form textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 10px 12px;
+  border: 1px solid var(--ui-border);
+  border-radius: 8px;
+  font: inherit;
+  font-size: 0.95rem;
+  outline: none;
+  resize: vertical;
+}
+.report-label { font-size: 0.9rem; color: var(--ui-muted); }
+.report-message { display: flex; flex-direction: column; gap: 6px; }
+.report-message.modal-hidden { display: none; }
+.report-quote {
+  margin: 0;
+  padding: 8px 10px;
+  border-left: 3px solid var(--calm-accent);
+  border-radius: 8px;
+  background: var(--ui-control-surface);
+  color: var(--ui-text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 160px;
+  overflow-y: auto;
+}
+.report-quote p { margin: 4px 0 0; color: var(--ui-text) !important; }
+.reports-tabs { display: flex; gap: 8px; }
+.reports-list { display: flex; flex-direction: column; gap: 10px; max-height: 60vh; overflow-y: auto; }
+.report-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--ui-border);
+  border-radius: 10px;
+}
+.report-card p { margin: 0; }
+.report-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; color: var(--ui-text); }
+.report-reason { font-size: 0.85rem; color: #bd746c; }
+.report-time { margin-left: auto; font-size: 0.8rem; color: var(--ui-muted); }
+.report-details { color: var(--ui-text) !important; white-space: pre-wrap; overflow-wrap: anywhere; }
+.report-actions { display: flex; flex-wrap: wrap; gap: 8px; }
