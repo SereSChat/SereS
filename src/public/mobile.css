@@ -1,0 +1,1083 @@
+/*
+ * SereS on phones: the look of the iOS app.
+ *
+ * Loaded after style.css. Everything for phones is inside the media query
+ * below; the few rules above it only hide the phone parts on bigger screens.
+ * Colors follow the app's palette (SereSUI/Shared/Theme.swift), dark by
+ * default and light with body.bright-body.
+ */
+
+/* ------------------------------------------------------------ all screens */
+
+.login-brand,
+.mobile-back,
+.chat-header-avatar,
+.message-time-mobile,
+.rail-label {
+  display: none;
+}
+
+/* Unread counts on the navigation rail (desktop: a small dot-like badge). */
+.rail-nav {
+  position: relative;
+}
+.rail-badge {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  box-sizing: border-box;
+  border-radius: 999px;
+  background: #ff3b30;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 18px;
+  text-align: center;
+  pointer-events: none;
+}
+.rail-badge:empty {
+  display: none;
+}
+
+/* ------------------------------------------------------------------ phones */
+
+@media (max-width: 768px) {
+  :root {
+    --m-bg: #111b21;
+    --m-panel: #202c33;
+    --m-card: #1b262d;
+    --m-input: #2a3942;
+    --m-border: #2f3b43;
+    --m-sep: rgba(134, 150, 160, 0.22);
+    --m-fill: rgba(118, 118, 128, 0.24);
+    --m-press: rgba(255, 255, 255, 0.06);
+    --m-text: #e9edef;
+    --m-text2: #8696a0;
+    --m-accent: #00a884;
+    --m-accent-dark: #008f72;
+    --m-accent-soft: rgba(0, 168, 132, 0.16);
+    --m-link: #53bdeb;
+    --m-mention: #5865f2;
+    --m-danger: #ea0038;
+    --m-bubble: #202c33;
+    --m-bubble-own: #0a6b57;
+    --m-bubble-text: #e9edef;
+    --m-chat-bg: #0b141a;
+    --m-dots: rgba(255, 255, 255, 0.05);
+    --m-glass: rgba(32, 44, 51, 0.72);
+    --m-glass-border: rgba(255, 255, 255, 0.08);
+    --m-shadow: 0 10px 40px rgba(0, 0, 0, 0.45);
+    --m-ease: cubic-bezier(0.32, 0.72, 0, 1);
+    --m-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, system-ui, sans-serif;
+  }
+
+  body.bright-body {
+    --m-bg: #f0f2f5;
+    --m-panel: #ffffff;
+    --m-card: #ffffff;
+    --m-input: #ffffff;
+    --m-border: #e1e9eb;
+    --m-sep: rgba(60, 60, 67, 0.16);
+    --m-fill: rgba(118, 118, 128, 0.12);
+    --m-press: rgba(0, 0, 0, 0.05);
+    --m-text: #111b21;
+    --m-text2: #667781;
+    --m-accent-soft: rgba(0, 168, 132, 0.12);
+    --m-link: #027eb5;
+    --m-bubble: #ffffff;
+    --m-bubble-own: #d9fdd3;
+    --m-bubble-text: #111b21;
+    --m-chat-bg: #efeae2;
+    --m-dots: rgba(0, 0, 0, 0.06);
+    --m-glass: rgba(255, 255, 255, 0.78);
+    --m-glass-border: rgba(0, 0, 0, 0.06);
+    --m-shadow: 0 10px 40px rgba(0, 40, 30, 0.14);
+  }
+
+  /* The app background: a soft green glow at the top. */
+  body:not(.call-popup),
+  body.bright-body:not(.call-popup) {
+    background: var(--m-bg) !important;
+    color: var(--m-text) !important;
+    font-family: var(--m-font);
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  /* 16px keeps Safari from zooming into fields. */
+  input,
+  textarea,
+  select {
+    font-size: 16px !important;
+  }
+
+  /* ------------------------------------------------------- page transition */
+  /* Like a navigation stack: the chat slides in from the right over the list. */
+
+  body .sidebar {
+    left: 0 !important;
+    width: 100% !important;
+    height: 100vh !important;
+    height: 100dvh !important;
+    box-sizing: border-box;
+    padding: env(safe-area-inset-top) 0 0 !important;
+    border: 0 !important;
+    background:
+      radial-gradient(120% 420px at 50% -60px, rgba(0, 168, 132, 0.22), transparent 70%),
+      var(--m-bg) !important;
+    transform: translateX(-28%);
+    opacity: 0;
+    visibility: hidden;
+    transition:
+      transform 0.38s var(--m-ease),
+      opacity 0.3s ease,
+      visibility 0s linear 0.38s !important;
+  }
+  body .sidebar.open {
+    transform: none;
+    opacity: 1;
+    visibility: visible;
+    transition:
+      transform 0.38s var(--m-ease),
+      opacity 0.3s ease,
+      visibility 0s !important;
+  }
+
+  body .main-chat {
+    position: fixed;
+    inset: 0;
+    width: 100% !important;
+    height: 100vh !important;
+    height: 100dvh !important;
+    background-color: var(--m-chat-bg) !important;
+    background-image: radial-gradient(var(--m-dots) 1px, transparent 0) !important;
+    background-size: 18px 18px !important;
+    transition: transform 0.38s var(--m-ease);
+  }
+  body .sidebar.open ~ .main-chat {
+    transform: translateX(100%);
+  }
+
+  /* ------------------------------------------------------------ list page */
+
+  .mobile-welcome,
+  .list-view-switcher,
+  .user-menu-trigger .item-name {
+    display: none !important;
+  }
+
+  .sidebar .list-container {
+    position: relative;
+    padding: 52px 0 calc(100px + env(safe-area-inset-bottom)) !important;
+    background: transparent !important;
+    scrollbar-width: none;
+  }
+  .sidebar .list-container::-webkit-scrollbar {
+    display: none;
+  }
+
+  /* Large title with the action on the right ("Chats" + new message). */
+  .sidebar .section-title.chat-section-header {
+    min-height: 52px !important;
+    margin: 0 !important;
+    padding: 0 16px 4px !important;
+    align-items: flex-end !important;
+    border: 0 !important;
+    background: transparent !important;
+    color: var(--m-text) !important;
+    font-family: var(--m-font);
+    font-size: 34px !important;
+    font-weight: 800 !important;
+    letter-spacing: -0.02em !important;
+    line-height: 1.1;
+    text-transform: none !important;
+  }
+  .sidebar .section-title.chat-section-header > span:first-child {
+    font: inherit;
+    letter-spacing: inherit;
+  }
+
+  .sidebar .add-dm-button {
+    width: 40px !important;
+    height: 40px !important;
+    min-width: 40px;
+    margin-bottom: 2px;
+    border: 0.5px solid var(--m-glass-border) !important;
+    border-radius: 50% !important;
+    background: var(--m-glass) !important;
+    -webkit-backdrop-filter: blur(20px) saturate(180%);
+    backdrop-filter: blur(20px) saturate(180%);
+    color: var(--m-accent) !important;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.12);
+  }
+  .sidebar .add-dm-button .material-symbols-rounded {
+    font-size: 22px;
+  }
+
+  /* The search field. */
+  .sidebar .list-search-wrap {
+    position: relative;
+    padding: 8px 16px 10px !important;
+    background: transparent !important;
+  }
+  .sidebar .list-search-wrap::before {
+    content: "search";
+    position: absolute;
+    top: 50%;
+    left: 26px;
+    margin-top: -1px;
+    transform: translateY(-50%);
+    color: var(--m-text2);
+    font-family: "Material Symbols Rounded";
+    font-size: 20px;
+    font-feature-settings: "liga";
+    -webkit-font-feature-settings: "liga";
+    line-height: 1;
+    pointer-events: none;
+  }
+  .sidebar .list-search {
+    height: 40px;
+    width: 100%;
+    box-sizing: border-box;
+    padding: 0 12px 0 38px !important;
+    border: 0 !important;
+    border-radius: 12px !important;
+    background: var(--m-fill) !important;
+    color: var(--m-text) !important;
+    outline: none;
+  }
+  .sidebar .list-search::placeholder {
+    color: var(--m-text2);
+  }
+
+  /* Rows like the app's list: big avatar, name, preview, inset separator. */
+  .sidebar .list-view-panel {
+    background: transparent !important;
+  }
+  .sidebar .list-item {
+    position: relative;
+    min-height: 74px !important;
+    width: auto !important;
+    margin: 0 !important;
+    padding: 10px 16px !important;
+    gap: 12px !important;
+    border: 0 !important;
+    border-radius: 0 !important;
+    background: transparent !important;
+    box-shadow: none !important;
+    transition: background-color 0.15s ease;
+  }
+  .sidebar .list-item::after {
+    content: "";
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    left: 80px;
+    height: 1px;
+    background: var(--m-sep);
+    transform: scaleY(0.5);
+    transform-origin: bottom;
+  }
+  .sidebar .list-item:last-child::after {
+    display: none;
+  }
+  .sidebar .list-item:active,
+  .sidebar .list-item.bright-list-item:active {
+    background: var(--m-press) !important;
+  }
+  .sidebar .list-item.active {
+    background: transparent !important;
+  }
+  .sidebar .list-item .avatar {
+    width: 52px !important;
+    height: 52px !important;
+    min-width: 52px;
+    font-size: 1.25rem !important;
+  }
+  .sidebar .list-item .item-info {
+    margin-left: 0 !important;
+    gap: 3px;
+  }
+  .sidebar .item-name {
+    color: var(--m-text) !important;
+    font-size: 17px !important;
+    font-weight: 600 !important;
+  }
+  .sidebar .item-time {
+    color: var(--m-text2) !important;
+    font-size: 14px !important;
+  }
+  .sidebar .item-status,
+  .sidebar .item-sub,
+  .sidebar .item-info small {
+    color: var(--m-text2) !important;
+    font-size: 15px !important;
+  }
+  .sidebar .unread-badge {
+    min-width: 22px;
+    height: 22px;
+    padding: 0 7px;
+    box-sizing: border-box;
+    border-radius: 999px;
+    background: var(--m-accent) !important;
+    color: #fff !important;
+    font-size: 13px;
+    line-height: 22px;
+  }
+  .sidebar .unread-badge.muted {
+    background: var(--m-text2) !important;
+  }
+  .sidebar .list-item:has(.unread-badge:not(.muted)) .item-time {
+    color: var(--m-accent) !important;
+    font-weight: 600;
+  }
+
+  /* Small headings inside the lists ("FRIENDS — 1"). */
+  .sidebar .list-view-panel .section-title,
+  .sidebar .list-hint {
+    color: var(--m-text2) !important;
+  }
+
+  /* Request and friend rows are plain rows, too. */
+  .sidebar .request-list-item {
+    cursor: default;
+  }
+
+  /* The account button (opens the menu) sits top left, above the large title. */
+  .sidebar .user-menu-container {
+    position: absolute !important;
+    top: calc(env(safe-area-inset-top) + 8px);
+    left: 12px;
+    z-index: 3;
+    width: auto !important;
+    padding: 0 !important;
+    border: 0 !important;
+    background: transparent !important;
+  }
+  .sidebar .user-menu-trigger {
+    width: auto !important;
+    padding: 2px !important;
+    border-radius: 50% !important;
+    background: transparent !important;
+  }
+  .sidebar .user-menu-trigger .avatar {
+    width: 36px !important;
+    height: 36px !important;
+    margin: 0 !important;
+    font-size: 0.95rem !important;
+    box-shadow: 0 0 0 2px var(--m-accent-soft);
+  }
+
+  /* Its menu is an action sheet from the bottom. */
+  .sidebar .user-dropdown {
+    position: fixed !important;
+    top: auto !important;
+    right: 10px !important;
+    bottom: calc(10px + env(safe-area-inset-bottom)) !important;
+    left: 10px !important;
+    z-index: 100002;
+    width: auto !important;
+    max-height: 80dvh;
+    overflow-y: auto;
+    padding: 8px !important;
+    border: 0.5px solid var(--m-glass-border) !important;
+    border-radius: 22px !important;
+    background: var(--m-panel) !important;
+    box-shadow: 0 -10px 60px rgba(0, 0, 0, 0.45) !important;
+    animation: sheet-up 0.3s var(--m-ease);
+  }
+  .sidebar .user-dropdown .dropdown-item {
+    min-height: 50px;
+    padding: 12px 14px !important;
+    border-radius: 14px;
+    color: var(--m-text) !important;
+    font-size: 17px !important;
+  }
+  .sidebar .user-dropdown .dropdown-item:active {
+    background: var(--m-press) !important;
+  }
+  .sidebar .user-dropdown .dropdown-item .material-symbols-rounded {
+    color: var(--m-accent);
+  }
+  .sidebar .user-dropdown .logout-item {
+    color: var(--m-danger) !important;
+    font-weight: 600;
+  }
+  .sidebar .user-dropdown .dropdown-divider {
+    margin: 6px 10px !important;
+    border: 0 !important;
+    border-top: 1px solid var(--m-sep) !important;
+  }
+
+  /* --------------------------------------------------- tab bar (the rail) */
+  /* Floating glass bar at the bottom, only on the list page. */
+
+  body .app-rail {
+    position: fixed !important;
+    right: 14px;
+    bottom: calc(10px + env(safe-area-inset-bottom));
+    left: 14px;
+    z-index: 100001;
+    display: flex !important;
+    flex-direction: row !important;
+    align-items: stretch;
+    justify-content: space-around;
+    width: auto !important;
+    height: 64px;
+    padding: 5px !important;
+    box-sizing: border-box;
+    gap: 2px;
+    border: 0.5px solid var(--m-glass-border) !important;
+    border-radius: 32px;
+    background: var(--m-glass) !important;
+    -webkit-backdrop-filter: blur(24px) saturate(180%);
+    backdrop-filter: blur(24px) saturate(180%);
+    box-shadow: var(--m-shadow);
+    transform: translateY(calc(100% + 30px));
+    opacity: 0;
+    pointer-events: none;
+    transition:
+      transform 0.38s var(--m-ease),
+      opacity 0.25s ease;
+  }
+  body:has(.sidebar.open) .app-rail {
+    transform: none;
+    opacity: 1;
+    pointer-events: auto;
+  }
+  /* The account menu sheet takes the bar's place. */
+  body:has(.user-dropdown:not(.modal-hidden)) .app-rail {
+    transform: translateY(calc(100% + 30px));
+    opacity: 0;
+    pointer-events: none;
+  }
+  body.call-popup .app-rail {
+    display: none !important;
+  }
+  .app-rail .rail-spacer {
+    display: none;
+  }
+  body .app-rail .rail-nav {
+    flex: 1 1 0;
+    flex-direction: column;
+    gap: 1px;
+    width: auto !important;
+    height: auto !important;
+    min-width: 0;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: 0;
+    border-radius: 26px !important;
+    background: transparent !important;
+    color: var(--m-text2) !important;
+    transition:
+      background-color 0.2s ease,
+      color 0.2s ease;
+  }
+  body .app-rail .rail-nav.active {
+    background: var(--m-accent-soft) !important;
+    color: var(--m-accent) !important;
+  }
+  body .app-rail .rail-nav:active {
+    transform: scale(0.94);
+  }
+  .app-rail .rail-nav .material-symbols-rounded {
+    font-size: 25px;
+  }
+  .app-rail .rail-label {
+    display: block;
+    max-width: 100%;
+    overflow: hidden;
+    font-family: var(--m-font);
+    font-size: 10.5px;
+    font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .app-rail .rail-badge {
+    top: 3px;
+    right: auto;
+    left: calc(50% + 6px);
+  }
+
+  /* ------------------------------------------------------------ chat page */
+
+  body .chat-header,
+  body .chat-header.bright-chat-header {
+    position: relative;
+    z-index: 5;
+    flex-shrink: 0;
+    gap: 6px;
+    height: auto !important;
+    min-height: calc(56px + env(safe-area-inset-top));
+    box-sizing: border-box;
+    padding: env(safe-area-inset-top) 8px 0 4px !important;
+    border-bottom: 0.5px solid var(--m-sep) !important;
+    background: var(--m-glass) !important;
+    -webkit-backdrop-filter: blur(24px) saturate(180%);
+    backdrop-filter: blur(24px) saturate(180%);
+    color: var(--m-text) !important;
+    font-family: var(--m-font);
+  }
+  .chat-header .mobile-back {
+    display: inline-flex;
+    width: 40px;
+    height: 44px;
+    padding: 0 !important;
+    border: 0;
+    background: transparent !important;
+    color: var(--m-accent) !important;
+  }
+  .chat-header .mobile-back .material-symbols-rounded {
+    font-size: 24px;
+  }
+  .chat-header-avatar:not(:empty) {
+    display: block;
+    flex-shrink: 0;
+  }
+  .chat-header-avatar .avatar {
+    width: 38px !important;
+    height: 38px !important;
+    min-width: 38px;
+    font-size: 0.95rem !important;
+  }
+  .chat-header .chat-title {
+    flex: 1;
+    min-width: 0;
+    margin-left: 4px;
+  }
+  .chat-header #current-chat-name {
+    display: block;
+    overflow: hidden;
+    color: var(--m-text) !important;
+    font-size: 17px;
+    font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .chat-header .chat-subtitle {
+    color: var(--m-text2) !important;
+    font-size: 12.5px;
+    font-weight: 400;
+  }
+  .chat-header .header-icon-button {
+    width: 40px;
+    height: 40px;
+    padding: 0 !important;
+    border-radius: 50%;
+    background: transparent !important;
+    color: var(--m-accent) !important;
+  }
+
+  body .messages-container,
+  body.bright-body .messages-container {
+    padding: 10px 10px 14px !important;
+    background: transparent !important;
+    gap: 2px;
+  }
+
+  /* Bubbles like in the app: no avatars, names only for others in groups. */
+  .messages-container .message-avatar {
+    display: none !important;
+  }
+  .messages-container .message-row {
+    gap: 0 !important;
+    margin-top: 8px;
+    padding: 0 !important;
+  }
+  .messages-container .message-row.message-compact {
+    margin-top: 2px;
+  }
+  .messages-container .message-content-wrapper {
+    max-width: 82% !important;
+  }
+  .messages-container .message-own .message-header,
+  .messages-container.direct-chat .message-header,
+  .messages-container .message-header .message-timestamp {
+    display: none !important;
+  }
+  .messages-container .message-header {
+    margin: 0 0 2px 12px !important;
+  }
+  .messages-container .message-sender {
+    color: var(--m-accent) !important;
+    font-size: 13px !important;
+    font-weight: 600 !important;
+  }
+  .messages-container .message-time-mobile {
+    display: inline;
+  }
+
+  body .messages-container .message-text,
+  body.bright-body .messages-container .message-text {
+    padding: 7px 11px 6px !important;
+    border: 0 !important;
+    border-radius: 18px !important;
+    background: var(--m-bubble) !important;
+    color: var(--m-bubble-text) !important;
+    box-shadow: 0 1px 0.5px rgba(0, 0, 0, 0.13);
+    font-family: var(--m-font);
+    font-size: 16px !important;
+    line-height: 1.35;
+  }
+  body .messages-container .message-own .message-text,
+  body.bright-body .messages-container .message-own .message-text {
+    background: var(--m-bubble-own) !important;
+    color: var(--m-bubble-text) !important;
+  }
+  .messages-container .message-row:not(.message-compact):not(.message-own) .message-text {
+    border-top-left-radius: 6px !important;
+  }
+  .messages-container .message-own:not(.message-compact) .message-text {
+    border-top-right-radius: 6px !important;
+  }
+  .messages-container .message-meta {
+    color: var(--m-text2) !important;
+    font-size: 11px !important;
+  }
+  .messages-container .message-own .message-meta {
+    color: color-mix(in srgb, var(--m-bubble-text) 60%, transparent) !important;
+  }
+  .messages-container .message-ticks.read {
+    color: #53bdeb !important;
+  }
+  .messages-container .message-text .emoji-only {
+    font-size: 2.4rem;
+  }
+
+  /* Day separator and system notes as small pills. */
+  .messages-container .date-divider span,
+  .messages-container .day-divider span,
+  .messages-container .system-message {
+    border-radius: 999px !important;
+    background: var(--m-glass) !important;
+    -webkit-backdrop-filter: blur(16px);
+    backdrop-filter: blur(16px);
+    color: var(--m-text2) !important;
+  }
+
+  /* The encryption note at the top of a chat. */
+  .messages-container .e2ee-notice,
+  .messages-container .encryption-notice {
+    border-radius: 12px !important;
+  }
+
+  /* Composer: a rounded field in a glass bar. */
+  body .input-container,
+  body.bright-body .input-container {
+    align-items: flex-end;
+    gap: 2px !important;
+    margin: 0 !important;
+    padding: 8px 8px calc(8px + env(safe-area-inset-bottom)) !important;
+    border: 0 !important;
+    border-top: 0.5px solid var(--m-sep) !important;
+    border-radius: 0 !important;
+    background: var(--m-glass) !important;
+    -webkit-backdrop-filter: blur(24px) saturate(180%);
+    backdrop-filter: blur(24px) saturate(180%);
+  }
+  .input-container .input-icon-button {
+    width: 38px;
+    height: 40px;
+    padding: 0 !important;
+    background: transparent !important;
+    color: var(--m-text2) !important;
+  }
+  body .input-container .input-box {
+    min-height: 40px;
+    margin: 0 4px !important;
+    padding: 0 !important;
+    border: 0.5px solid var(--m-border) !important;
+    border-radius: 20px !important;
+    background: var(--m-input) !important;
+  }
+  body .input-container .input-box textarea {
+    min-height: 40px;
+    box-sizing: border-box;
+    padding: 9px 14px !important;
+    background: transparent !important;
+    color: var(--m-text) !important;
+    font-family: var(--m-font);
+    line-height: 1.35;
+  }
+  body .input-container #send-btn,
+  body .input-container #record-btn {
+    width: 40px !important;
+    height: 40px !important;
+    min-width: 40px;
+    border-radius: 50% !important;
+    background: var(--m-accent) !important;
+    color: #fff !important;
+    box-shadow: 0 4px 14px rgba(0, 168, 132, 0.35);
+  }
+
+  .reply-bar,
+  .edit-bar,
+  .attach-bar,
+  .scheduled-bar,
+  .record-bar {
+    background: var(--m-glass) !important;
+    -webkit-backdrop-filter: blur(24px);
+    backdrop-filter: blur(24px);
+  }
+
+  .jump-bottom {
+    border-radius: 50% !important;
+    background: var(--m-glass) !important;
+    -webkit-backdrop-filter: blur(20px);
+    backdrop-filter: blur(20px);
+    color: var(--m-accent) !important;
+    box-shadow: var(--m-shadow);
+  }
+
+  /* --------------------------------------------------------------- sheets */
+
+  body .modal-overlay {
+    background: rgba(0, 0, 0, 0.42) !important;
+    -webkit-backdrop-filter: blur(3px);
+    backdrop-filter: blur(3px);
+  }
+  body .modal-overlay .modal-box,
+  body.bright-body .modal-overlay .modal-box {
+    border: 0 !important;
+    border-radius: 26px 26px 0 0 !important;
+    background: var(--m-panel) !important;
+    color: var(--m-text) !important;
+    font-family: var(--m-font);
+    box-shadow: 0 -10px 50px rgba(0, 0, 0, 0.35);
+    animation: sheet-up 0.34s var(--m-ease);
+  }
+  body .modal-overlay .modal-box h3 {
+    color: var(--m-text) !important;
+    font-size: 20px !important;
+    font-weight: 700 !important;
+  }
+  body .modal-overlay .modal-box p {
+    color: var(--m-text2);
+  }
+  body .modal-overlay .modal-box input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="range"]),
+  body .modal-overlay .modal-box textarea,
+  body .modal-overlay .modal-box select {
+    min-height: 46px;
+    box-sizing: border-box;
+    border: 1px solid var(--m-border) !important;
+    border-radius: 14px !important;
+    background: var(--m-input) !important;
+    color: var(--m-text) !important;
+  }
+  body .modal-overlay .modal-box input:focus,
+  body .modal-overlay .modal-box textarea:focus {
+    border-color: var(--m-accent) !important;
+    outline: none;
+  }
+  body .modal-overlay .modal-buttons .modal-btn {
+    min-height: 50px;
+    border-radius: 999px !important;
+    font-size: 16px;
+    font-weight: 600;
+  }
+  body .modal-overlay .modal-buttons .confirm-btn,
+  body .modal-overlay .modal-box .confirm-btn {
+    border: 0 !important;
+    background: var(--m-accent) !important;
+    color: #fff !important;
+  }
+  body .modal-overlay .modal-buttons .cancel-btn,
+  body #settings-modal > .modal-box > .modal-buttons .cancel-btn,
+  body.bright-body #settings-modal > .modal-box > .modal-buttons .cancel-btn {
+    border: 0 !important;
+    background: var(--m-fill) !important;
+    color: var(--m-text) !important;
+  }
+
+  /* Settings: a tall sheet with grouped cards, like the app's settings. */
+  body #settings-modal .modal-box,
+  body.bright-body #settings-modal .modal-box {
+    width: 100% !important;
+    max-height: 94dvh !important;
+    padding: 0 16px max(18px, env(safe-area-inset-bottom)) !important;
+    gap: 14px;
+    background: var(--m-bg) !important;
+  }
+  body #settings-modal .modal-box > h3 {
+    top: 0 !important;
+    margin: 0 -16px !important;
+    padding: 26px 16px 10px !important;
+    background: var(--m-bg) !important;
+    font-size: 28px !important;
+    font-weight: 800 !important;
+    letter-spacing: -0.02em;
+  }
+  body #settings-modal .settings-section,
+  body.bright-body #settings-modal .settings-section {
+    padding: 16px !important;
+    border: 0 !important;
+    border-radius: 18px !important;
+    background: var(--m-card) !important;
+  }
+  body #settings-modal .settings-section > p:first-child,
+  body.bright-body #settings-modal .settings-section > p:first-child {
+    color: var(--m-text) !important;
+    font-size: 17px !important;
+  }
+  body #settings-modal .settings-section > p:first-child .material-symbols-rounded {
+    color: var(--m-accent);
+  }
+  body #settings-modal .settings-section button,
+  body #settings-modal .secondary-btn,
+  body #settings-modal .modal-btn.secondary-btn,
+  body.bright-body #settings-modal .secondary-btn,
+  body.bright-body #settings-modal .modal-btn.secondary-btn {
+    min-height: 46px;
+    border: 0 !important;
+    border-radius: 14px !important;
+    background: var(--m-fill) !important;
+    color: var(--m-text) !important;
+  }
+  body #settings-modal .settings-section .confirm-btn {
+    background: var(--m-accent) !important;
+    color: #fff !important;
+  }
+
+  /* Long-press menu: an action sheet. */
+  body .floating-menu {
+    border: 0 !important;
+    border-radius: 22px !important;
+    background: var(--m-panel) !important;
+    color: var(--m-text) !important;
+    font-family: var(--m-font);
+  }
+
+  /* Toasts float above the tab bar. */
+  body:has(.sidebar.open) .toast-stack {
+    bottom: calc(86px + env(safe-area-inset-bottom));
+  }
+  body .app-toast {
+    border: 0.5px solid var(--m-glass-border);
+    border-left: 0.5px solid var(--m-glass-border);
+    border-radius: 18px;
+    background: var(--m-glass);
+    -webkit-backdrop-filter: blur(24px) saturate(180%);
+    backdrop-filter: blur(24px) saturate(180%);
+    color: var(--m-text);
+  }
+
+  /* Cookie note as a glass card. */
+  body #cookie-banner,
+  body.bright-body #cookie-banner {
+    border: 0.5px solid var(--m-glass-border);
+    border-radius: 24px;
+    background: var(--m-glass);
+    -webkit-backdrop-filter: blur(24px) saturate(180%);
+    backdrop-filter: blur(24px) saturate(180%);
+    color: var(--m-text);
+    font-family: var(--m-font);
+    box-shadow: var(--m-shadow);
+  }
+  body #cookie-banner .cookie-text,
+  body.bright-body #cookie-banner .cookie-text {
+    color: var(--m-text2);
+  }
+  body #cookie-banner .cookie-btn {
+    min-height: 44px;
+    border-radius: 999px;
+  }
+  body #cookie-banner .cookie-accept {
+    background: var(--m-accent);
+    color: #fff;
+  }
+  body #cookie-banner .cookie-deny,
+  body.bright-body #cookie-banner .cookie-deny {
+    background: var(--m-fill);
+    color: var(--m-text);
+  }
+
+  /* ------------------------------------------------------------ login page */
+  /* Logo, name and one glass card, like the app's login screen. */
+
+  body:has(> .login),
+  body.bright-body:has(> .login) {
+    display: flex !important;
+    flex-direction: column;
+    align-items: center !important;
+    justify-content: flex-start !important;
+    height: auto !important;
+    min-height: 100vh;
+    min-height: 100dvh;
+    box-sizing: border-box;
+    padding: calc(env(safe-area-inset-top) + 64px) 16px calc(env(safe-area-inset-bottom) + 28px) !important;
+    overflow-y: auto !important;
+    background:
+      radial-gradient(130% 460px at 50% -40px, rgba(0, 168, 132, 0.3), transparent 70%),
+      radial-gradient(90% 380px at 100% 100%, rgba(88, 101, 242, 0.16), transparent 70%),
+      var(--m-bg) !important;
+    background-attachment: fixed !important;
+  }
+
+  .login-brand {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+    margin-bottom: 22px;
+    text-align: center;
+  }
+  .login-brand-logo {
+    width: 96px;
+    height: 96px;
+    border-radius: 22px;
+    box-shadow: 0 8px 28px rgba(0, 168, 132, 0.45);
+  }
+  .login-brand-name {
+    margin-top: 10px;
+    color: var(--m-text);
+    font-family: var(--m-font);
+    font-size: 34px;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+  }
+  .login-brand-tagline {
+    color: var(--m-text2);
+    font-family: var(--m-font);
+    font-size: 15px;
+  }
+
+  body .login,
+  body .login.bright-login {
+    width: 100% !important;
+    max-width: 480px !important;
+    flex-shrink: 0;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    overflow: visible !important;
+    border: 0.5px solid var(--m-glass-border) !important;
+    border-radius: 28px !important;
+    background: var(--m-glass) !important;
+    -webkit-backdrop-filter: blur(30px) saturate(180%);
+    backdrop-filter: blur(30px) saturate(180%);
+    box-shadow: var(--m-shadow) !important;
+    color: var(--m-text);
+    font-family: var(--m-font);
+  }
+  body .landr,
+  body .landr.bright-landr {
+    height: auto !important;
+    padding: 22px 20px 0 !important;
+    border: 0 !important;
+    background: transparent !important;
+    color: var(--m-text) !important;
+    font-size: 22px !important;
+    font-weight: 700 !important;
+  }
+  body .login-f,
+  body .login-f.bright-login-f {
+    gap: 12px !important;
+    padding: 16px 20px 20px !important;
+  }
+  body .login-f input:not([type="checkbox"]),
+  body .login-f.bright-login-f input:not([type="checkbox"]) {
+    min-height: 48px;
+    box-sizing: border-box;
+    padding: 12px 14px !important;
+    border: 1px solid var(--m-border) !important;
+    border-radius: 14px !important;
+    background: var(--m-input) !important;
+    color: var(--m-text) !important;
+  }
+  body .login-f input:focus {
+    border-color: var(--m-accent) !important;
+  }
+  body .login-f input::placeholder {
+    color: var(--m-text2) !important;
+  }
+  body .login-f button,
+  body .login-f.bright-login-f button {
+    min-height: 50px;
+    border-radius: 999px !important;
+    font-size: 17px !important;
+    font-weight: 600 !important;
+  }
+  body .login-f #login,
+  body .login-f .action-button,
+  body .login-f #register_redirect.action-button {
+    border: 0 !important;
+    background: var(--m-accent) !important;
+    color: #fff !important;
+    box-shadow: 0 6px 18px rgba(0, 168, 132, 0.3);
+  }
+  body .login-f #register_redirect:not(.action-button),
+  body .login-f.bright-login-f #register_redirect:not(.action-button) {
+    border: 0.5px solid var(--m-glass-border) !important;
+    background: var(--m-fill) !important;
+    color: var(--m-text) !important;
+  }
+  body .login-f button:disabled {
+    opacity: 0.5;
+  }
+  body .login-f .forgot-link,
+  body .login #ahaa a {
+    color: var(--m-link) !important;
+    font-size: 15px;
+    text-align: center;
+  }
+  body .login .recover-hint,
+  body .login .link-label {
+    color: var(--m-text2);
+  }
+  body .login .tos-container {
+    color: var(--m-text2);
+    font-size: 14px;
+  }
+  body .login .recover-tabs {
+    padding: 3px;
+    border-radius: 12px;
+    background: var(--m-fill);
+  }
+  body .login .recover-tab {
+    min-height: 34px !important;
+    border-radius: 10px !important;
+    box-shadow: none !important;
+    font-size: 14px !important;
+  }
+  body .login .recover-tab.active {
+    background: var(--m-panel) !important;
+    color: var(--m-text) !important;
+  }
+
+  /* Language and theme switches top right, as small glass capsules. */
+  body .floating-controls {
+    top: calc(env(safe-area-inset-top) + 12px) !important;
+    right: 12px !important;
+    gap: 8px;
+  }
+  body .floating-controls .language-select,
+  body .floating-controls .theme-toggle-floating {
+    min-height: 36px;
+    padding: 6px 14px !important;
+    border: 0.5px solid var(--m-glass-border) !important;
+    border-radius: 999px !important;
+    background: var(--m-glass) !important;
+    -webkit-backdrop-filter: blur(20px) saturate(180%);
+    backdrop-filter: blur(20px) saturate(180%);
+    color: var(--m-text) !important;
+    font-family: var(--m-font);
+    font-size: 14px !important;
+    font-weight: 600;
+    box-shadow: 0 2px 12px rgba(0, 0, 0, 0.12);
+  }
+}
+
+@media (max-width: 768px) and (prefers-reduced-motion: reduce) {
+  body .sidebar,
+  body .sidebar.open,
+  body .main-chat,
+  body .app-rail {
+    transition: none !important;
+  }
+}

@@ -12,6 +12,7 @@
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-title" content="SereS" />
     <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="mobile.css" />
   </head>
   <body>
     <!-- Shown from the first paint until the chats are decrypted (index.ts: splashStep). -->
@@ -43,12 +44,12 @@
       </div>
     </div>
     <nav class="app-rail" aria-label="Main navigation">
-      <button class="rail-nav active" type="button" data-rail-view="chats" aria-label="Chats"><span class="material-symbols-rounded">chat_bubble</span></button>
-      <button class="rail-nav" type="button" data-rail-view="friends" aria-label="Friends"><span class="material-symbols-rounded">group</span></button>
-      <button class="rail-nav" type="button" data-rail-view="requests" aria-label="Requests"><span class="material-symbols-rounded">person_add</span></button>
-      <button class="rail-nav" type="button" data-rail-view="matrix" aria-label="Matrix" title="Matrix"><span class="material-symbols-rounded" aria-hidden="true">hub</span></button>
+      <button class="rail-nav active" type="button" data-rail-view="chats" aria-label="Chats"><span class="material-symbols-rounded">chat_bubble</span><span class="rail-label" data-i18n="app.tabChats">Chats</span><span class="rail-badge" id="rail-chats-badge"></span></button>
+      <button class="rail-nav" type="button" data-rail-view="friends" aria-label="Friends"><span class="material-symbols-rounded">group</span><span class="rail-label" data-i18n="app.tabFriends">Friends</span></button>
+      <button class="rail-nav" type="button" data-rail-view="requests" aria-label="Requests"><span class="material-symbols-rounded">person_add</span><span class="rail-label" data-i18n="app.tabRequests">Requests</span><span class="rail-badge" id="rail-requests-badge"></span></button>
+      <button class="rail-nav" type="button" data-rail-view="matrix" aria-label="Matrix" title="Matrix"><span class="material-symbols-rounded" aria-hidden="true">hub</span><span class="rail-label">Matrix</span></button>
       <span class="rail-spacer"></span>
-      <button class="rail-nav" id="rail-settings" type="button" aria-label="Settings"><span class="material-symbols-rounded">settings</span></button>
+      <button class="rail-nav" id="rail-settings" type="button" aria-label="Settings"><span class="material-symbols-rounded">settings</span><span class="rail-label" data-i18n="settings.title">Settings</span></button>
     </nav>
     <div class="sidebar">
       <div class="mobile-welcome">
@@ -100,7 +101,6 @@
         </div>
 
         <div class="user-dropdown modal-hidden" id="user-dropdown-menu">
-          <a href="#" class="dropdown-item modal-hidden" id="menu-install"><span class="material-symbols-rounded">install_mobile</span><span data-i18n="app.install">Install app</span></a>
           <a href="#" class="dropdown-item" id="menu-invite"><span class="material-symbols-rounded">link</span><span data-i18n="invite.menu">Invite link &amp; QR code</span></a>
           <hr class="dropdown-divider" />
           <a href="https://discord.gg/vx3vKcp2Kq" class="dropdown-item" target="_blank" rel="noopener noreferrer">
@@ -123,6 +123,8 @@
 
     <div class="main-chat">
       <div class="chat-header">
+        <button class="header-icon-button mobile-back" type="button" id="mobile-back" aria-label="Back to the chats" data-i18n-aria-label="mobile.back"><span class="material-symbols-rounded">arrow_back_ios_new</span></button>
+        <div class="chat-header-avatar" id="chat-header-avatar" aria-hidden="true"></div>
         <div class="chat-title">
           <span id="current-chat-name">Welcome</span>
           <span id="current-chat-sub" class="chat-subtitle"></span>
