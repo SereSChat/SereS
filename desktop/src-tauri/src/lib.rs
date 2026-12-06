@@ -57,10 +57,16 @@ const VERSION_SCRIPT: &str = r#"(function () {
     if (!ipc) return;
     fetch("/desktop/version.json?t=" + Date.now(), { cache: "no-store", credentials: "same-origin" })
       .then(function (r) { return r.ok ? r.text() : null; })
-      .then(function (text) { if (text) return ipc.invoke("report_version", { json: text }); })
+      .then(function (text) {
+        // The language the user chose in SereS (set by the page's i18n).
+        var lang = document.documentElement.lang || "en";
+        if (text) return ipc.invoke("report_version", { json: text, lang: lang });
+      })
       .catch(function () {});
   };
-  check();
+  // After load, so the page has set its language.
+  if (document.readyState === "complete") check();
+  else window.addEventListener("load", check, { once: true });
   setInterval(check, 10 * 60 * 1000);
 })();"#;
 
@@ -230,7 +236,10 @@ fn log_update<R: Runtime>(app: &AppHandle<R>, message: &str) {
 /// also works where the server or a proxy in front of it (e.g. Cloudflare)
 /// answers the app's own request differently, or redirects to another host.
 #[tauri::command]
-fn report_version(app: AppHandle, json: String) -> Result<(), String> {
+fn report_version(app: AppHandle, json: String, lang: Option<String>) -> Result<(), String> {
+    if let Some(lang) = lang {
+        save_lang(&app, &update::clean_lang(&lang));
+    }
     let release: update::Release = serde_json::from_str(json.trim_start_matches('\u{feff}'))
         .map_err(|e| {
             log_update(&app, &format!("page report: invalid version.json: {e}"));
@@ -249,6 +258,31 @@ fn report_version(app: AppHandle, json: String) -> Result<(), String> {
         show_main(&app);
     }
     Ok(())
+}
+
+fn lang_file<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
+    app.path()
+        .app_config_dir()
+        .ok()
+        .map(|dir| dir.join("lang.txt"))
+}
+
+/// Remembers the account language, so the update page uses it even when the
+/// app is locked before the SereS page could load.
+fn save_lang<R: Runtime>(app: &AppHandle<R>, lang: &str) {
+    let updates = app.state::<Updates>();
+    if let Ok(mut current) = updates.lang.lock() {
+        if *current == lang {
+            return;
+        }
+        *current = lang.to_string();
+    }
+    if let Some(file) = lang_file(app) {
+        if let Some(dir) = file.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        let _ = fs::write(file, lang);
+    }
 }
 
 /// Checks again every few minutes; locks the open app as soon as a new version is out.
@@ -467,7 +501,13 @@ pub fn run() {
         ])
         .setup(|app| {
             let start_hidden = std::env::args().any(|arg| arg == HIDDEN_ARG);
-            app.manage(Updates::default());
+            let updates = Updates::default();
+            if let Some(lang) = lang_file(app.handle()).and_then(|f| fs::read_to_string(f).ok()) {
+                if let Ok(mut slot) = updates.lang.lock() {
+                    *slot = update::clean_lang(&lang);
+                }
+            }
+            app.manage(updates);
             allow_server(app.handle(), &server(app.handle()));
             // Check before the window opens, so an outdated app never shows the chat.
             // A slow or unreachable server does not hold up the start for long.
