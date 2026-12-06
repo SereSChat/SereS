@@ -128,7 +128,10 @@ pub async fn check(server: &str, current: &str) -> Result<Option<Release>, Strin
     }
     let response = response.error_for_status().map_err(|e| e.to_string())?;
     let body = response.bytes().await.map_err(|e| e.to_string())?;
-    let release: Release = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&body);
+    // Editors on Windows sometimes save a byte order mark in front.
+    let release: Release = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("invalid version.json: {e}"))?;
     Ok(needs_update(current, &release, cfg!(feature = "store")).then_some(release))
 }
 

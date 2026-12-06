@@ -9,6 +9,7 @@ fn main() {
             "update_progress",
             "install_update",
             "store_notify",
+            "report_version",
         ]),
     ))
     .expect("tauri build");

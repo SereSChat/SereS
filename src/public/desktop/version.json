@@ -7,6 +7,6 @@
   },
   "msstore": {
     "version": "1.6.0",
-    "url": "ms-windows-store://downloadsandupdates"
+    "url": "ms-windows-store://pdp/?productid=9P0ZWNGKB4MD"
   }
 }
