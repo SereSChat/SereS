@@ -225,6 +225,15 @@ pub fn update_progress(updates: State<'_, Updates>) -> Progress {
 /// the installer replaces it and starts the new version.
 #[tauri::command]
 pub async fn install_update(app: AppHandle) -> Result<(), String> {
+    let result = install(&app).await;
+    if let Err(error) = &result {
+        crate::log_update(&app, &format!("install failed: {error}"));
+    }
+    result
+}
+
+async fn install(app: &AppHandle) -> Result<(), String> {
+    let app = app.clone();
     let release = app
         .state::<Updates>()
         .required
