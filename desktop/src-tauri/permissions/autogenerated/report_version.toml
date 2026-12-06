@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-report-version"
+description = "Enables the report_version command without any pre-configured scope."
+commands.allow = ["report_version"]
+
+[[permission]]
+identifier = "deny-report-version"
+description = "Denies the report_version command without any pre-configured scope."
+commands.deny = ["report_version"]

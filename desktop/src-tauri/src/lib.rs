@@ -47,6 +47,23 @@ const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(10 * 60);
 /// Lets the website know it runs inside the desktop app (e.g. to hide "download app").
 const INIT_SCRIPT: &str = "Object.defineProperty(window, '__SERES_DESKTOP__', { value: true });";
 
+/// Runs in the SereS page: reads the required version from the server, on
+/// load and every 10 minutes, and reports it to the app. Other websites are
+/// not allowed to call `report_version`.
+const VERSION_SCRIPT: &str = r#"(function () {
+  if (window.top !== window || !/^https?:$/.test(location.protocol)) return;
+  var check = function () {
+    var ipc = window.__TAURI_INTERNALS__;
+    if (!ipc) return;
+    fetch("/desktop/version.json?t=" + Date.now(), { cache: "no-store", credentials: "same-origin" })
+      .then(function (r) { return r.ok ? r.text() : null; })
+      .then(function (text) { if (text) return ipc.invoke("report_version", { json: text }); })
+      .catch(function () {});
+  };
+  check();
+  setInterval(check, 10 * 60 * 1000);
+})();"#;
+
 // ---------------------------------------------------------------- server
 
 fn server_file<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
@@ -105,7 +122,8 @@ fn allow_server<R: Runtime>(app: &AppHandle<R>, server: &str) {
         .permission("notification:allow-is-permission-granted")
         .permission("notification:allow-request-permission")
         .permission("notification:allow-notify")
-        .permission("allow-store-notify");
+        .permission("allow-store-notify")
+        .permission("allow-report-version");
     if let Err(error) = app.add_capability(capability) {
         eprintln!("capability: {error}");
     }
@@ -179,9 +197,58 @@ async fn check_for_update<R: Runtime>(app: &AppHandle<R>) -> bool {
                 *required = release;
             }
         }
-        Err(error) => eprintln!("update check: {error}"),
+        Err(error) => log_update(app, &format!("check failed: {error}")),
     }
     updates.is_required()
+}
+
+/// Writes update problems to `update.log` in the app's log folder
+/// (%LOCALAPPDATA%\com.seres-chat.desktop\logs), so they can be found later.
+fn log_update<R: Runtime>(app: &AppHandle<R>, message: &str) {
+    use std::io::Write;
+    eprintln!("update: {message}");
+    let Ok(dir) = app.path().app_log_dir() else {
+        return;
+    };
+    let _ = fs::create_dir_all(&dir);
+    let file = dir.join("update.log");
+    // Keep the file small.
+    if fs::metadata(&file).is_ok_and(|m| m.len() > 64 * 1024) {
+        let _ = fs::remove_file(&file);
+    }
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(file) {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "{secs} {message}");
+    }
+}
+
+/// The SereS page itself also reads `/desktop/version.json` (see
+/// `VERSION_SCRIPT`) and reports it here. The page is a real browser, so this
+/// also works where the server or a proxy in front of it (e.g. Cloudflare)
+/// answers the app's own request differently, or redirects to another host.
+#[tauri::command]
+fn report_version(app: AppHandle, json: String) -> Result<(), String> {
+    let release: update::Release = serde_json::from_str(json.trim_start_matches('\u{feff}'))
+        .map_err(|e| {
+            log_update(&app, &format!("page report: invalid version.json: {e}"));
+            e.to_string()
+        })?;
+    let current = app.package_info().version.to_string();
+    let required = update::needs_update(&current, &release, cfg!(feature = "store"));
+    let updates = app.state::<Updates>();
+    let was_required = updates.is_required();
+    if let Ok(mut slot) = updates.required.lock() {
+        *slot = required.then_some(release);
+    }
+    if required && !was_required {
+        log_update(&app, "page report: update required, locking");
+        open_start(&app);
+        show_main(&app);
+    }
+    Ok(())
 }
 
 /// Checks again every few minutes; locks the open app as soon as a new version is out.
@@ -243,6 +310,7 @@ fn create_main_window<R: Runtime>(
         .visible(false)
         .background_color(tauri::window::Color(0x11, 0x1b, 0x21, 0xff))
         .initialization_script(INIT_SCRIPT)
+        .initialization_script(VERSION_SCRIPT)
         .initialization_script(if cfg!(feature = "store") {
             store::NOTIFICATION_SCRIPT
         } else {
@@ -391,6 +459,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_server,
             set_server,
+            report_version,
             update::update_info,
             update::update_progress,
             update::install_update,
