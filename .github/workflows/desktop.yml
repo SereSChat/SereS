@@ -133,9 +133,14 @@ jobs:
           path: desktop/msix-out/*.msix
           if-no-files-found: error
 
+  # Releases happen by themselves: when a new version in tauri.conf.json
+  # reaches main and there is no release desktop-v<version> yet, this job
+  # creates the tag and the release. A tag or a release made by hand works too.
   release:
     name: Release und Pflicht-Update vorbereiten
-    if: startsWith(github.ref, 'refs/tags/desktop-v')
+    if: >-
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/desktop-v')))
+      || github.event_name == 'release'
     needs: windows
     runs-on: ubuntu-latest
     permissions:
@@ -146,29 +151,51 @@ jobs:
         with:
           ref: main
 
+      - name: Find version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            tag="$GITHUB_REF_NAME"
+          else
+            tag="desktop-v$(node -p "require('./desktop/src-tauri/tauri.conf.json').version")"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          # On main: only release a version that has no release yet.
+          if [ "$GITHUB_REF_TYPE" != "tag" ] && gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $tag exists already, nothing to do."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - uses: actions/download-artifact@v8
+        if: steps.version.outputs.skip != 'true'
         with:
           name: SereS-Windows
           path: dist
 
       - name: Create GitHub release
+        if: steps.version.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ steps.version.outputs.tag }}
         run: |
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber dist/*.exe
           else
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "SereS for Windows ${TAG#desktop-v}" \
-              --notes "Installer for Windows 10 and 11." dist/*.exe
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "SereS for Windows ${TAG#desktop-v}" --notes "Installer for Windows 10 and 11." dist/*.exe
           fi
 
       # The apps only update once this PR is merged and the server is updated
       # (git pull && docker compose build && docker compose up -d).
       - name: Open PR for desktop/version.json
+        if: steps.version.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ steps.version.outputs.tag }}
         run: |
           version="${TAG#desktop-v}"
           file=$(ls dist/*.exe | head -1)
@@ -187,7 +214,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898+github-actions[bot]@users.noreply.github.com"
           git checkout -b "$branch"
-          git commit -am "Windows-App: Pflicht-Update auf $version"
+          git commit -am "Desktop: require app version $version"
           git push origin "$branch"
           {
             echo "Neue Windows-Version **$version**."
@@ -197,6 +224,6 @@ jobs:
             echo "- Installer: $url"
             echo "- SHA-256: \`$sum\`"
           } > body.md
-          gh api "repos/$GITHUB_REPOSITORY/pulls" -f title="Windows-App: Pflicht-Update auf $version" \
+          gh api "repos/$GITHUB_REPOSITORY/pulls" -f title="Desktop: require app version $version" \
             -f head="$branch" -f base=main -F body=@body.md \
             || echo "::warning::PR konnte nicht erstellt werden (Actions dürfen evtl. keine PRs anlegen). Branch $branch ist gepusht."
