@@ -210,7 +210,7 @@ async fn check_for_update<R: Runtime>(app: &AppHandle<R>) -> bool {
 
 /// Writes update problems to `update.log` in the app's log folder
 /// (%LOCALAPPDATA%\com.seres-chat.desktop\logs), so they can be found later.
-fn log_update<R: Runtime>(app: &AppHandle<R>, message: &str) {
+pub(crate) fn log_update<R: Runtime>(app: &AppHandle<R>, message: &str) {
     use std::io::Write;
     eprintln!("update: {message}");
     let Ok(dir) = app.path().app_log_dir() else {
