@@ -35,11 +35,11 @@ the app; an unreachable server does not lock it either.
 
 Releasing a new version:
 
-1. Raise `version` in `src-tauri/tauri.conf.json` (and `Cargo.toml`, `package.json`), merge.
-2. Push a tag `desktop-v<version>` (for example `desktop-v1.6.1`).
-3. CI builds the installer, creates the GitHub release and opens a PR that writes the new
-   version, download link and SHA-256 into `version.json`.
-4. Merge that PR and update the server (`git pull && docker compose build && docker compose up -d`).
+1. Raise `version` in `src-tauri/tauri.conf.json` (and `Cargo.toml`, `package.json`) and merge.
+2. On that push to main, CI sees that there is no release `desktop-v<version>` yet: it builds the
+   installer, creates the tag and the GitHub release, and opens a PR that writes the new version,
+   download link and SHA-256 into `version.json`. (A tag or a release made by hand works too.)
+3. Merge that PR and update the server (`git pull && docker compose build && docker compose up -d`).
    From then on every Windows app must update.
 
 ## Microsoft Store
