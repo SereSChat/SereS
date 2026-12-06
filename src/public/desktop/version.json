@@ -6,7 +6,7 @@
     "sha256": "ac5d2dc7658cdfc3c8c884a160a22bbca9c70e8dafc613c04ba70daab809a62e"
   },
   "msstore": {
-    "version": "1.6.0",
+    "version": "1.6.1",
     "url": "ms-windows-store://pdp/?productid=9P0ZWNGKB4MD"
   }
 }
