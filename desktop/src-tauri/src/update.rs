@@ -97,6 +97,18 @@ pub struct Updates {
     pub required: Mutex<Option<Release>>,
     downloaded: AtomicU64,
     total: AtomicU64,
+    /// Language of the SereS account ("en", "de", "fr"), for the update page.
+    pub lang: Mutex<String>,
+}
+
+/// Only languages the update page knows; everything else becomes English.
+pub fn clean_lang(lang: &str) -> String {
+    let lang = lang.trim().to_ascii_lowercase();
+    let short = lang.split(['-', '_']).next().unwrap_or("");
+    match short {
+        "de" | "fr" => short.to_string(),
+        _ => "en".to_string(),
+    }
 }
 
 impl Updates {
@@ -178,6 +190,7 @@ pub struct UpdateInfo {
     /// Store build: the update comes from the Microsoft Store.
     store: bool,
     release: Option<Release>,
+    lang: String,
 }
 
 #[tauri::command]
@@ -186,6 +199,11 @@ pub fn update_info(app: AppHandle, updates: State<'_, Updates>) -> UpdateInfo {
         current: app.package_info().version.to_string(),
         store: cfg!(feature = "store"),
         release: updates.required.lock().ok().and_then(|r| r.clone()),
+        lang: updates
+            .lang
+            .lock()
+            .map(|l| clean_lang(&l))
+            .unwrap_or_else(|_| "en".into()),
     }
 }
 
@@ -344,6 +362,14 @@ mod tests {
             url: Some("https://evil.example/x".into()),
         });
         assert!(r.store_link().is_err());
+    }
+
+    #[test]
+    fn languages() {
+        assert_eq!(clean_lang("de"), "de");
+        assert_eq!(clean_lang("fr-FR"), "fr");
+        assert_eq!(clean_lang(""), "en");
+        assert_eq!(clean_lang("es"), "en");
     }
 
     #[test]

@@ -14,3 +14,11 @@ button.secondary { background: transparent; color: #00a884; border: 1px solid #2
 .progress div { height: 100%; width: 0; background: #00a884; transition: width 0.2s ease; }
 .status { margin-bottom: 4px; font-size: 14px; }
 button[hidden] { display: none; }
+.center { text-align: center; }
+.center .logo { margin: 0 auto 14px; }
+.center h1 { margin-bottom: 18px; }
+.center #update { width: 100%; padding: 12px 16px; font-size: 15px; }
+.center #update:disabled { opacity: 0.6; cursor: default; }
+.progress[hidden] { display: none; }
+.center p:empty { display: none; }
+.center #update { margin-top: 6px; }

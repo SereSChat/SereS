@@ -1,22 +1,19 @@
 <!doctype html>
-<html lang="de">
+<html lang="en">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>SereS – Update</title>
+    <title>SereS</title>
     <link rel="stylesheet" href="settings.css" />
   </head>
   <body>
-    <main class="card">
+    <main class="card center">
       <img src="icon.png" alt="" class="logo" />
-      <h1>Update erforderlich</h1>
-      <p id="text">Es gibt eine neue Version von SereS. Die App kann erst wieder benutzt werden, wenn sie aktualisiert ist.</p>
-      <div class="progress" aria-hidden="true"><div id="bar"></div></div>
-      <p id="status" class="status">Suche Update …</p>
+      <h1 id="title"></h1>
+      <div class="progress" id="progress" hidden><div id="bar"></div></div>
+      <p id="status" class="status"></p>
       <p id="error" class="error" role="alert"></p>
-      <div class="buttons">
-        <button type="button" id="retry" hidden>Erneut versuchen</button>
-      </div>
+      <button type="button" id="update"></button>
     </main>
     <script src="update.js"></script>
   </body>
