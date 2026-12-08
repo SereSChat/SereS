@@ -93,9 +93,8 @@ pub fn from_b64(value: &str) -> Result<Vec<u8>> {
 }
 
 pub fn random_bytes<const N: usize>() -> [u8; N] {
-    let mut out = [0u8; N];
-    OsRng.fill_bytes(&mut out);
-    out
+    // Every byte comes straight from the system RNG.
+    std::array::from_fn(|_| OsRng.next_u32().to_le_bytes()[0])
 }
 
 pub fn new_salt() -> String {

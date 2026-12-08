@@ -61,7 +61,8 @@ fn two_accounts_devices_and_linking() {
     };
     let suffix = format!("{}", std::process::id() % 100_000);
     let (alice_name, bob_name) = (format!("alice{suffix}"), format!("bob{suffix}"));
-    let password = "correct horse battery";
+    let password_owned = format!("pw-{}", uuid::Uuid::new_v4());
+    let password = password_owned.as_str();
 
     let (mut alice, alice_dir) = new_client(&server);
     let codes = alice
