@@ -71,7 +71,11 @@ services:
     # Listens only on localhost (ADMIN_PORT in admin.env, default 2323); a
     # reverse proxy or Cloudflare tunnel publishes it under the admin domain.
     network_mode: host
+    # .env gives it the chat address and mail settings (password reset
+    # links); admin.env comes last and wins.
     env_file:
+      - path: .env
+        required: false
       - path: admin.env
         required: false
     environment:

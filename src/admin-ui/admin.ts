@@ -30,6 +30,7 @@ const ACTIONS: Record<string, string> = {
   user_unban: "Sperre aufgehoben",
   user_reset_2fa: "2FA zurückgesetzt",
   user_reset_profile: "Profil zurückgesetzt",
+  user_send_reset: "Link zum Passwort-Zurücksetzen gesendet",
   user_delete: "Nutzer gelöscht",
   group_delete: "Gruppe gelöscht",
 };
@@ -231,6 +232,14 @@ async function showUser(id: string): Promise<void> {
     actions.append(button("Sperren", "danger", async () => {
       const reason = await ask("Nutzer sperren", `${name} wird abgemeldet und kann sich nicht mehr anmelden.`, { placeholder: "Grund (optional)" }, "Sperren");
       if (reason !== null) post("ban", { reason }, "Gesperrt.");
+    }));
+  }
+  if (u.email) {
+    actions.append(button("Passwort-Link senden", "", async () => {
+      const note = u.totp || u.passkeys
+        ? " Achtung: Das Konto hat 2FA. Der Link funktioniert erst, wenn du vorher 2FA zurücksetzt."
+        : "";
+      if (await ask("Link zum Passwort-Zurücksetzen senden?", `${name} bekommt an ${u.email} eine E-Mail mit einem Link (60 Minuten gültig). Wegen der Verschlüsselung kann die Person danach alte Nachrichten nicht mehr lesen, außer sie hat einen Backup-Code.${note}`, null, "Senden") !== null) post("send_reset", { lang: "de" }, "E-Mail wird gesendet.");
     }));
   }
   actions.append(button("Profil zurücksetzen", "", async () => {

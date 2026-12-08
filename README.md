@@ -143,7 +143,7 @@ and the app role, writes `admin.env` (never committed) and starts the container 
 `localhost:2323`. Publish that port under the admin domain (Cloudflare tunnel or reverse proxy).
 
 What it can do: overview numbers, search users, sign a user out (everywhere or one device), suspend
-and unsuspend, reset 2FA, reset profile picture / name / status, delete accounts, view and delete
+and unsuspend, send a password reset link by e-mail, reset 2FA, reset profile picture / name / status, delete accounts, view and delete
 groups, and an audit log of every admin action. Messages stay end-to-end encrypted and can't be
 read there.
 

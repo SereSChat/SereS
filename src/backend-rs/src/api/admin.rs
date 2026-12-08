@@ -63,6 +63,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/admin/users/{id}/ban", post(user_ban))
         .route("/api/admin/users/{id}/unban", post(user_unban))
         .route("/api/admin/users/{id}/reset_2fa", post(user_reset_2fa))
+        .route("/api/admin/users/{id}/send_reset", post(user_send_reset))
         .route(
             "/api/admin/users/{id}/reset_profile",
             post(user_reset_profile),
@@ -1382,6 +1383,68 @@ async fn user_reset_2fa(
         Some(&admin),
         admin.ip,
         "user_reset_2fa",
+        Some(&name),
+        None,
+    )
+    .await;
+    json_ok(json!({}))
+}
+
+/// E-mails the user a password reset link (the same link as "Forgot
+/// password?" on the login page, valid for 60 minutes).
+async fn user_send_reset(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let admin = admin_or_return!(state, headers, peer, true);
+    let url = match crate::api::password_reset::admin_reset_settings() {
+        Ok(url) => url,
+        Err(reason) => return fail(reason, "mail", StatusCode::SERVICE_UNAVAILABLE),
+    };
+    if state.rate_limited(format!("admin-reset:{id}"), 3, 3600) {
+        return fail(
+            "Too many reset e-mails for this user, try again later",
+            "rate",
+            StatusCode::TOO_MANY_REQUESTS,
+        );
+    }
+    let user = match crate::database::query("SELECT * FROM users WHERE id=?")
+        .bind(&id)
+        .fetch_optional(&state.db)
+        .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return error("User not found", StatusCode::NOT_FOUND),
+        Err(_) => return db_error(),
+    };
+    let lang = body["lang"]
+        .as_str()
+        .filter(|v| matches!(*v, "de" | "en" | "fr"))
+        .unwrap_or("de");
+    match crate::api::password_reset::send_reset_link(&state, &user, lang, &url).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return fail(
+                "This account has no valid e-mail address",
+                "no_email",
+                StatusCode::BAD_REQUEST,
+            );
+        }
+        Err(_) => return db_error(),
+    }
+    let name: String = user
+        .try_get::<Option<String>, _>("username")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| id.clone());
+    audit(
+        &state,
+        Some(&admin),
+        admin.ip,
+        "user_send_reset",
         Some(&name),
         None,
     )
