@@ -131,14 +131,15 @@ including profile pictures and attachments, is kept in `./data`, the settings an
 The admin panel runs as its own container (`seres-admin`) on its own address, e.g.
 `https://admin.example.com`. The chat server never serves it. Sign-in works only with a Microsoft
 account of your organization (Microsoft Entra ID, single tenant), and only for the accounts you
-allow (object IDs and/or an app role).
+give the app role `SeresAdmin` in Microsoft (Enterprise applications → Users and groups,
+with "Assignment required" on). An extra list of object IDs is optional.
 
 ```bash
 ./deploy/setup-admin.sh
 ```
 
 The script explains the app registration in Entra, asks for tenant ID, client ID, client secret
-and the admins' object IDs, writes `admin.env` (never committed) and starts the container on
+and the app role, writes `admin.env` (never committed) and starts the container on
 `localhost:2323`. Publish that port under the admin domain (Cloudflare tunnel or reverse proxy).
 
 What it can do: overview numbers, search users, sign a user out (everywhere or one device), suspend

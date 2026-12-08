@@ -14,7 +14,7 @@ const ERRORS: Record<string, string> = {
   invalid: "Ungültige Anmeldung. Bitte erneut versuchen.",
   expired: "Die Anmeldung hat zu lange gedauert. Bitte erneut versuchen.",
   token: "Microsoft hat die Anmeldung nicht bestätigt (falsche Organisation, Gastkonto oder ungültiges Token).",
-  not_admin: "Dieses Konto ist kein Admin.",
+  not_admin: "Dieses Konto ist kein Admin. Gib ihm in Microsoft Entra die App-Rolle (Unternehmensanwendungen → SereS Admin → Benutzer und Gruppen).",
   server: "Serverfehler bei der Anmeldung.",
 };
 
@@ -337,7 +337,7 @@ async function start(): Promise<void> {
     let text = ERRORS[errorCode] || "Anmeldung fehlgeschlagen.";
     const oid = params.get("oid");
     if (errorCode === "not_admin" && oid && /^[0-9a-f-]{36}$/i.test(oid)) {
-      text += ` Objekt-ID dieses Kontos: ${oid} (in ADMIN_ALLOWED_OIDS eintragen, falls es ein Admin sein soll).`;
+      text += ` Objekt-ID dieses Kontos: ${oid} (nur nötig, falls du die Objekt-ID-Liste nutzt).`;
     }
     $("login-error").textContent = text;
     $("login-error").hidden = false;
