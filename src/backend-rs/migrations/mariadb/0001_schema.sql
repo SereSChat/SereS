@@ -376,3 +376,21 @@ CREATE TABLE IF NOT EXISTS admin_audit (
     ip LONGTEXT,
     INDEX idx_admin_audit_at (at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_nopad_bin
+$$
+CREATE TABLE IF NOT EXISTS reports (
+    id VARCHAR(191) PRIMARY KEY,
+    reporter_id LONGTEXT NOT NULL,
+    reported_id LONGTEXT NOT NULL,
+    reason LONGTEXT NOT NULL,
+    details LONGTEXT,
+    chat_id LONGTEXT,
+    message_id LONGTEXT,
+    message_text LONGTEXT,
+    message_sent_at LONGTEXT,
+    status VARCHAR(16) NOT NULL DEFAULT 'open',
+    note LONGTEXT,
+    handled_by LONGTEXT,
+    handled_at LONGTEXT,
+    created_at VARCHAR(64) NOT NULL,
+    INDEX idx_reports_status (status, created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_nopad_bin
