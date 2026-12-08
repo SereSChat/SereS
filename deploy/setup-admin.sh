@@ -76,10 +76,16 @@ In the Azure portal (https://entra.microsoft.com):
        (single tenant)
      - Redirect URI: Web, $URL/api/admin/auth/callback
   2. Certificates & secrets -> New client secret (copy the "Value").
-  3. Recommended: Enterprise applications -> SereS Admin -> Properties ->
-     "Assignment required" = Yes, then assign only the admins under
-     "Users and groups". And a Conditional Access policy that requires MFA.
-  The object ID of an admin: Users -> the person -> "Object ID".
+  3. Who is admin is decided in Microsoft (recommended):
+     a) App roles -> Create app role: display name "SereS Admin",
+        allowed member types "Users/Groups", value "SeresAdmin", enabled.
+     b) Enterprise applications -> SereS Admin -> Properties ->
+        "Assignment required" = Yes.
+     c) Enterprise applications -> SereS Admin -> Users and groups ->
+        Add user/group -> pick the admins, role "SeresAdmin".
+     Only accounts with this role get in; remove someone there to lock them out.
+  4. Recommended: a Conditional Access policy that requires MFA for this app.
+  Optional extra lock: object IDs (Users -> the person -> "Object ID").
 
 INFO
 
@@ -89,11 +95,13 @@ CLIENT=$(ask "Application (client) ID" "$(current "$ENV_FILE" ADMIN_ENTRA_CLIENT
 [[ "$CLIENT" =~ $GUID_RE ]] || { echo "ERROR: the client ID is a GUID" >&2; exit 1; }
 SECRET=$(ask_secret "Client secret (value)" "$(current "$ENV_FILE" ADMIN_ENTRA_CLIENT_SECRET)")
 [[ -n "$SECRET" ]] || { echo "ERROR: the client secret is needed" >&2; exit 1; }
-OIDS=$(ask "Object IDs of the admins (comma separated)" "$(current "$ENV_FILE" ADMIN_ALLOWED_OIDS)")
-ROLE=$(ask "Optional: app role the admins must have (empty = none)" "$(current "$ENV_FILE" ADMIN_REQUIRED_ROLE)")
+DEFAULT_ROLE=$(current "$ENV_FILE" ADMIN_REQUIRED_ROLE)
+[[ -f "$ENV_FILE" ]] || DEFAULT_ROLE=SeresAdmin
+ROLE=$(ask "App role the admins have in Microsoft (value, empty = none)" "$DEFAULT_ROLE")
+OIDS=$(ask "Optional: also limit to these object IDs (comma separated, empty = everyone with the role)" "$(current "$ENV_FILE" ADMIN_ALLOWED_OIDS)")
 OIDS="${OIDS// /}"
 if [[ -z "$OIDS" && -z "$ROLE" ]]; then
-  echo "ERROR: enter at least one admin object ID (or an app role), otherwise nobody gets in." >&2
+  echo "ERROR: enter the app role (or at least one object ID), otherwise nobody gets in." >&2
   exit 1
 fi
 IFS=',' read -r -a OID_LIST <<<"$OIDS"
@@ -151,6 +159,7 @@ Done. Last step: publish http://localhost:$PORT under $URL
 Do NOT route it through the chat address.
 
 Then open $URL and sign in with Microsoft.
-If an account is refused, the page shows its object ID; add it with this
-script if it should be an admin.
+If an account is refused, give it the app role in Microsoft (Enterprise
+applications -> SereS Admin -> Users and groups). The page also shows its
+object ID, in case you use the object ID list.
 DONE
