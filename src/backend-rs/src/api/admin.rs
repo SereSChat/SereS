@@ -572,13 +572,17 @@ async fn login_callback(
         .take(200)
         .collect::<String>();
     if !authorized(&cfg, &claims) {
+        // Shows in `docker compose logs seres-admin` which roles Microsoft
+        // sent, e.g. when the app role was not assigned (yet).
+        let roles = claims["roles"].to_string();
+        tracing::warn!(oid, upn, roles, "admin sign-in refused: not an admin");
         audit(
             &state,
             None,
             ip,
             "login_denied",
             Some(&oid),
-            Some(&format!("{name} <{upn}> is not an admin")),
+            Some(&format!("{name} <{upn}> is not an admin (roles: {roles})")),
         )
         .await;
         return done(&format!("/?error=not_admin&oid={oid}"));
