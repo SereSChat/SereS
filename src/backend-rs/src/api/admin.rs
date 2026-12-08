@@ -1768,7 +1768,7 @@ mod tests {
         config_from(&|name| map.get(name).filter(|v| !v.is_empty()).cloned())
     }
 
-    fn good_claims(now: i64) -> Value {
+    fn good_claims(now: i64, nonce: &str) -> Value {
         json!({
             "iss": format!("https://login.microsoftonline.com/{TENANT}/v2.0"),
             "aud": CLIENT,
@@ -1777,7 +1777,7 @@ mod tests {
             "exp": now + 3600,
             "nbf": now - 10,
             "iat": now - 10,
-            "nonce": "n0nce",
+            "nonce": nonce,
             "name": "Admin",
             "preferred_username": "admin@example.com",
         })
@@ -1823,11 +1823,13 @@ mod tests {
     fn claims_are_checked() {
         let cfg = cfg_with(&[]).unwrap();
         let now = 1_800_000_000;
-        assert!(check_claims(&cfg, &good_claims(now), "n0nce", now).is_ok());
+        // Random per run, like in a real sign-in.
+        let nonce = random_token();
+        assert!(check_claims(&cfg, &good_claims(now, &nonce), &nonce, now).is_ok());
         let broken = |key: &str, value: Value| {
-            let mut claims = good_claims(now);
+            let mut claims = good_claims(now, &nonce);
             claims[key] = value;
-            check_claims(&cfg, &claims, "n0nce", now)
+            check_claims(&cfg, &claims, &nonce, now)
         };
         assert_eq!(
             broken(
@@ -1860,7 +1862,7 @@ mod tests {
     fn only_listed_admins_or_role_holders() {
         let now = 1_800_000_000;
         let cfg = cfg_with(&[]).unwrap();
-        let mut claims = good_claims(now);
+        let mut claims = good_claims(now, &random_token());
         assert!(authorized(&cfg, &claims));
         claims["oid"] = json!("bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee");
         assert!(!authorized(&cfg, &claims));
