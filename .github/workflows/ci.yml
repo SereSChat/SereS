@@ -88,7 +88,8 @@ jobs:
       - name: Verify compiled JS parity
         run: |
           ./src/matrix/node_modules/.bin/tsc -p .
-          git diff --exit-code -- src/public/
+          ./src/matrix/node_modules/.bin/tsc -p tsconfig.admin.json
+          git diff --exit-code -- src/public/ src/admin-ui/
 
       - name: Run frontend security tests with LCOV coverage
         if: hashFiles('tests/frontend_security.test.cjs') != ''

@@ -1,0 +1,13 @@
+{
+  "compilerOptions": {
+    "target": "es2020",
+    "lib": ["es2020", "dom", "dom.iterable"],
+    "strict": true,
+    "noImplicitAny": false,
+    "removeComments": false,
+    "outDir": "src/admin-ui",
+    "rootDir": "src/admin-ui",
+    "types": []
+  },
+  "files": ["src/admin-ui/admin.ts"]
+}
