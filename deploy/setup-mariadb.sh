@@ -144,6 +144,13 @@ restart_sqlite() {
 
 # ---------------------------------------------------------------------------
 step "Stopping SereS and copying data/users.db"
+# The backup container (and SereS) run as user 1000: ./backups must belong to
+# it, also when the folder was made by root. Fixed as root inside a container,
+# so no sudo is needed.
+if ! docker compose run --rm --no-deps -T --user 0:0 --entrypoint sh backup -c \
+    "mkdir -p /backups && chown 1000:1000 /backups && chmod 700 /backups"; then
+  fail "Could not prepare ./backups (owner must be user 1000). SereS keeps running on SQLite."
+fi
 docker compose stop seres
 stamp="$(date +%Y-%m-%d_%H%M%S)"
 snapshot="users-before-mariadb-$stamp.db"
