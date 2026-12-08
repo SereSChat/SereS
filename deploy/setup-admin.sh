@@ -60,7 +60,9 @@ echo
 
 URL=$(ask "Address of the admin panel (its own subdomain, https://...)" "$(current "$ENV_FILE" ADMIN_PUBLIC_URL)")
 URL="${URL%/}"
-[[ "$URL" =~ ^https://[^/]+$ ]] || { echo "ERROR: must look like https://admin.example.com (no path)" >&2; exit 1; }
+# "panel.example.com" without a scheme: use https.
+[[ "$URL" == *://* ]] || URL="https://$URL"
+[[ "$URL" =~ ^https://[^/]+$ ]] || { echo "ERROR: must look like https://admin.example.com (https, no path)" >&2; exit 1; }
 CHAT_URL=$(current .env PUBLIC_URL)
 if [[ -n "$CHAT_URL" && "$(host_of "$URL")" == "$(host_of "$CHAT_URL")" ]]; then
   echo "ERROR: the admin panel needs its own address, not the chat address ($CHAT_URL)." >&2
