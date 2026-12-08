@@ -66,6 +66,35 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: false
 
+  rust-backend-mariadb:
+    name: Rust Backend on MariaDB (tests, every query prepared)
+    runs-on: ubuntu-latest
+    services:
+      mariadb:
+        image: mariadb:11.4
+        env:
+          MARIADB_ROOT_PASSWORD: ci-only-password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s --health-timeout=5s --health-retries=30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src/backend-rs -> target
+
+      - name: Run tests against MariaDB
+        env:
+          SERES_TEST_MARIADB_URL: mysql://root:ci-only-password@127.0.0.1:3306
+        run: cargo test --manifest-path src/backend-rs/Cargo.toml --locked
+
   frontend-ts:
     name: Frontend TypeScript & Security Tests
     runs-on: ubuntu-latest

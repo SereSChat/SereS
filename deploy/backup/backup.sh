@@ -2,6 +2,9 @@
 # Backs up the SereS database every BACKUP_DAYS days (default 7) into
 # /backups and keeps the newest BACKUP_KEEP (default 4). The database holds
 # everything: accounts, chats, profile pictures and attachments.
+# With SERES_DATABASE_URL (mysql://user:password@host:port/database) set,
+# SereS runs on MariaDB and the backup is a mariadb-dump (seres-mariadb-*.sql.gz)
+# instead of a copy of the SQLite file.
 #
 #   backup.sh        keep running and back up when the last backup is due
 #   backup.sh now    back up once right away
@@ -9,6 +12,7 @@ set -eu
 umask 077
 
 DB="${BACKUP_DB:-/data/users.db}"
+DATABASE_URL="${SERES_DATABASE_URL:-}"
 DIR="${BACKUP_DIR:-/backups}"
 DAYS="${BACKUP_DAYS:-7}"
 KEEP="${BACKUP_KEEP:-4}"
@@ -52,7 +56,52 @@ on_signal() {
 trap cleanup EXIT
 trap on_signal INT TERM HUP
 
+# Backup of the MariaDB database (consistent while SereS keeps running).
+backup_mariadb() {
+  rest="${DATABASE_URL#*://}"
+  creds="${rest%%@*}"
+  hostpart="${rest#*@}"
+  user="${creds%%:*}"
+  pass="${creds#*:}"
+  hostport="${hostpart%%/*}"
+  name="${hostpart#*/}"
+  name="${name%%\?*}"
+  host="${hostport%%:*}"
+  port="${hostport#*:}"
+  [ "$port" = "$hostport" ] && port=3306
+  stamp="$(date +%Y-%m-%d_%H%M)"
+  CURRENT_TMP="$(mktemp "$DIR/.seres-mariadb-$stamp.XXXXXX")"
+  # The password goes through the environment, never the command line.
+  if ! MYSQL_PWD="$pass" mariadb-dump --host="$host" --port="$port" --user="$user" \
+      --single-transaction --hex-blob --triggers --skip-lock-tables \
+      --default-character-set=utf8mb4 "$name" > "$CURRENT_TMP"; then
+    rm -f "$CURRENT_TMP"
+    CURRENT_TMP=""
+    echo "MariaDB backup failed, kept the older backups." >&2
+    return 1
+  fi
+  if ! tail -n 1 "$CURRENT_TMP" | grep -q "Dump completed"; then
+    rm -f "$CURRENT_TMP"
+    CURRENT_TMP=""
+    echo "MariaDB backup is incomplete, kept the older backups." >&2
+    return 1
+  fi
+  gzip -f "$CURRENT_TMP"
+  chmod 600 "${CURRENT_TMP}.gz"
+  mv "${CURRENT_TMP}.gz" "$DIR/seres-mariadb-$stamp.sql.gz"
+  chmod 600 "$DIR/seres-mariadb-$stamp.sql.gz"
+  CURRENT_TMP=""
+  echo "Backup saved: seres-mariadb-$stamp.sql.gz ($(du -h "$DIR/seres-mariadb-$stamp.sql.gz" | cut -f1))"
+  ls -1t "$DIR"/seres-mariadb-*.sql.gz | tail -n +"$((KEEP + 1))" | while read -r old; do
+    rm -f "$old" && echo "Removed old backup: ${old##*/}"
+  done
+}
+
 backup() {
+  if [ -n "$DATABASE_URL" ]; then
+    backup_mariadb
+    return
+  fi
   if [ ! -f "$DB" ]; then
     echo "No database at $DB yet, nothing to back up."
     return 0
@@ -92,7 +141,11 @@ fi
 
 echo "Backing up every $DAYS days, keeping $KEEP backups."
 while [ "$STOP" -eq 0 ]; do
-  newest="$(ls -1t "$DIR"/users-*.db.gz 2>/dev/null | head -n 1 || true)"
+  if [ -n "$DATABASE_URL" ]; then
+    newest="$(ls -1t "$DIR"/seres-mariadb-*.sql.gz 2>/dev/null | head -n 1 || true)"
+  else
+    newest="$(ls -1t "$DIR"/users-*.db.gz 2>/dev/null | head -n 1 || true)"
+  fi
   # Due when there is no backup yet or the newest is at least $DAYS days old.
   if [ -z "$newest" ] || [ -n "$(find "$newest" -mtime +"$((DAYS - 1))")" ]; then
     backup || true

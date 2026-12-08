@@ -1,4 +1,5 @@
 use super::{ApiResult, error, json_ok};
+use crate::database::{Db as SqlitePool, Row as SqliteRow};
 use crate::{api::auth::require_user, state::AppState};
 use axum::{
     Json, Router,
@@ -11,7 +12,6 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
 use sha1::Sha1;
-use sqlx::{Row, SqlitePool, sqlite::SqliteRow};
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -21,10 +21,8 @@ const MAX_GROUP_MEMBERS: usize = 50;
 const MAX_SIGNALS_PER_POLL: i64 = 100;
 const TURN_TTL_SECONDS: i64 = 3600;
 
-async fn begin_immediate(
-    pool: &SqlitePool,
-) -> Result<sqlx::Transaction<'_, sqlx::Sqlite>, sqlx::Error> {
-    pool.begin_with("BEGIN IMMEDIATE").await
+async fn begin_immediate(pool: &SqlitePool) -> Result<crate::database::Tx, sqlx::Error> {
+    pool.begin_write().await
 }
 
 pub fn router() -> Router<AppState> {
@@ -112,12 +110,12 @@ async fn call_chat(
     if expire_calls(&mut tx).await.is_err() {
         return err_db();
     };
-    let active=sqlx::query("SELECT id FROM calls WHERE chat_id=? AND ended_at IS NULL ORDER BY started_at DESC LIMIT 1").bind(&chat_id).fetch_optional(&mut *tx).await;
+    let active=crate::database::query("SELECT id FROM calls WHERE chat_id=? AND ended_at IS NULL ORDER BY started_at DESC LIMIT 1").bind(&chat_id).fetch_optional(&mut *tx).await;
     let mut started = false;
     let call_id = match active {
         Ok(Some(row)) => {
             let id: String = row.try_get("id").unwrap_or_default();
-            let prev_state = sqlx::query_scalar::<_, String>(
+            let prev_state = crate::database::query_scalar::<String>(
                 "SELECT state FROM call_participants WHERE call_id=? AND user_id=?",
             )
             .bind(&id)
@@ -132,7 +130,7 @@ async fn call_chat(
             {
                 return err_db();
             }
-            let joined_count = sqlx::query_scalar::<_, i64>(
+            let joined_count = crate::database::query_scalar::<i64>(
                 "SELECT COUNT(*) FROM call_participants WHERE call_id=? AND state='joined'",
             )
             .bind(&id)
@@ -142,12 +140,14 @@ async fn call_chat(
                 return err_db();
             };
             if (prev_state.as_deref() == Some("ringing") || joined_count >= 2)
-                && sqlx::query("UPDATE calls SET answered_at=COALESCE(answered_at,?) WHERE id=?")
-                    .bind(now())
-                    .bind(&id)
-                    .execute(&mut *tx)
-                    .await
-                    .is_err()
+                && crate::database::query(
+                    "UPDATE calls SET answered_at=COALESCE(answered_at,?) WHERE id=?",
+                )
+                .bind(now())
+                .bind(&id)
+                .execute(&mut *tx)
+                .await
+                .is_err()
             {
                 return err_db();
             }
@@ -204,7 +204,7 @@ async fn answer_call(
     {
         return err_db();
     }
-    let joined_count = sqlx::query_scalar::<_, i64>(
+    let joined_count = crate::database::query_scalar::<i64>(
         "SELECT COUNT(*) FROM call_participants WHERE call_id=? AND state='joined'",
     )
     .bind(&call_id)
@@ -214,7 +214,7 @@ async fn answer_call(
         return err_db();
     };
     if (prev_state == "ringing" || joined_count >= 2)
-        && sqlx::query("UPDATE calls SET answered_at=COALESCE(answered_at,?) WHERE id=?")
+        && crate::database::query("UPDATE calls SET answered_at=COALESCE(answered_at,?) WHERE id=?")
             .bind(now())
             .bind(&call_id)
             .execute(&mut *tx)
@@ -304,7 +304,7 @@ async fn my_calls(
         .get("after")
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(0);
-    let needs_expire = sqlx::query_scalar::<_, i64>(
+    let needs_expire = crate::database::query_scalar::<i64>(
         "SELECT 1 WHERE
            EXISTS (
                SELECT 1 FROM call_participants p
@@ -328,7 +328,7 @@ async fn my_calls(
     let Ok(needs_expire) = needs_expire else {
         return err_db();
     };
-    let is_joined = sqlx::query_scalar::<_, i64>(
+    let is_joined = crate::database::query_scalar::<i64>(
         "SELECT 1 FROM call_participants p JOIN calls c ON c.id=p.call_id WHERE p.user_id=? AND p.state='joined' AND c.ended_at IS NULL LIMIT 1",
     )
     .bind(&me.id)
@@ -346,7 +346,7 @@ async fn my_calls(
             return err_db();
         }
         if is_joined.is_some()
-            && sqlx::query("UPDATE call_participants SET seen_at=? WHERE user_id=? AND state='joined' AND call_id IN (SELECT id FROM calls WHERE ended_at IS NULL)")
+            && crate::database::query("UPDATE call_participants SET seen_at=? WHERE user_id=? AND state='joined' AND call_id IN (SELECT id FROM calls WHERE ended_at IS NULL)")
                 .bind(now())
                 .bind(&me.id)
                 .execute(&mut *tx)
@@ -360,7 +360,7 @@ async fn my_calls(
         }
     }
     stopped_ringing(&state, &headers, &me);
-    let rows=sqlx::query("SELECT c.id FROM calls c JOIN call_participants p ON p.call_id=c.id JOIN chat_members m ON m.chat_id=c.chat_id AND m.user_id=p.user_id WHERE p.user_id=? AND p.state IN ('ringing','joined') AND c.ended_at IS NULL ORDER BY c.started_at").bind(&me.id).fetch_all(&state.db).await;
+    let rows=crate::database::query("SELECT c.id FROM calls c JOIN call_participants p ON p.call_id=c.id JOIN chat_members m ON m.chat_id=c.chat_id AND m.user_id=p.user_id WHERE p.user_id=? AND p.state IN ('ringing','joined') AND c.ended_at IS NULL ORDER BY c.started_at").bind(&me.id).fetch_all(&state.db).await;
     let rows = match rows {
         Ok(v) => v,
         Err(_) => return err_db(),
@@ -373,7 +373,7 @@ async fn my_calls(
             Err(_) => return err_db(),
         }
     }
-    let signals = sqlx::query(
+    let signals = crate::database::query(
         "SELECT id,call_id,from_id,kind,data FROM call_signals WHERE to_id=? AND id>? ORDER BY id LIMIT ?",
     )
     .bind(&me.id)
@@ -430,16 +430,17 @@ async fn call_signal(
     if state.rate_limited(format!("call-signal:{}", me.id), 120, 60) {
         return error("Too many signals", StatusCode::TOO_MANY_REQUESTS);
     }
-    let target = sqlx::query("SELECT state FROM call_participants WHERE call_id=? AND user_id=?")
-        .bind(&call_id)
-        .bind(to)
-        .fetch_optional(&state.db)
-        .await;
+    let target =
+        crate::database::query("SELECT state FROM call_participants WHERE call_id=? AND user_id=?")
+            .bind(&call_id)
+            .bind(to)
+            .fetch_optional(&state.db)
+            .await;
     match target {
         Ok(Some(row)) if row.try_get::<String, _>("state").ok().as_deref() == Some("joined") => {}
         _ => return error("This person is not in the call", StatusCode::CONFLICT),
     }
-    match sqlx::query(
+    match crate::database::query(
         "INSERT INTO call_signals(call_id,from_id,to_id,kind,data,created_at) VALUES(?,?,?,?,?,?)",
     )
     .bind(&call_id)
@@ -497,7 +498,7 @@ async fn add_to_call(
     else {
         return error("Pick at least one friend", StatusCode::BAD_REQUEST);
     };
-    let joined = sqlx::query(
+    let joined = crate::database::query(
         "SELECT user_id FROM call_participants WHERE call_id=? AND state='joined' AND user_id!=?",
     )
     .bind(&call_id)
@@ -514,7 +515,7 @@ async fn add_to_call(
     let mut added = Vec::new();
     for name in usernames {
         let text = name.as_str().unwrap_or("");
-        let row = sqlx::query(
+        let row = crate::database::query(
             "SELECT id,COALESCE(NULLIF(display_name,''),username) AS name,pub_ecdh,pub_sign FROM users WHERE username=? COLLATE NOCASE",
         )
         .bind(text.trim())
@@ -591,7 +592,7 @@ async fn add_to_call(
     }
     let mut names = vec![me.display_name.clone()];
     for id in &member_ids {
-        let name = sqlx::query_scalar::<_, String>(
+        let name = crate::database::query_scalar::<String>(
             "SELECT COALESCE(NULLIF(display_name,''),username) FROM users WHERE id=?",
         )
         .bind(id)
@@ -629,16 +630,16 @@ async fn add_to_call(
     }
     let chat_id = Uuid::new_v4().to_string();
     let stamp = now();
-    if sqlx::query("INSERT INTO chats(id,type,name,owner_id,created_at,last_activity) VALUES(?,'group',?,?,?,?)").bind(&chat_id).bind(&group_name).bind(&me.id).bind(&stamp).bind(&stamp).execute(&mut *tx).await.is_err(){return err_db()}
+    if crate::database::query("INSERT INTO chats(id,type,name,owner_id,created_at,last_activity) VALUES(?,'group',?,?,?,?)").bind(&chat_id).bind(&group_name).bind(&me.id).bind(&stamp).bind(&stamp).execute(&mut *tx).await.is_err(){return err_db()}
     for id in std::iter::once(&me.id).chain(member_ids.iter()) {
-        let seq = sqlx::query_scalar::<_, i64>(
+        let seq = crate::database::query_scalar::<i64>(
             "SELECT COALESCE(MAX(seq),0) FROM messages WHERE chat_id=?",
         )
         .bind(&chat_id)
         .fetch_one(&mut *tx)
         .await
         .unwrap_or(0);
-        if sqlx::query("INSERT INTO chat_members(chat_id,user_id,role,joined_at,joined_seq,cleared_seq,last_read_seq) VALUES(?,?,?, ?,?,0,?)").bind(&chat_id).bind(id).bind(if id==&me.id{"owner"}else{"member"}).bind(now()).bind(seq).bind(seq).execute(&mut *tx).await.is_err(){return err_db()}
+        if crate::database::query("INSERT INTO chat_members(chat_id,user_id,role,joined_at,joined_seq,cleared_seq,last_read_seq) VALUES(?,?,?, ?,?,0,?)").bind(&chat_id).bind(id).bind(if id==&me.id{"owner"}else{"member"}).bind(now()).bind(seq).bind(seq).execute(&mut *tx).await.is_err(){return err_db()}
     }
     if add_system(
         &mut tx,
@@ -735,10 +736,10 @@ async fn membership(
     chat: &str,
     user: &str,
 ) -> Result<Option<SqliteRow>, sqlx::Error> {
-    sqlx::query("SELECT c.*,m.role,m.joined_seq,m.cleared_seq,m.last_read_seq,m.hidden,m.pinned,m.archived FROM chats c JOIN chat_members m ON m.chat_id=c.id WHERE c.id=? AND m.user_id=?").bind(chat).bind(user).fetch_optional(pool).await
+    crate::database::query("SELECT c.*,m.role,m.joined_seq,m.cleared_seq,m.last_read_seq,m.hidden,m.pinned,m.archived FROM chats c JOIN chat_members m ON m.chat_id=c.id WHERE c.id=? AND m.user_id=?").bind(chat).bind(user).fetch_optional(pool).await
 }
 async fn member_ids(pool: &SqlitePool, chat: &str) -> Result<Vec<String>, sqlx::Error> {
-    let rows = sqlx::query("SELECT user_id FROM chat_members WHERE chat_id=?")
+    let rows = crate::database::query("SELECT user_id FROM chat_members WHERE chat_id=?")
         .bind(chat)
         .fetch_all(pool)
         .await?;
@@ -748,12 +749,12 @@ async fn member_ids(pool: &SqlitePool, chat: &str) -> Result<Vec<String>, sqlx::
         .collect())
 }
 async fn blocked(pool: &SqlitePool, a: &str, b: &str) -> Result<bool, sqlx::Error> {
-    Ok(sqlx::query("SELECT 1 FROM blocks WHERE (blocker_id=? AND blocked_id=?) OR (blocker_id=? AND blocked_id=?)").bind(a).bind(b).bind(b).bind(a).fetch_optional(pool).await?.is_some())
+    Ok(crate::database::query("SELECT 1 FROM blocks WHERE (blocker_id=? AND blocked_id=?) OR (blocker_id=? AND blocked_id=?)").bind(a).bind(b).bind(b).bind(a).fetch_optional(pool).await?.is_some())
 }
 async fn are_friends(pool: &SqlitePool, a: &str, b: &str) -> Result<bool, sqlx::Error> {
     let (x, y) = if a <= b { (a, b) } else { (b, a) };
     Ok(
-        sqlx::query("SELECT 1 FROM friendships WHERE user_a=? AND user_b=?")
+        crate::database::query("SELECT 1 FROM friendships WHERE user_a=? AND user_b=?")
             .bind(x)
             .bind(y)
             .fetch_optional(pool)
@@ -762,34 +763,36 @@ async fn are_friends(pool: &SqlitePool, a: &str, b: &str) -> Result<bool, sqlx::
     )
 }
 async fn require_call_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut crate::database::Tx,
     id: &str,
     user: &str,
     states: &[&str],
 ) -> Result<String, ()> {
-    let call = sqlx::query("SELECT chat_id FROM calls WHERE id=? AND ended_at IS NULL")
+    let call = crate::database::query("SELECT chat_id FROM calls WHERE id=? AND ended_at IS NULL")
         .bind(id)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|_| ())?;
     let Some(call) = call else { return Err(()) };
     let chat_id: String = call.try_get("chat_id").map_err(|_| ())?;
-    let is_member = sqlx::query("SELECT 1 FROM chat_members WHERE chat_id=? AND user_id=?")
-        .bind(&chat_id)
-        .bind(user)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(|_| ())?
-        .is_some();
+    let is_member =
+        crate::database::query("SELECT 1 FROM chat_members WHERE chat_id=? AND user_id=?")
+            .bind(&chat_id)
+            .bind(user)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| ())?
+            .is_some();
     if !is_member {
         return Err(());
     }
-    let mine = sqlx::query("SELECT state FROM call_participants WHERE call_id=? AND user_id=?")
-        .bind(id)
-        .bind(user)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(|_| ())?;
+    let mine =
+        crate::database::query("SELECT state FROM call_participants WHERE call_id=? AND user_id=?")
+            .bind(id)
+            .bind(user)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|_| ())?;
     match mine.and_then(|v| v.try_get::<String, _>("state").ok()) {
         Some(state) if states.contains(&state.as_str()) => Ok(state),
         _ => Err(()),
@@ -801,29 +804,31 @@ async fn require_call(
     user: &str,
     states: &[&str],
 ) -> Result<SqliteRow, ()> {
-    let call = sqlx::query("SELECT * FROM calls WHERE id=? AND ended_at IS NULL")
+    let call = crate::database::query("SELECT * FROM calls WHERE id=? AND ended_at IS NULL")
         .bind(id)
         .fetch_optional(pool)
         .await
         .map_err(|_| ())?;
     let Some(call) = call else { return Err(()) };
     let chat_id: String = call.try_get("chat_id").map_err(|_| ())?;
-    let is_member = sqlx::query("SELECT 1 FROM chat_members WHERE chat_id=? AND user_id=?")
-        .bind(&chat_id)
-        .bind(user)
-        .fetch_optional(pool)
-        .await
-        .map_err(|_| ())?
-        .is_some();
+    let is_member =
+        crate::database::query("SELECT 1 FROM chat_members WHERE chat_id=? AND user_id=?")
+            .bind(&chat_id)
+            .bind(user)
+            .fetch_optional(pool)
+            .await
+            .map_err(|_| ())?
+            .is_some();
     if !is_member {
         return Err(());
     }
-    let mine = sqlx::query("SELECT state FROM call_participants WHERE call_id=? AND user_id=?")
-        .bind(id)
-        .bind(user)
-        .fetch_optional(pool)
-        .await
-        .map_err(|_| ())?;
+    let mine =
+        crate::database::query("SELECT state FROM call_participants WHERE call_id=? AND user_id=?")
+            .bind(id)
+            .bind(user)
+            .fetch_optional(pool)
+            .await
+            .map_err(|_| ())?;
     if mine
         .and_then(|v| v.try_get::<String, _>("state").ok())
         .is_some_and(|v| states.contains(&v.as_str()))
@@ -834,18 +839,18 @@ async fn require_call(
     }
 }
 pub(crate) async fn remove_user_from_chat_calls(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut crate::database::Tx,
     chat_id: &str,
     user_id: &str,
 ) -> Result<(), sqlx::Error> {
-    let rows = sqlx::query(
+    let rows = crate::database::query(
         "SELECT p.call_id FROM call_participants p
          JOIN calls c ON c.id=p.call_id
          WHERE c.chat_id=? AND c.ended_at IS NULL AND p.user_id=? AND p.state IN ('ringing','joined')",
     )
     .bind(chat_id)
     .bind(user_id)
-    .fetch_all(&mut **tx)
+    .fetch_all(&mut *tx)
     .await?;
     for row in rows {
         let call_id: String = row.try_get("call_id")?;
@@ -855,21 +860,21 @@ pub(crate) async fn remove_user_from_chat_calls(
     Ok(())
 }
 async fn set_state(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut crate::database::Tx,
     call: &str,
     user: &str,
     state: &str,
 ) -> Result<(), sqlx::Error> {
     let stamp = now();
-    sqlx::query("INSERT INTO call_participants(call_id,user_id,state,updated_at,seen_at) VALUES(?,?,?,?,?) ON CONFLICT(call_id,user_id) DO UPDATE SET state=excluded.state,updated_at=excluded.updated_at,seen_at=excluded.seen_at").bind(call).bind(user).bind(state).bind(&stamp).bind(&stamp).execute(&mut **tx).await?;
+    crate::database::query("INSERT INTO call_participants(call_id,user_id,state,updated_at,seen_at) VALUES(?,?,?,?,?) ON CONFLICT(call_id,user_id) DO UPDATE SET state=excluded.state,updated_at=excluded.updated_at,seen_at=excluded.seen_at").bind(call).bind(user).bind(state).bind(&stamp).bind(&stamp).execute(&mut *tx).await?;
     Ok(())
 }
 async fn leave_other_calls(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut crate::database::Tx,
     user: &str,
     keep: Option<&str>,
 ) -> Result<(), sqlx::Error> {
-    let rows=sqlx::query("SELECT p.call_id FROM call_participants p JOIN calls c ON c.id=p.call_id WHERE p.user_id=? AND p.state='joined' AND c.ended_at IS NULL AND p.call_id!=?").bind(user).bind(keep.unwrap_or("")).fetch_all(&mut **tx).await?;
+    let rows=crate::database::query("SELECT p.call_id FROM call_participants p JOIN calls c ON c.id=p.call_id WHERE p.user_id=? AND p.state='joined' AND c.ended_at IS NULL AND p.call_id!=?").bind(user).bind(keep.unwrap_or("")).fetch_all(&mut *tx).await?;
     for row in rows {
         let id: String = row.try_get("call_id")?;
         set_state(tx, &id, user, "left").await?;
@@ -878,22 +883,22 @@ async fn leave_other_calls(
     Ok(())
 }
 async fn start_call(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut crate::database::Tx,
     chat: &str,
     caller: &str,
 ) -> Result<String, sqlx::Error> {
     leave_other_calls(tx, caller, None).await?;
     let id = Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO calls(id,chat_id,started_by,started_at) VALUES(?,?,?,?)")
+    crate::database::query("INSERT INTO calls(id,chat_id,started_by,started_at) VALUES(?,?,?,?)")
         .bind(&id)
         .bind(chat)
         .bind(caller)
         .bind(now())
-        .execute(&mut **tx)
+        .execute(&mut *tx)
         .await?;
-    let rows = sqlx::query("SELECT user_id FROM chat_members WHERE chat_id=?")
+    let rows = crate::database::query("SELECT user_id FROM chat_members WHERE chat_id=?")
         .bind(chat)
-        .fetch_all(&mut **tx)
+        .fetch_all(&mut *tx)
         .await?;
     for row in rows {
         let uid: String = row.try_get("user_id")?;
@@ -907,13 +912,10 @@ async fn start_call(
     }
     Ok(id)
 }
-async fn finish_if_over(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    call: &str,
-) -> Result<(), sqlx::Error> {
-    let states = sqlx::query("SELECT state FROM call_participants WHERE call_id=?")
+async fn finish_if_over(tx: &mut crate::database::Tx, call: &str) -> Result<(), sqlx::Error> {
+    let states = crate::database::query("SELECT state FROM call_participants WHERE call_id=?")
         .bind(call)
-        .fetch_all(&mut **tx)
+        .fetch_all(&mut *tx)
         .await?;
     let joined = states
         .iter()
@@ -928,28 +930,26 @@ async fn finish_if_over(
     }
     Ok(())
 }
-async fn finish_call(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    call: &str,
-) -> Result<bool, sqlx::Error> {
-    let row = sqlx::query("SELECT * FROM calls WHERE id=? AND ended_at IS NULL")
+async fn finish_call(tx: &mut crate::database::Tx, call: &str) -> Result<bool, sqlx::Error> {
+    let row = crate::database::query("SELECT * FROM calls WHERE id=? AND ended_at IS NULL")
         .bind(call)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(&mut *tx)
         .await?;
     let Some(row) = row else { return Ok(false) };
     let ended = now();
-    let updated = sqlx::query("UPDATE calls SET ended_at=? WHERE id=? AND ended_at IS NULL")
-        .bind(&ended)
-        .bind(call)
-        .execute(&mut **tx)
-        .await?;
+    let updated =
+        crate::database::query("UPDATE calls SET ended_at=? WHERE id=? AND ended_at IS NULL")
+            .bind(&ended)
+            .bind(call)
+            .execute(&mut *tx)
+            .await?;
     if updated.rows_affected() != 1 {
         return Ok(false);
     }
     let chat: String = row.try_get("chat_id")?;
-    let chat_exists = sqlx::query_scalar::<_, i64>("SELECT 1 FROM chats WHERE id=?")
+    let chat_exists = crate::database::query_scalar::<i64>("SELECT 1 FROM chats WHERE id=?")
         .bind(&chat)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(&mut *tx)
         .await?
         .is_some();
     if chat_exists {
@@ -968,49 +968,46 @@ async fn finish_call(
                     .max(0)
             });
         let caller: String = row.try_get("started_by")?;
-        let name = sqlx::query_scalar::<_, String>(
+        let name = crate::database::query_scalar::<String>(
             "SELECT COALESCE(NULLIF(display_name,''),username) FROM users WHERE id=?",
         )
         .bind(caller)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(&mut *tx)
         .await?
         .unwrap_or_default();
         add_system(tx, &chat, "call", json!({"actor":name,"seconds":seconds})).await?;
     }
-    sqlx::query("UPDATE call_participants SET state='missed',updated_at=? WHERE call_id=? AND state='ringing'").bind(&ended).bind(call).execute(&mut **tx).await?;
-    sqlx::query(
+    crate::database::query("UPDATE call_participants SET state='missed',updated_at=? WHERE call_id=? AND state='ringing'").bind(&ended).bind(call).execute(&mut *tx).await?;
+    crate::database::query(
         "UPDATE call_participants SET state='left',updated_at=? WHERE call_id=? AND state='joined'",
     )
     .bind(ended)
     .bind(call)
-    .execute(&mut **tx)
+    .execute(&mut *tx)
     .await?;
-    sqlx::query("DELETE FROM call_signals WHERE call_id=?")
+    crate::database::query("DELETE FROM call_signals WHERE call_id=?")
         .bind(call)
-        .execute(&mut **tx)
+        .execute(&mut *tx)
         .await?;
     Ok(true)
 }
-async fn end_call(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    call: &SqliteRow,
-) -> Result<bool, sqlx::Error> {
+async fn end_call(tx: &mut crate::database::Tx, call: &SqliteRow) -> Result<bool, sqlx::Error> {
     let id: String = call.try_get("id")?;
     finish_call(tx, &id).await
 }
 async fn add_system(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut crate::database::Tx,
     chat: &str,
     event: &str,
     details: Value,
 ) -> Result<(), sqlx::Error> {
-    let rev: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(rev),0)+1 FROM messages")
-        .fetch_one(&mut **tx)
+    let rev: i64 = crate::database::query_scalar("SELECT COALESCE(MAX(rev),0)+1 FROM messages")
+        .fetch_one(&mut *tx)
         .await?;
     let mut payload = details.as_object().cloned().unwrap_or_default();
     payload.insert("event".into(), json!(event));
     let stamp = now();
-    sqlx::query(
+    crate::database::query(
         "INSERT INTO messages(id,chat_id,kind,payload,created_at,rev) VALUES(?,?,'system',?,?,?)",
     )
     .bind(Uuid::new_v4().to_string())
@@ -1018,17 +1015,17 @@ async fn add_system(
     .bind(Value::Object(payload).to_string())
     .bind(&stamp)
     .bind(rev)
-    .execute(&mut **tx)
+    .execute(&mut *tx)
     .await?;
-    sqlx::query("UPDATE chats SET last_activity=? WHERE id=?")
+    crate::database::query("UPDATE chats SET last_activity=? WHERE id=?")
         .bind(stamp)
         .bind(chat)
-        .execute(&mut **tx)
+        .execute(&mut *tx)
         .await?;
     Ok(())
 }
-async fn expire_calls(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<(), sqlx::Error> {
-    let rows=sqlx::query("SELECT p.call_id,p.user_id,p.state FROM call_participants p JOIN calls c ON c.id=p.call_id WHERE c.ended_at IS NULL AND ((p.state='ringing' AND p.updated_at<?) OR (p.state='joined' AND p.seen_at<?))").bind(ago(RING_SECONDS)).bind(ago(GONE_SECONDS)).fetch_all(&mut **tx).await?;
+async fn expire_calls(tx: &mut crate::database::Tx) -> Result<(), sqlx::Error> {
+    let rows=crate::database::query("SELECT p.call_id,p.user_id,p.state FROM call_participants p JOIN calls c ON c.id=p.call_id WHERE c.ended_at IS NULL AND ((p.state='ringing' AND p.updated_at<?) OR (p.state='joined' AND p.seen_at<?))").bind(ago(RING_SECONDS)).bind(ago(GONE_SECONDS)).fetch_all(&mut *tx).await?;
     let mut affected = Vec::new();
     for row in rows {
         let call: String = row.try_get("call_id")?;
@@ -1048,25 +1045,25 @@ async fn expire_calls(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<()
     for call in affected {
         finish_if_over(tx, &call).await?
     }
-    let zombies: Vec<String> = sqlx::query_scalar(
+    let zombies: Vec<String> = crate::database::query_scalar(
         "SELECT c.id FROM calls c
          WHERE c.ended_at IS NULL
            AND NOT EXISTS (SELECT 1 FROM call_participants p WHERE p.call_id=c.id AND p.state='ringing')
            AND (SELECT COUNT(*) FROM call_participants p WHERE p.call_id=c.id AND p.state='joined') <= 1",
     )
-    .fetch_all(&mut **tx)
+    .fetch_all(&mut *tx)
     .await?;
     for call in zombies {
         let _ = finish_call(tx, &call).await?;
     }
-    sqlx::query("DELETE FROM call_signals WHERE created_at<?")
+    crate::database::query("DELETE FROM call_signals WHERE created_at<?")
         .bind(ago(120))
-        .execute(&mut **tx)
+        .execute(&mut *tx)
         .await?;
     Ok(())
 }
 async fn serialize_call(pool: &SqlitePool, id: &str, me: &str) -> Result<Value, sqlx::Error> {
-    let call = sqlx::query("SELECT * FROM calls WHERE id=?")
+    let call = crate::database::query("SELECT * FROM calls WHERE id=?")
         .bind(id)
         .fetch_optional(pool)
         .await?;
@@ -1083,7 +1080,7 @@ async fn serialize_call(pool: &SqlitePool, id: &str, me: &str) -> Result<Value, 
         .as_ref()
         .and_then(|v| v.try_get::<String, _>("type").ok())
         .unwrap_or_else(|| "dm".into());
-    let participants=sqlx::query("SELECT p.user_id,p.state,u.username,u.display_name FROM call_participants p JOIN users u ON u.id=p.user_id WHERE p.call_id=? ORDER BY u.username COLLATE NOCASE").bind(id).fetch_all(pool).await?;
+    let participants=crate::database::query("SELECT p.user_id,p.state,u.username,u.display_name FROM call_participants p JOIN users u ON u.id=p.user_id WHERE p.call_id=? ORDER BY u.username COLLATE NOCASE").bind(id).fetch_all(pool).await?;
     // A direct chat has no name of its own: it is called after the other person.
     let name = if name.is_empty() && kind == "dm" {
         participants
@@ -1136,29 +1133,31 @@ mod tests {
     async fn require_call_checks_chat_membership_and_remove_user_from_chat_calls_cleans_up() {
         let (_fix, pool) = Fixture::new().await;
         for id in ["alice", "bob", "carol"] {
-            sqlx::query("INSERT INTO users(id,username) VALUES(?,?)")
+            crate::database::query("INSERT INTO users(id,username) VALUES(?,?)")
                 .bind(id)
                 .bind(id)
                 .execute(&pool)
                 .await
                 .unwrap();
         }
-        sqlx::query("INSERT INTO apns_tokens(token,user_id,session_hash,kind,environment,created_at) VALUES('voip-c','carol','sc','voip','sandbox','now')")
+        crate::database::query("INSERT INTO apns_tokens(token,user_id,session_hash,kind,environment,created_at) VALUES('voip-c','carol','sc','voip','sandbox','now')")
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO chats(id,type,name,owner_id,created_at,last_activity) VALUES('g1','group','Team','alice','now','now')")
+        crate::database::query("INSERT INTO chats(id,type,name,owner_id,created_at,last_activity) VALUES('g1','group','Team','alice','now','now')")
             .execute(&pool)
             .await
             .unwrap();
         for id in ["alice", "bob", "carol"] {
-            sqlx::query("INSERT INTO chat_members(chat_id,user_id,joined_at) VALUES('g1',?,'now')")
-                .bind(id)
-                .execute(&pool)
-                .await
-                .unwrap();
+            crate::database::query(
+                "INSERT INTO chat_members(chat_id,user_id,joined_at) VALUES('g1',?,'now')",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
         }
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let mut tx = pool.begin_write().await.unwrap();
         let call_id = start_call(&mut tx, "g1", "alice").await.unwrap();
         set_state(&mut tx, &call_id, "bob", "joined").await.unwrap();
         tx.commit().await.unwrap();
@@ -1170,7 +1169,7 @@ mod tests {
         );
 
         // Removing carol from chat_members immediately blocks require_call even before participant update
-        sqlx::query("DELETE FROM chat_members WHERE chat_id='g1' AND user_id='carol'")
+        crate::database::query("DELETE FROM chat_members WHERE chat_id='g1' AND user_id='carol'")
             .execute(&pool)
             .await
             .unwrap();
@@ -1181,12 +1180,12 @@ mod tests {
         );
 
         // remove_user_from_chat_calls marks carol 'left' and notes apns_call_ends, keeping call active for alice+bob
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let mut tx = pool.begin_write().await.unwrap();
         remove_user_from_chat_calls(&mut tx, "g1", "carol")
             .await
             .unwrap();
         tx.commit().await.unwrap();
-        let carol_state: String = sqlx::query_scalar(
+        let carol_state: String = crate::database::query_scalar(
             "SELECT state FROM call_participants WHERE call_id=? AND user_id='carol'",
         )
         .bind(&call_id)
@@ -1194,13 +1193,14 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(carol_state, "left");
-        let ended: Option<String> = sqlx::query_scalar("SELECT ended_at FROM calls WHERE id=?")
-            .bind(&call_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let ended: Option<String> =
+            crate::database::query_scalar("SELECT ended_at FROM calls WHERE id=?")
+                .bind(&call_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert!(ended.is_none());
-        let apns_count: i64 = sqlx::query_scalar(
+        let apns_count: i64 = crate::database::query_scalar(
             "SELECT COUNT(*) FROM apns_call_ends WHERE call_id=? AND user_id='carol'",
         )
         .bind(&call_id)
@@ -1210,20 +1210,21 @@ mod tests {
         assert_eq!(apns_count, 1);
 
         // Removing bob leaves only alice joined -> finish_if_over ends the call
-        sqlx::query("DELETE FROM chat_members WHERE chat_id='g1' AND user_id='bob'")
+        crate::database::query("DELETE FROM chat_members WHERE chat_id='g1' AND user_id='bob'")
             .execute(&pool)
             .await
             .unwrap();
-        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let mut tx = pool.begin_write().await.unwrap();
         remove_user_from_chat_calls(&mut tx, "g1", "bob")
             .await
             .unwrap();
         tx.commit().await.unwrap();
-        let ended: Option<String> = sqlx::query_scalar("SELECT ended_at FROM calls WHERE id=?")
-            .bind(&call_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let ended: Option<String> =
+            crate::database::query_scalar("SELECT ended_at FROM calls WHERE id=?")
+                .bind(&call_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert!(ended.is_some());
     }
 
@@ -1231,7 +1232,7 @@ mod tests {
         let token = format!("tok-{user_id}-{}", Uuid::new_v4());
         let hash = crate::api::auth::hash_token(&token);
         let stamp = now();
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved,last_seen) VALUES(?,?,'2999-01-01T00:00:00Z','now',1,?)",
         )
         .bind(hash)
@@ -1255,7 +1256,7 @@ mod tests {
         } else {
             (None, None)
         };
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO users(id,username,display_name,pub_ecdh,pub_sign,last_seen) VALUES(?,?,?,?,?,?)",
         )
         .bind(id)
@@ -1271,7 +1272,7 @@ mod tests {
 
     async fn befriend(pool: &SqlitePool, a: &str, b: &str) {
         let (x, y) = if a <= b { (a, b) } else { (b, a) };
-        sqlx::query(
+        crate::database::query(
             "INSERT OR IGNORE INTO friendships(user_a,user_b,created_at) VALUES(?,?,'now')",
         )
         .bind(x)
@@ -1298,20 +1299,20 @@ mod tests {
         }
         befriend(&pool, "bob", "carol").await;
         // Bob blocks Eve, even though Alice is friends with Eve.
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO blocks(blocker_id,blocked_id,created_at) VALUES('bob','eve','now')",
         )
         .execute(&pool)
         .await
         .unwrap();
 
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO chats(id,type,name,owner_id,created_at,last_activity) VALUES('g1','group','Team','alice','now','now')",
         )
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO chat_members(chat_id,user_id,role,joined_at) VALUES('g1','alice','owner','now'),('g1','bob','member','now')",
         )
         .execute(&pool)
@@ -1336,11 +1337,12 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
-        let ended: Option<String> = sqlx::query_scalar("SELECT ended_at FROM calls WHERE id=?")
-            .bind(&call_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let ended: Option<String> =
+            crate::database::query_scalar("SELECT ended_at FROM calls WHERE id=?")
+                .bind(&call_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert!(ended.is_none());
 
         // Pairwise block: Bob blocked Eve -> Alice cannot add Eve.
@@ -1372,11 +1374,12 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
-        let ended: Option<String> = sqlx::query_scalar("SELECT ended_at FROM calls WHERE id=?")
-            .bind(&call_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let ended: Option<String> =
+            crate::database::query_scalar("SELECT ended_at FROM calls WHERE id=?")
+                .bind(&call_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert!(ended.is_some());
 
         // Rate-limited via call:{me.id} (20 per 600s; 3 used above, 17 more -> 21st is 429).
@@ -1409,13 +1412,13 @@ mod tests {
         befriend(&pool, "alice", "bob").await;
         befriend(&pool, "alice", "carol").await;
         befriend(&pool, "bob", "dave").await;
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO chats(id,type,dm_key,created_at,last_activity) VALUES('dm1','dm','alice:bob','now','now')",
         )
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO chat_members(chat_id,user_id,role,joined_at) VALUES('dm1','alice','member','now'),('dm1','bob','member','now')",
         )
         .execute(&pool)
@@ -1464,10 +1467,11 @@ mod tests {
             .filter(|s| *s == StatusCode::OK)
             .count();
         assert_eq!(ok_count, 1);
-        let group_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chats WHERE type='group'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let group_count: i64 =
+            crate::database::query_scalar("SELECT COUNT(*) FROM chats WHERE type='group'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(group_count, 1);
     }
 
@@ -1518,13 +1522,13 @@ mod tests {
         for id in ["alice", "bob"] {
             insert_user(&pool, id, true).await;
         }
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO chats(id,type,dm_key,created_at,last_activity) VALUES('dm1','dm','alice:bob','now','now')",
         )
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO chat_members(chat_id,user_id,role,joined_at) VALUES('dm1','alice','member','now'),('dm1','bob','member','now')",
         )
         .execute(&pool)
@@ -1548,7 +1552,7 @@ mod tests {
         .await;
         assert_eq!(r.status(), StatusCode::OK);
         let answered: Option<String> =
-            sqlx::query_scalar("SELECT answered_at FROM calls WHERE id=?")
+            crate::database::query_scalar("SELECT answered_at FROM calls WHERE id=?")
                 .bind(&call_id)
                 .fetch_one(&pool)
                 .await
@@ -1563,7 +1567,7 @@ mod tests {
         .await;
         assert_eq!(r.status(), StatusCode::OK);
         let answered: Option<String> =
-            sqlx::query_scalar("SELECT answered_at FROM calls WHERE id=?")
+            crate::database::query_scalar("SELECT answered_at FROM calls WHERE id=?")
                 .bind(&call_id)
                 .fetch_one(&pool)
                 .await
@@ -1579,7 +1583,7 @@ mod tests {
         .await;
         assert_eq!(r.status(), StatusCode::OK);
         let answered: Option<String> =
-            sqlx::query_scalar("SELECT answered_at FROM calls WHERE id=?")
+            crate::database::query_scalar("SELECT answered_at FROM calls WHERE id=?")
                 .bind(&call_id)
                 .fetch_one(&pool)
                 .await
@@ -1587,7 +1591,7 @@ mod tests {
         assert!(answered.is_some());
 
         // Stale ringing call (> RING_SECONDS) must expire inside answer_call's transaction.
-        sqlx::query("UPDATE calls SET ended_at=? WHERE id=?")
+        crate::database::query("UPDATE calls SET ended_at=? WHERE id=?")
             .bind(now())
             .bind(&call_id)
             .execute(&pool)
@@ -1596,12 +1600,14 @@ mod tests {
         let mut tx = pool.begin().await.unwrap();
         let stale_call = start_call(&mut tx, "dm1", "alice").await.unwrap();
         tx.commit().await.unwrap();
-        sqlx::query("UPDATE call_participants SET updated_at=? WHERE call_id=? AND user_id='bob'")
-            .bind(ago(RING_SECONDS + 10))
-            .bind(&stale_call)
-            .execute(&pool)
-            .await
-            .unwrap();
+        crate::database::query(
+            "UPDATE call_participants SET updated_at=? WHERE call_id=? AND user_id='bob'",
+        )
+        .bind(ago(RING_SECONDS + 10))
+        .bind(&stale_call)
+        .execute(&pool)
+        .await
+        .unwrap();
 
         let r = answer_call(State(state), bob_headers, Path(stale_call)).await;
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
@@ -1609,6 +1615,10 @@ mod tests {
 
     #[tokio::test]
     async fn my_calls_avoids_write_tx_when_idle_caps_signals_and_cleans_zombie_calls() {
+        // Tests SQLite files and locks; MariaDB has its own tests.
+        if std::env::var_os("SERES_TEST_MARIADB_URL").is_some() {
+            return;
+        }
         let dir = std::env::temp_dir().join(format!("seres-calls-rw-{}", Uuid::new_v4()));
         let db_path = dir.join("users.db");
         let pool = crate::db::connect(&db_path).await.unwrap();
@@ -1652,24 +1662,24 @@ mod tests {
         assert_eq!(idle_resp.status(), StatusCode::OK);
 
         // 1-member zombie call (joined=1, ringing=0, fresh seen_at) is finished on my_calls.
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO chats(id,type,dm_key,created_at,last_activity) VALUES('dm1','dm','alice:bob','now','now')",
         )
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO chat_members(chat_id,user_id,role,joined_at) VALUES('dm1','alice','member','now'),('dm1','bob','member','now')",
         )
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query("INSERT INTO calls(id,chat_id,started_by,started_at) VALUES('zombie-call','dm1','alice',?)")
+        crate::database::query("INSERT INTO calls(id,chat_id,started_by,started_at) VALUES('zombie-call','dm1','alice',?)")
             .bind(now())
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO call_participants(call_id,user_id,state,updated_at,seen_at) VALUES('zombie-call','alice','joined',?,?)",
         )
         .bind(now())
@@ -1687,7 +1697,7 @@ mod tests {
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
         let ended: Option<String> =
-            sqlx::query_scalar("SELECT ended_at FROM calls WHERE id='zombie-call'")
+            crate::database::query_scalar("SELECT ended_at FROM calls WHERE id='zombie-call'")
                 .fetch_one(&pool)
                 .await
                 .unwrap();
@@ -1695,7 +1705,7 @@ mod tests {
 
         // Signal query is capped with LIMIT.
         for i in 0..250 {
-            sqlx::query(
+            crate::database::query(
                 "INSERT INTO call_signals(call_id,from_id,to_id,kind,data,created_at) VALUES('c1','bob','alice','offer',?,?)",
             )
             .bind(format!("{{\"i\":{i}}}"))
@@ -1725,13 +1735,13 @@ mod tests {
         for id in ["alice", "bob"] {
             insert_user(&pool, id, true).await;
         }
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO chats(id,type,dm_key,created_at,last_activity) VALUES('dm1','dm','alice:bob','now','now')",
         )
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO chat_members(chat_id,user_id,role,joined_at) VALUES('dm1','alice','member','now'),('dm1','bob','member','now')",
         )
         .execute(&pool)
@@ -1753,7 +1763,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
         // finish_call with a deleted chat must end the call without inserting a system message.
-        sqlx::query("INSERT INTO calls(id,chat_id,started_by,started_at) VALUES('orphan-call','missing-chat','alice',?)")
+        crate::database::query("INSERT INTO calls(id,chat_id,started_by,started_at) VALUES('orphan-call','missing-chat','alice',?)")
             .bind(now())
             .execute(&pool)
             .await
@@ -1761,11 +1771,12 @@ mod tests {
         let mut tx = pool.begin().await.unwrap();
         finish_call(&mut tx, "orphan-call").await.unwrap();
         tx.commit().await.unwrap();
-        let msg_count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE chat_id='missing-chat'")
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+        let msg_count: i64 = crate::database::query_scalar(
+            "SELECT COUNT(*) FROM messages WHERE chat_id='missing-chat'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         assert_eq!(msg_count, 0);
     }
 }

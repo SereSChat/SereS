@@ -13,6 +13,7 @@
 
 use super::auth::{create_session, hash_token, now_iso, require_user, session_hash};
 use super::{ApiError, ApiResult, b64_field, json_ok, str_field};
+use crate::database::Db as SqlitePool;
 use crate::state::AppState;
 use axum::{
     Json, Router,
@@ -23,7 +24,6 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
-use sqlx::{Row, SqlitePool};
 use std::net::SocketAddr;
 
 /// A new login waits this long for the main device.
@@ -60,7 +60,7 @@ fn db_error() -> ApiError {
 
 /// The main device's session, if the account has one that is still logged in.
 pub(crate) async fn main_session(pool: &SqlitePool, user_id: &str) -> Option<String> {
-    sqlx::query_scalar::<_, String>(
+    crate::database::query_scalar::<String>(
         "SELECT u.main_session FROM users u JOIN user_sessions s ON s.token_hash=u.main_session
          WHERE u.id=? AND s.expires_at>? AND s.approved=1",
     )
@@ -78,7 +78,7 @@ pub(crate) async fn adopt_main_if_alone(pool: &SqlitePool, user_id: &str) {
     if main_session(pool, user_id).await.is_some() {
         return;
     }
-    let sessions: Vec<String> = sqlx::query_scalar(
+    let sessions: Vec<String> = crate::database::query_scalar(
         "SELECT token_hash FROM user_sessions WHERE user_id=? AND expires_at>? AND approved=1",
     )
     .bind(user_id)
@@ -87,7 +87,7 @@ pub(crate) async fn adopt_main_if_alone(pool: &SqlitePool, user_id: &str) {
     .await
     .unwrap_or_default();
     if let [only] = sessions.as_slice() {
-        let _ = sqlx::query("UPDATE users SET main_session=? WHERE id=?")
+        let _ = crate::database::query("UPDATE users SET main_session=? WHERE id=?")
             .bind(only)
             .bind(user_id)
             .execute(pool)
@@ -96,11 +96,11 @@ pub(crate) async fn adopt_main_if_alone(pool: &SqlitePool, user_id: &str) {
 }
 
 async fn forget_old_requests(pool: &SqlitePool) {
-    let _ = sqlx::query("DELETE FROM user_sessions WHERE approved=0 AND created_at<?")
+    let _ = crate::database::query("DELETE FROM user_sessions WHERE approved=0 AND created_at<?")
         .bind(iso_ago(PENDING_SECONDS))
         .execute(pool)
         .await;
-    let _ = sqlx::query("DELETE FROM device_links WHERE expires_at<?")
+    let _ = crate::database::query("DELETE FROM device_links WHERE expires_at<?")
         .bind(now_iso())
         .execute(pool)
         .await;
@@ -136,7 +136,7 @@ fn main_only() -> ApiError {
 async fn list(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
     forget_old_requests(&state.db).await;
     let me = me(&state, &headers).await?;
-    let rows = sqlx::query(
+    let rows = crate::database::query(
         "SELECT token_hash,user_agent,created_at,last_seen,approved FROM user_sessions
          WHERE user_id=? AND expires_at>? ORDER BY approved, last_seen DESC",
     )
@@ -181,13 +181,9 @@ async fn set_main(
     let target = str_field(&body, "id", 128)?;
     let now = now_iso();
 
-    let mut tx = state
-        .db
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(|_| db_error())?;
+    let mut tx = state.db.begin_write().await.map_err(|_| db_error())?;
 
-    let caller_active = sqlx::query(
+    let caller_active = crate::database::query(
         "SELECT 1 FROM user_sessions WHERE token_hash=? AND user_id=? AND approved=1 AND expires_at>?",
     )
     .bind(&session)
@@ -200,7 +196,7 @@ async fn set_main(
         return Err(ApiError::new("Not logged in", StatusCode::UNAUTHORIZED));
     }
 
-    let mut current_main = sqlx::query_scalar::<_, String>(
+    let mut current_main = crate::database::query_scalar::<String>(
         "SELECT u.main_session FROM users u JOIN user_sessions s ON s.token_hash=u.main_session
          WHERE u.id=? AND s.expires_at>? AND s.approved=1",
     )
@@ -211,7 +207,7 @@ async fn set_main(
     .map_err(|_| db_error())?;
 
     if current_main.is_none() {
-        let sessions: Vec<String> = sqlx::query_scalar(
+        let sessions: Vec<String> = crate::database::query_scalar(
             "SELECT token_hash FROM user_sessions WHERE user_id=? AND expires_at>? AND approved=1",
         )
         .bind(&user_id)
@@ -220,7 +216,7 @@ async fn set_main(
         .await
         .map_err(|_| db_error())?;
         if let [only] = sessions.as_slice() {
-            sqlx::query("UPDATE users SET main_session=? WHERE id=?")
+            crate::database::query("UPDATE users SET main_session=? WHERE id=?")
                 .bind(only)
                 .bind(&user_id)
                 .execute(&mut *tx)
@@ -235,7 +231,7 @@ async fn set_main(
         return Err(main_only());
     }
 
-    let exists = sqlx::query(
+    let exists = crate::database::query(
         "SELECT 1 FROM user_sessions WHERE token_hash=? AND user_id=? AND approved=1 AND expires_at>?",
     )
     .bind(target)
@@ -249,7 +245,7 @@ async fn set_main(
     }
 
     let updated = if let Some(prev) = &current_main {
-        sqlx::query("UPDATE users SET main_session=? WHERE id=? AND main_session=?")
+        crate::database::query("UPDATE users SET main_session=? WHERE id=? AND main_session=?")
             .bind(target)
             .bind(&user_id)
             .bind(prev)
@@ -257,7 +253,7 @@ async fn set_main(
             .await
             .map_err(|_| db_error())?
     } else {
-        sqlx::query("UPDATE users SET main_session=? WHERE id=?")
+        crate::database::query("UPDATE users SET main_session=? WHERE id=?")
             .bind(target)
             .bind(&user_id)
             .execute(&mut *tx)
@@ -268,20 +264,20 @@ async fn set_main(
         return Err(main_only());
     }
     // Links approved by the previous main device can't be collected any more.
-    sqlx::query("DELETE FROM device_links WHERE user_id=? AND state='approved'")
+    crate::database::query("DELETE FROM device_links WHERE user_id=? AND state='approved'")
         .bind(&user_id)
         .execute(&mut *tx)
         .await
         .map_err(|_| db_error())?;
 
     if first_choice {
-        sqlx::query("DELETE FROM user_sessions WHERE user_id=? AND token_hash!=?")
+        crate::database::query("DELETE FROM user_sessions WHERE user_id=? AND token_hash!=?")
             .bind(&user_id)
             .bind(target)
             .execute(&mut *tx)
             .await
             .map_err(|_| db_error())?;
-        sqlx::query("DELETE FROM device_links WHERE user_id=?")
+        crate::database::query("DELETE FROM device_links WHERE user_id=?")
             .bind(&user_id)
             .execute(&mut *tx)
             .await
@@ -311,7 +307,7 @@ async fn log_out_device(
             StatusCode::CONFLICT,
         ));
     }
-    sqlx::query("DELETE FROM user_sessions WHERE token_hash=? AND user_id=?")
+    crate::database::query("DELETE FROM user_sessions WHERE token_hash=? AND user_id=?")
         .bind(target)
         .bind(&me.id)
         .execute(&state.db)
@@ -336,7 +332,7 @@ async fn approve(
     let cutoff = iso_ago(PENDING_SECONDS);
     let done = if allow {
         let extended = super::auth::iso_after(super::auth::SESSION_DAYS * 24 * 60 * 60);
-        sqlx::query(
+        crate::database::query(
             "UPDATE user_sessions SET approved=1, expires_at=? WHERE token_hash=? AND user_id=? AND approved=0 AND created_at>=? AND expires_at>?",
         )
         .bind(&extended)
@@ -348,12 +344,14 @@ async fn approve(
         .await
         .map_err(|_| db_error())?
     } else {
-        sqlx::query("DELETE FROM user_sessions WHERE token_hash=? AND user_id=? AND approved=0")
-            .bind(target)
-            .bind(&me.id)
-            .execute(&state.db)
-            .await
-            .map_err(|_| db_error())?
+        crate::database::query(
+            "DELETE FROM user_sessions WHERE token_hash=? AND user_id=? AND approved=0",
+        )
+        .bind(target)
+        .bind(&me.id)
+        .execute(&state.db)
+        .await
+        .map_err(|_| db_error())?
     };
     if done.rows_affected() == 0 {
         return Err(ApiError::new(
@@ -374,7 +372,7 @@ async fn approval_status(State(state): State<AppState>, headers: HeaderMap) -> A
         )
     };
     let session = session_hash(&headers).ok_or_else(gone)?;
-    let row = sqlx::query(
+    let row = crate::database::query(
         "SELECT user_id,approved FROM user_sessions WHERE token_hash=? AND expires_at>?",
     )
     .bind(&session)
@@ -385,20 +383,20 @@ async fn approval_status(State(state): State<AppState>, headers: HeaderMap) -> A
     .ok_or_else(gone)?;
     let user_id: String = row.try_get("user_id").unwrap_or_default();
     let main = match main_session(&state.db, &user_id).await {
-        Some(main) => {
-            sqlx::query("SELECT user_agent,last_seen FROM user_sessions WHERE token_hash=?")
-                .bind(main)
-                .fetch_optional(&state.db)
-                .await
-                .ok()
-                .flatten()
-                .map(|row| {
-                    json!({
-                        "user_agent": row.try_get::<Option<String>, _>("user_agent").ok().flatten(),
-                        "last_seen": row.try_get::<Option<String>, _>("last_seen").ok().flatten(),
-                    })
-                })
-        }
+        Some(main) => crate::database::query(
+            "SELECT user_agent,last_seen FROM user_sessions WHERE token_hash=?",
+        )
+        .bind(main)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten()
+        .map(|row| {
+            json!({
+                "user_agent": row.try_get::<Option<String>, _>("user_agent").ok().flatten(),
+                "last_seen": row.try_get::<Option<String>, _>("last_seen").ok().flatten(),
+            })
+        }),
         None => None,
     };
     Ok(json_ok(json!({
@@ -446,7 +444,7 @@ async fn link_start(
     // A code that is already taken is drawn again.
     for _ in 0..5 {
         let code = new_code();
-        let inserted = sqlx::query(
+        let inserted = crate::database::query(
             "INSERT OR IGNORE INTO device_links(token_hash,code,pub,user_agent,created_at,expires_at) VALUES(?,?,?,?,?,?)",
         )
         .bind(hash_token(&token))
@@ -484,23 +482,25 @@ async fn link_status(
     }
     let token = str_field(&body, "token", 256)?;
     let gone = || ApiError::new("This code has expired", StatusCode::GONE);
-    let row = sqlx::query("SELECT * FROM device_links WHERE token_hash=? AND expires_at>?")
-        .bind(hash_token(token))
-        .bind(now_iso())
-        .fetch_optional(&state.db)
-        .await
-        .map_err(|_| db_error())?
-        .ok_or_else(gone)?;
+    let row =
+        crate::database::query("SELECT * FROM device_links WHERE token_hash=? AND expires_at>?")
+            .bind(hash_token(token))
+            .bind(now_iso())
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|_| db_error())?
+            .ok_or_else(gone)?;
     let link_state: String = row.try_get("state").unwrap_or_default();
     match link_state.as_str() {
         "approved" => {
             // Taken exactly once, even if two requests arrive together.
-            let taken =
-                sqlx::query("DELETE FROM device_links WHERE token_hash=? AND state='approved'")
-                    .bind(hash_token(token))
-                    .execute(&state.db)
-                    .await
-                    .map_err(|_| db_error())?;
+            let taken = crate::database::query(
+                "DELETE FROM device_links WHERE token_hash=? AND state='approved'",
+            )
+            .bind(hash_token(token))
+            .execute(&state.db)
+            .await
+            .map_err(|_| db_error())?;
             if taken.rows_affected() == 0 {
                 return Err(gone());
             }
@@ -521,7 +521,7 @@ async fn link_status(
             .await)
         }
         "denied" => {
-            let _ = sqlx::query("DELETE FROM device_links WHERE token_hash=?")
+            let _ = crate::database::query("DELETE FROM device_links WHERE token_hash=?")
                 .bind(hash_token(token))
                 .execute(&state.db)
                 .await;
@@ -549,7 +549,7 @@ async fn link_find(
         ));
     }
     let row = if let Some(token) = body.get("token").and_then(Value::as_str) {
-        sqlx::query(
+        crate::database::query(
             "SELECT * FROM device_links WHERE token_hash=? AND expires_at>? AND state='waiting'",
         )
         .bind(hash_token(token))
@@ -559,8 +559,10 @@ async fn link_find(
             .filter(char::is_ascii_alphanumeric)
             .map(|c| c.to_ascii_uppercase())
             .collect();
-        sqlx::query("SELECT * FROM device_links WHERE code=? AND expires_at>? AND state='waiting'")
-            .bind(code)
+        crate::database::query(
+            "SELECT * FROM device_links WHERE code=? AND expires_at>? AND state='waiting'",
+        )
+        .bind(code)
     }
     .bind(now_iso())
     .fetch_optional(&state.db)
@@ -622,7 +624,7 @@ async fn link_approve(
             .ok_or_else(bad)?;
         sanitized_sealed["trust"] = json!({"iv": trust_iv, "ct": trust_ct});
     }
-    let done = sqlx::query(
+    let done = crate::database::query(
         "UPDATE device_links SET state='approved', user_id=?, sealed=? WHERE token_hash=? AND state='waiting' AND expires_at>?",
     )
     .bind(&me.id)
@@ -651,7 +653,7 @@ async fn link_deny(
         return Err(main_only());
     }
     let id = str_field(&body, "id", 128)?;
-    let _ = sqlx::query(
+    let _ = crate::database::query(
         "UPDATE device_links SET state='denied' WHERE token_hash=? AND state='waiting'",
     )
     .bind(id)
@@ -682,10 +684,12 @@ mod tests {
     #[tokio::test]
     async fn post_link_status_handles_states_and_rate_limits_by_ip() {
         let (_fix, state) = Fixture::new().await;
-        sqlx::query("INSERT INTO users(id,username,enc_private) VALUES('u1','alice','enc')")
-            .execute(&state.db)
-            .await
-            .unwrap();
+        crate::database::query(
+            "INSERT INTO users(id,username,enc_private) VALUES('u1','alice','enc')",
+        )
+        .execute(&state.db)
+        .await
+        .unwrap();
         let peer: SocketAddr = "198.51.100.10:1234".parse().unwrap();
 
         // Missing token -> 400
@@ -702,7 +706,7 @@ mod tests {
 
         // Waiting -> 200 waiting
         let tok_wait = "waiting-token-1";
-        sqlx::query("INSERT INTO device_links(token_hash,code,pub,created_at,expires_at,state) VALUES(?,'CODE1111','pub','now','2999-01-01T00:00:00Z','waiting')")
+        crate::database::query("INSERT INTO device_links(token_hash,code,pub,created_at,expires_at,state) VALUES(?,'CODE1111','pub','now','2999-01-01T00:00:00Z','waiting')")
             .bind(hash_token(tok_wait))
             .execute(&state.db)
             .await
@@ -722,7 +726,7 @@ mod tests {
 
         // Denied -> 200 denied, second call -> 410 Gone
         let tok_deny = "denied-token-1";
-        sqlx::query("INSERT INTO device_links(token_hash,code,pub,created_at,expires_at,state) VALUES(?,'CODE2222','pub','now','2999-01-01T00:00:00Z','denied')")
+        crate::database::query("INSERT INTO device_links(token_hash,code,pub,created_at,expires_at,state) VALUES(?,'CODE2222','pub','now','2999-01-01T00:00:00Z','denied')")
             .bind(hash_token(tok_deny))
             .execute(&state.db)
             .await
@@ -753,7 +757,7 @@ mod tests {
 
         // Approved -> 200 approved with sealed + session cookie, consumed once
         let tok_ok = "approved-token-1";
-        sqlx::query("INSERT INTO device_links(token_hash,code,pub,created_at,expires_at,user_id,sealed,state) VALUES(?,'CODE3333','pub','now','2999-01-01T00:00:00Z','u1',?,'approved')")
+        crate::database::query("INSERT INTO device_links(token_hash,code,pub,created_at,expires_at,user_id,sealed,state) VALUES(?,'CODE3333','pub','now','2999-01-01T00:00:00Z','u1',?,'approved')")
             .bind(hash_token(tok_ok))
             .bind(json!({"epub": "e", "iv": "i", "ct": "c"}).to_string())
             .execute(&state.db)
@@ -814,23 +818,25 @@ mod tests {
     #[tokio::test]
     async fn link_approve_persists_only_epub_iv_ct() {
         let (_fix, state) = Fixture::new().await;
-        sqlx::query("INSERT INTO users(id,username,enc_private) VALUES('u1','alice','enc')")
-            .execute(&state.db)
-            .await
-            .unwrap();
+        crate::database::query(
+            "INSERT INTO users(id,username,enc_private) VALUES('u1','alice','enc')",
+        )
+        .execute(&state.db)
+        .await
+        .unwrap();
         let main_tok = "main-tok-link";
-        sqlx::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,'u1','2999-01-01T00:00:00Z',?,1)")
+        crate::database::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,'u1','2999-01-01T00:00:00Z',?,1)")
             .bind(hash_token(main_tok))
             .bind(now_iso())
             .execute(&state.db)
             .await
             .unwrap();
-        sqlx::query("UPDATE users SET main_session=? WHERE id='u1'")
+        crate::database::query("UPDATE users SET main_session=? WHERE id='u1'")
             .bind(hash_token(main_tok))
             .execute(&state.db)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO device_links(token_hash,code,pub,created_at,expires_at,state) VALUES('dl-hash','CODE9999','pub',?,'2999-01-01T00:00:00Z','waiting')")
+        crate::database::query("INSERT INTO device_links(token_hash,code,pub,created_at,expires_at,state) VALUES('dl-hash','CODE9999','pub',?,'2999-01-01T00:00:00Z','waiting')")
             .bind(now_iso())
             .execute(&state.db)
             .await
@@ -858,11 +864,12 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        let raw_sealed: String =
-            sqlx::query_scalar("SELECT sealed FROM device_links WHERE token_hash='dl-hash'")
-                .fetch_one(&state.db)
-                .await
-                .unwrap();
+        let raw_sealed: String = crate::database::query_scalar(
+            "SELECT sealed FROM device_links WHERE token_hash='dl-hash'",
+        )
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
         let parsed: Value = serde_json::from_str(&raw_sealed).unwrap();
         assert_eq!(
             parsed,
@@ -873,24 +880,26 @@ mod tests {
     #[tokio::test]
     async fn approve_passes_on_sealed_trust_store_and_rejects_bad_one() {
         let (_fix, state) = Fixture::new().await;
-        sqlx::query("INSERT INTO users(id,username,enc_private) VALUES('u1','alice','enc')")
-            .execute(&state.db)
-            .await
-            .unwrap();
+        crate::database::query(
+            "INSERT INTO users(id,username,enc_private) VALUES('u1','alice','enc')",
+        )
+        .execute(&state.db)
+        .await
+        .unwrap();
         let main_tok = "main-trust-session";
-        sqlx::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,'u1','2999-01-01T00:00:00Z',?,1)")
+        crate::database::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,'u1','2999-01-01T00:00:00Z',?,1)")
             .bind(hash_token(main_tok))
             .bind(now_iso())
             .execute(&state.db)
             .await
             .unwrap();
-        sqlx::query("UPDATE users SET main_session=? WHERE id='u1'")
+        crate::database::query("UPDATE users SET main_session=? WHERE id='u1'")
             .bind(hash_token(main_tok))
             .execute(&state.db)
             .await
             .unwrap();
         for id in ["dl-trust-ok", "dl-trust-bad"] {
-            sqlx::query("INSERT INTO device_links(token_hash,code,pub,created_at,expires_at,state) VALUES(?,?,'pub',?,'2999-01-01T00:00:00Z','waiting')")
+            crate::database::query("INSERT INTO device_links(token_hash,code,pub,created_at,expires_at,state) VALUES(?,?,'pub',?,'2999-01-01T00:00:00Z','waiting')")
                 .bind(id)
                 .bind(id.to_uppercase())
                 .bind(now_iso())
@@ -920,11 +929,12 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        let raw: String =
-            sqlx::query_scalar("SELECT sealed FROM device_links WHERE token_hash='dl-trust-ok'")
-                .fetch_one(&state.db)
-                .await
-                .unwrap();
+        let raw: String = crate::database::query_scalar(
+            "SELECT sealed FROM device_links WHERE token_hash='dl-trust-ok'",
+        )
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
         let parsed: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(
             parsed,
@@ -951,21 +961,23 @@ mod tests {
     async fn set_main_clears_device_links_and_approve_validates_pending_window_and_extends_expiry()
     {
         let (_fix, state) = Fixture::new().await;
-        sqlx::query("INSERT INTO users(id,username,enc_private) VALUES('u1','alice','enc')")
-            .execute(&state.db)
-            .await
-            .unwrap();
+        crate::database::query(
+            "INSERT INTO users(id,username,enc_private) VALUES('u1','alice','enc')",
+        )
+        .execute(&state.db)
+        .await
+        .unwrap();
         let s1 = "sess-1";
         let s2 = "sess-2";
         for tok in [s1, s2] {
-            sqlx::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,'u1','2999-01-01T00:00:00Z',?,1)")
+            crate::database::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,'u1','2999-01-01T00:00:00Z',?,1)")
                 .bind(hash_token(tok))
                 .bind(now_iso())
                 .execute(&state.db)
                 .await
                 .unwrap();
         }
-        sqlx::query("INSERT INTO device_links(token_hash,code,pub,created_at,expires_at,user_id,state) VALUES('dl-u1','CODE7777','pub',?,'2999-01-01T00:00:00Z','u1','waiting')")
+        crate::database::query("INSERT INTO device_links(token_hash,code,pub,created_at,expires_at,user_id,state) VALUES('dl-u1','CODE7777','pub',?,'2999-01-01T00:00:00Z','u1','waiting')")
             .bind(now_iso())
             .execute(&state.db)
             .await
@@ -985,7 +997,7 @@ mod tests {
         .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let links_left: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM device_links WHERE user_id='u1'")
+            crate::database::query_scalar("SELECT COUNT(*) FROM device_links WHERE user_id='u1'")
                 .fetch_one(&state.db)
                 .await
                 .unwrap();
@@ -996,7 +1008,7 @@ mod tests {
         let short_exp = (chrono::Utc::now() + chrono::Duration::minutes(10))
             .format("%Y-%m-%dT%H:%M:%SZ")
             .to_string();
-        sqlx::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,'u1',?,?,0)")
+        crate::database::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,'u1',?,?,0)")
             .bind(&pend_ok)
             .bind(&short_exp)
             .bind(now_iso())
@@ -1011,12 +1023,13 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(approve_ok.status(), StatusCode::OK);
-        let extended_exp: String =
-            sqlx::query_scalar("SELECT expires_at FROM user_sessions WHERE token_hash=?")
-                .bind(&pend_ok)
-                .fetch_one(&state.db)
-                .await
-                .unwrap();
+        let extended_exp: String = crate::database::query_scalar(
+            "SELECT expires_at FROM user_sessions WHERE token_hash=?",
+        )
+        .bind(&pend_ok)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
         let eighty_days = (chrono::Utc::now() + chrono::Duration::days(80))
             .format("%Y-%m-%dT%H:%M:%SZ")
             .to_string();
@@ -1027,7 +1040,7 @@ mod tests {
 
         // Expired pending session (created >15m ago) -> rejected.
         let pend_old = hash_token("pend-old");
-        sqlx::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,'u1','2999-01-01T00:00:00Z',?,0)")
+        crate::database::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,'u1','2999-01-01T00:00:00Z',?,0)")
             .bind(&pend_old)
             .bind(iso_ago(PENDING_SECONDS + 60))
             .execute(&state.db)
@@ -1042,14 +1055,16 @@ mod tests {
         assert!(approve_old.is_err());
 
         // Concurrent set_main first-choice race on a separate user leaves exactly 1 main_session.
-        sqlx::query("INSERT INTO users(id,username,enc_private) VALUES('u2','bob','enc')")
-            .execute(&state.db)
-            .await
-            .unwrap();
+        crate::database::query(
+            "INSERT INTO users(id,username,enc_private) VALUES('u2','bob','enc')",
+        )
+        .execute(&state.db)
+        .await
+        .unwrap();
         let b1 = "bob-s1";
         let b2 = "bob-s2";
         for tok in [b1, b2] {
-            sqlx::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,'u2','2999-01-01T00:00:00Z',?,1)")
+            crate::database::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,'u2','2999-01-01T00:00:00Z',?,1)")
                 .bind(hash_token(tok))
                 .bind(now_iso())
                 .execute(&state.db)
@@ -1084,7 +1099,7 @@ mod tests {
             "exactly one concurrent first-choice set_main may win"
         );
         let remaining_bob: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM user_sessions WHERE user_id='u2'")
+            crate::database::query_scalar("SELECT COUNT(*) FROM user_sessions WHERE user_id='u2'")
                 .fetch_one(&state.db)
                 .await
                 .unwrap();

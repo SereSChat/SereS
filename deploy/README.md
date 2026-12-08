@@ -159,3 +159,33 @@ SMTP_PASSWORD=your-smtp-key
 MAIL_FROM="SereS <no-reply@seres-chat.com>"
 PUBLIC_URL=https://seres-chat.com
 ```
+
+# Server setup: MariaDB instead of SQLite (optional)
+
+By default SereS keeps everything in the SQLite file `data/users.db`. It can
+run on MariaDB in Docker instead. One script sets it up and moves the data:
+
+```sh
+cd SereS
+git pull
+sh deploy/setup-mariadb.sh
+```
+
+What it does:
+
+1. writes MariaDB passwords and `COMPOSE_PROFILES=mariadb` into `.env` (a copy
+   of the old `.env` is kept as `.env.before-mariadb-<date>`) and starts the
+   `mariadb` service (data in `./mariadb`, only reachable on this server);
+2. stops SereS and makes a consistent copy of `data/users.db` in `./backups`;
+3. copies every table into MariaDB (`seres-backend migrate-to-mariadb`) and
+   compares the row counts;
+4. sets `SERES_DATABASE_URL` in `.env` and starts SereS on MariaDB.
+
+`data/users.db` is never changed or deleted. If a step fails, SereS starts
+again on SQLite as before. Updating stays the same
+(`git pull && docker compose build && docker compose up -d`), and the backup
+service now saves `backups/seres-mariadb-<date>.sql.gz` with `mariadb-dump`.
+
+Back to SQLite: put a `#` in front of `SERES_DATABASE_URL` in `.env` and run
+`docker compose up -d`. SereS then uses `data/users.db` again, without what
+was written while it ran on MariaDB.

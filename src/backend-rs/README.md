@@ -18,6 +18,24 @@ The service listens on `127.0.0.1:2222` by default. Set `HOST` and `PORT` to cha
 `SERES_DATA_DIR` selects the directory containing `users.db` (default `src/backend`), and
 `SERES_PUBLIC_DIR` selects the static frontend (default `src/public`).
 
+## MariaDB / MySQL
+
+With `SERES_DATABASE_URL=mysql://user:password@host:3306/database` set, the
+backend uses MariaDB (10.6 or newer) instead of SQLite and creates its tables
+from `migrations/mariadb/`. All handlers use `src/database.rs`, which rewrites
+the few SQLite-only spellings (`INSERT OR IGNORE`, `ON CONFLICT ... DO UPDATE`,
+`COLLATE NOCASE`, two-argument `MAX`/`MIN`) for MariaDB, so queries are still
+written once, SQLite-style. `seres-backend migrate-to-mariadb [--from file]
+[--force]` copies a SQLite database into MariaDB (see
+`deploy/setup-mariadb.sh`).
+
+Run the tests against MariaDB too (each test gets its own database; the last
+test prepares every SQL string of the code on MariaDB):
+
+```sh
+SERES_TEST_MARIADB_URL=mysql://root:password@127.0.0.1:3306 cargo test
+```
+
 ## Existing installations
 
 The service opens the existing `users.db` in place and applies additive schema migrations. At

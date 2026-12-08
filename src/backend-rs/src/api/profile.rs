@@ -7,7 +7,6 @@ use axum::{
     routing::{get, post},
 };
 use serde_json::{Value, json};
-use sqlx::Row;
 use std::collections::HashMap;
 
 pub fn router() -> Router<AppState> {
@@ -80,7 +79,7 @@ async fn user_keys(
              )
          )"
     );
-    let mut users_query = sqlx::query(&sql);
+    let mut users_query = crate::database::query(&sql);
     for id in &ids {
         users_query = users_query.bind(id);
     }
@@ -106,7 +105,7 @@ async fn user_keys(
     let history_sql = format!(
         "SELECT user_id,pub_ecdh,pub_sign,replaced_at FROM user_key_history WHERE user_id IN ({history_marks}) ORDER BY replaced_at"
     );
-    let mut history_query = sqlx::query(&history_sql);
+    let mut history_query = crate::database::query(&history_sql);
     for id in &allowed_ids {
         history_query = history_query.bind(id);
     }
@@ -154,7 +153,7 @@ async fn set_display_name(
     } else {
         Some(normalized.as_str())
     };
-    match sqlx::query("UPDATE users SET display_name=? WHERE id=?")
+    match crate::database::query("UPDATE users SET display_name=? WHERE id=?")
         .bind(stored)
         .bind(user.try_get::<String, _>("id").unwrap_or_default())
         .execute(&state.db)
@@ -194,7 +193,7 @@ async fn set_status(
         );
     }
     let stored = (!normalized.is_empty()).then_some(normalized.as_str());
-    match sqlx::query("UPDATE users SET status_text=? WHERE id=?")
+    match crate::database::query("UPDATE users SET status_text=? WHERE id=?")
         .bind(stored)
         .bind(user.try_get::<String, _>("id").unwrap_or_default())
         .execute(&state.db)
@@ -217,7 +216,7 @@ async fn set_privacy(
     let Some(show) = body.get("show_last_seen").and_then(Value::as_bool) else {
         return error("Invalid 'show_last_seen'", StatusCode::BAD_REQUEST);
     };
-    match sqlx::query("UPDATE users SET show_last_seen=? WHERE id=?")
+    match crate::database::query("UPDATE users SET show_last_seen=? WHERE id=?")
         .bind(i64::from(show))
         .bind(user.try_get::<String, _>("id").unwrap_or_default())
         .execute(&state.db)
@@ -235,11 +234,11 @@ use axum::response::IntoResponse;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::database::Db as SqlitePool;
     use axum::{
         body::to_bytes,
         http::{HeaderValue, header},
     };
-    use sqlx::SqlitePool;
 
     struct Fixture(std::path::PathBuf);
     impl Fixture {
@@ -258,7 +257,7 @@ mod tests {
     async fn auth_headers(pool: &SqlitePool, user_id: &str) -> HeaderMap {
         let token = format!("tok-{user_id}");
         let hash = crate::api::auth::hash_token(&token);
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,?,'2999-01-01T00:00:00Z','now',1)",
         )
         .bind(hash)
@@ -278,15 +277,17 @@ mod tests {
     async fn user_keys_restricts_to_authorized_peers_and_rate_limits() {
         let (_fix, state) = Fixture::new().await;
         for id in ["alice", "bob", "carol", "dave", "eve", "mallory"] {
-            sqlx::query("INSERT INTO users(id,username,pub_ecdh,pub_sign) VALUES(?,?,?,?)")
-                .bind(id)
-                .bind(id)
-                .bind(format!("ecdh-{id}"))
-                .bind(format!("sign-{id}"))
-                .execute(&state.db)
-                .await
-                .unwrap();
-            sqlx::query("INSERT INTO user_key_history(user_id,pub_ecdh,pub_sign,replaced_at) VALUES(?,?,?,'2025-01-01T00:00:00Z')")
+            crate::database::query(
+                "INSERT INTO users(id,username,pub_ecdh,pub_sign) VALUES(?,?,?,?)",
+            )
+            .bind(id)
+            .bind(id)
+            .bind(format!("ecdh-{id}"))
+            .bind(format!("sign-{id}"))
+            .execute(&state.db)
+            .await
+            .unwrap();
+            crate::database::query("INSERT INTO user_key_history(user_id,pub_ecdh,pub_sign,replaced_at) VALUES(?,?,?,'2025-01-01T00:00:00Z')")
                 .bind(id)
                 .bind(format!("old-ecdh-{id}"))
                 .bind(format!("old-sign-{id}"))
@@ -295,44 +296,44 @@ mod tests {
                 .unwrap();
         }
         // Bob: friend
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO friendships(user_a,user_b,created_at) VALUES('alice','bob','now')",
         )
         .execute(&state.db)
         .await
         .unwrap();
         // Carol: shared active (non-hidden) group chat
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO chats(id,type,name,owner_id,created_at,last_activity) VALUES('g1','group','Team','alice','now','now')",
         )
         .execute(&state.db)
         .await
         .unwrap();
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO chat_members(chat_id,user_id,role,joined_at,hidden) VALUES('g1','alice','owner','now',0),('g1','carol','member','now',0)",
         )
         .execute(&state.db)
         .await
         .unwrap();
         // Dave: shared ONLY a hidden chat (alice hid it)
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO chats(id,type,dm_key,created_at,last_activity) VALUES('dm-hidden','dm','alice:dave','now','now')",
         )
         .execute(&state.db)
         .await
         .unwrap();
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO chat_members(chat_id,user_id,role,joined_at,hidden) VALUES('dm-hidden','alice','member','now',1),('dm-hidden','dave','member','now',0)",
         )
         .execute(&state.db)
         .await
         .unwrap();
         // Eve: shared active call
-        sqlx::query("INSERT INTO calls(id,chat_id,started_by,started_at) VALUES('c1','g-call','alice','now')")
+        crate::database::query("INSERT INTO calls(id,chat_id,started_by,started_at) VALUES('c1','g-call','alice','now')")
             .execute(&state.db)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO call_participants(call_id,user_id,state,updated_at,seen_at) VALUES('c1','alice','joined','now','now'),('c1','eve','ringing','now','now')")
+        crate::database::query("INSERT INTO call_participants(call_id,user_id,state,updated_at,seen_at) VALUES('c1','alice','joined','now','now'),('c1','eve','ringing','now','now')")
             .execute(&state.db)
             .await
             .unwrap();

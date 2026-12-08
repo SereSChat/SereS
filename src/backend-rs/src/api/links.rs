@@ -18,7 +18,6 @@ use axum::{
 use base64::Engine;
 use regex::Regex;
 use serde_json::json;
-use sqlx::Row;
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
@@ -484,13 +483,13 @@ mod tests {
     async fn link_preview_rejects_non_80_443_ports() {
         let dir = std::env::temp_dir().join(format!("seres-links-{}", uuid::Uuid::new_v4()));
         let pool = crate::db::connect(&dir.join("users.db")).await.unwrap();
-        sqlx::query("INSERT INTO users(id,username) VALUES('u1','alice')")
+        crate::database::query("INSERT INTO users(id,username) VALUES('u1','alice')")
             .execute(&pool)
             .await
             .unwrap();
         let token = "tok-links-1";
         let hash = crate::api::auth::hash_token(token);
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,'u1','2999-01-01T00:00:00Z','now',1)",
         )
         .bind(hash)
