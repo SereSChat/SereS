@@ -60,7 +60,18 @@ jobs:
         shell: pwsh
         run: |
           $version = (Select-String -Path desktop/native/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-          & "C:\Program Files (x86)\NSIS\makensis.exe" "/DVERSION=$version" desktop/native/installer/seres.nsi
+          $makensis = (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source
+          if (-not $makensis) {
+            foreach ($p in @("${env:ProgramFiles(x86)}\NSIS\makensis.exe", "$env:ProgramFiles\NSIS\makensis.exe")) {
+              if (Test-Path $p) { $makensis = $p; break }
+            }
+          }
+          if (-not $makensis) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          }
+          & $makensis "/DVERSION=$version" desktop/native/installer/seres.nsi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-FileHash desktop/native/target/release/SereS-Native-Setup-*.exe -Algorithm SHA256 | Format-List
 
