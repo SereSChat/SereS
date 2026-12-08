@@ -25,7 +25,7 @@ serde_json = "1"
 serde_cbor_2 = "0.13"
 sha2 = "0.11"
 sha1 = "0.11"
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "sqlite", "chrono", "uuid", "json", "macros"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "sqlite", "mysql", "chrono", "uuid", "json", "macros"] }
 subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }

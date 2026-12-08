@@ -1,5 +1,5 @@
+use crate::database::Db as SqlitePool;
 use sha2::{Digest, Sha256};
-use sqlx::SqlitePool;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, OnceLock},
@@ -43,9 +43,9 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(db: SqlitePool) -> Self {
+    pub fn new(db: impl Into<SqlitePool>) -> Self {
         Self {
-            db,
+            db: db.into(),
             limiter: Arc::new(Mutex::new(HashMap::new())),
             typing: Arc::new(Mutex::new(HashMap::new())),
         }

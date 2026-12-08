@@ -1,4 +1,5 @@
 use super::{ApiError, ApiResult, error, json_ok};
+use crate::database::{Db as SqlitePool, Row as SqliteRow};
 use crate::{api::auth, state::AppState};
 use axum::{
     Json, Router,
@@ -13,7 +14,6 @@ use hmac::{Hmac, KeyInit, Mac};
 use rand::RngCore;
 use serde_json::{Value, json};
 use sha1::Sha1;
-use sqlx::{Row, SqlitePool, sqlite::SqliteRow};
 use std::net::SocketAddr;
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
@@ -68,7 +68,7 @@ async fn recovery_status(
         Err(e) => return axum::response::IntoResponse::into_response(e),
     };
     let id: String = user.try_get("id").unwrap_or_default();
-    match sqlx::query("SELECT COUNT(*) total,COALESCE(SUM(used_at IS NULL),0) unused,MAX(created_at) created_at FROM recovery_codes WHERE user_id=?").bind(id).fetch_one(&state.db).await{Ok(row)=>json_ok(json!({"total":row.try_get::<i64,_>("total").unwrap_or(0),"unused":row.try_get::<i64,_>("unused").unwrap_or(0),"created_at":row.try_get::<Option<String>,_>("created_at").ok().flatten()})).into_response(),Err(_)=>db_error()}
+    match crate::database::query("SELECT COUNT(*) total,COALESCE(SUM(used_at IS NULL),0) unused,MAX(created_at) created_at FROM recovery_codes WHERE user_id=?").bind(id).fetch_one(&state.db).await{Ok(row)=>json_ok(json!({"total":row.try_get::<i64,_>("total").unwrap_or(0),"unused":row.try_get::<i64,_>("unused").unwrap_or(0),"created_at":row.try_get::<Option<String>,_>("created_at").ok().flatten()})).into_response(),Err(_)=>db_error()}
 }
 
 /// One backup code as sent by the browser: (slot, kdf_salt, auth_hash, enc_private).
@@ -163,11 +163,11 @@ async fn replace_recovery_codes(
         }
     }
     let created = now();
-    let mut tx = match state.db.begin_with("BEGIN IMMEDIATE").await {
+    let mut tx = match state.db.begin_write().await {
         Ok(v) => v,
         Err(_) => return db_error(),
     };
-    if sqlx::query("DELETE FROM recovery_codes WHERE user_id=?")
+    if crate::database::query("DELETE FROM recovery_codes WHERE user_id=?")
         .bind(&user_id)
         .execute(&mut *tx)
         .await
@@ -176,7 +176,7 @@ async fn replace_recovery_codes(
         return db_error();
     }
     for (slot, salt, hashed, enc) in hashed_codes {
-        if sqlx::query("INSERT INTO recovery_codes(user_id,slot,kdf_salt,auth_hash,enc_private,created_at) VALUES(?,?,?,?,?,?)").bind(&user_id).bind(slot).bind(salt).bind(hashed).bind(enc).bind(&created).execute(&mut *tx).await.is_err(){return db_error()}
+        if crate::database::query("INSERT INTO recovery_codes(user_id,slot,kdf_salt,auth_hash,enc_private,created_at) VALUES(?,?,?,?,?,?)").bind(&user_id).bind(slot).bind(salt).bind(hashed).bind(enc).bind(&created).execute(&mut *tx).await.is_err(){return db_error()}
     }
     if tx.commit().await.is_err() {
         return db_error();
@@ -208,16 +208,21 @@ async fn find_recovery(
         "username"
     };
     let query = format!("SELECT * FROM users WHERE {col}=? COLLATE NOCASE");
-    let Some(user) = sqlx::query(&query).bind(name).fetch_optional(pool).await? else {
+    let Some(user) = crate::database::query(&query)
+        .bind(name)
+        .fetch_optional(pool)
+        .await?
+    else {
         return Ok(None);
     };
     let user_id: String = user.try_get("id").unwrap_or_default();
-    let code =
-        sqlx::query("SELECT * FROM recovery_codes WHERE user_id=? AND slot=? AND used_at IS NULL")
-            .bind(user_id)
-            .bind(slot)
-            .fetch_optional(pool)
-            .await?;
+    let code = crate::database::query(
+        "SELECT * FROM recovery_codes WHERE user_id=? AND slot=? AND used_at IS NULL",
+    )
+    .bind(user_id)
+    .bind(slot)
+    .fetch_optional(pool)
+    .await?;
     Ok(code.map(|code| (user, code)))
 }
 fn validate_recovery_nameomail(body: &Value) -> Option<axum::response::Response> {
@@ -360,11 +365,11 @@ async fn recovery_reset(
         Ok(v) => v,
         Err(e) => return axum::response::IntoResponse::into_response(e),
     };
-    let mut tx = match state.db.begin_with("BEGIN IMMEDIATE").await {
+    let mut tx = match state.db.begin_write().await {
         Ok(v) => v,
         Err(_) => return db_error(),
     };
-    let used = sqlx::query(
+    let used = crate::database::query(
         "UPDATE recovery_codes SET used_at=? WHERE user_id=? AND slot=? AND used_at IS NULL",
     )
     .bind(now())
@@ -377,31 +382,33 @@ async fn recovery_reset(
         Ok(_) => return error("Username or backup code is wrong", StatusCode::BAD_REQUEST),
         Err(_) => return db_error(),
     }
-    if sqlx::query("UPDATE users SET passwd=?,kdf_salt=?,kdf_iterations=?,enc_private=? WHERE id=?")
-        .bind(hashed)
-        .bind(salt)
-        .bind(iterations)
-        .bind(enc)
-        .bind(&user_id)
-        .execute(&mut *tx)
-        .await
-        .is_err()
-        || sqlx::query("DELETE FROM user_sessions WHERE user_id=?")
+    if crate::database::query(
+        "UPDATE users SET passwd=?,kdf_salt=?,kdf_iterations=?,enc_private=? WHERE id=?",
+    )
+    .bind(hashed)
+    .bind(salt)
+    .bind(iterations)
+    .bind(enc)
+    .bind(&user_id)
+    .execute(&mut *tx)
+    .await
+    .is_err()
+        || crate::database::query("DELETE FROM user_sessions WHERE user_id=?")
             .bind(&user_id)
             .execute(&mut *tx)
             .await
             .is_err()
-        || sqlx::query("DELETE FROM device_links WHERE user_id=?")
+        || crate::database::query("DELETE FROM device_links WHERE user_id=?")
             .bind(&user_id)
             .execute(&mut *tx)
             .await
             .is_err()
-        || sqlx::query("DELETE FROM password_resets WHERE user_id=?")
+        || crate::database::query("DELETE FROM password_resets WHERE user_id=?")
             .bind(&user_id)
             .execute(&mut *tx)
             .await
             .is_err()
-        || sqlx::query("DELETE FROM twofa_challenges WHERE user_id=?")
+        || crate::database::query("DELETE FROM twofa_challenges WHERE user_id=?")
             .bind(&user_id)
             .execute(&mut *tx)
             .await
@@ -422,7 +429,7 @@ async fn twofa_status(
         Err(e) => return axum::response::IntoResponse::into_response(e),
     };
     let id: String = user.try_get("id").unwrap_or_default();
-    let rows = sqlx::query(
+    let rows = crate::database::query(
         "SELECT id,name,created_at,last_used_at FROM passkeys WHERE user_id=? ORDER BY created_at",
     )
     .bind(&id)
@@ -474,17 +481,19 @@ async fn totp_setup(
     let secret = BASE32_NOPAD.encode(&bytes);
     let token_hash = auth::hash_token(&format!("totp-setup:{user_id}"));
     let expires = auth::iso_after(600);
-    let mut tx = match state.db.begin_with("BEGIN IMMEDIATE").await {
+    let mut tx = match state.db.begin_write().await {
         Ok(v) => v,
         Err(_) => return db_error(),
     };
     if let Some(step) = verified_step {
-        match sqlx::query("UPDATE users SET totp_last_step=? WHERE id=? AND totp_last_step<?")
-            .bind(step)
-            .bind(&user_id)
-            .bind(step)
-            .execute(&mut *tx)
-            .await
+        match crate::database::query(
+            "UPDATE users SET totp_last_step=? WHERE id=? AND totp_last_step<?",
+        )
+        .bind(step)
+        .bind(&user_id)
+        .bind(step)
+        .execute(&mut *tx)
+        .await
         {
             Ok(r) if r.rows_affected() == 1 => {}
             Ok(_) => {
@@ -494,12 +503,12 @@ async fn totp_setup(
             Err(_) => return db_error(),
         }
     }
-    if sqlx::query("DELETE FROM twofa_challenges WHERE user_id=? AND purpose='totp_setup'")
+    if crate::database::query("DELETE FROM twofa_challenges WHERE user_id=? AND purpose='totp_setup'")
         .bind(&user_id)
         .execute(&mut *tx)
         .await
         .is_err()
-        || sqlx::query("INSERT INTO twofa_challenges(token_hash,user_id,purpose,challenge,attempts,expires_at) VALUES(?,?,'totp_setup',?,0,?)")
+        || crate::database::query("INSERT INTO twofa_challenges(token_hash,user_id,purpose,challenge,attempts,expires_at) VALUES(?,?,'totp_setup',?,0,?)")
             .bind(&token_hash)
             .bind(&user_id)
             .bind(&secret)
@@ -511,17 +520,19 @@ async fn totp_setup(
         return db_error();
     }
     let updated = if existing_secret.is_none() {
-        sqlx::query("UPDATE users SET totp_pending=? WHERE id=? AND totp_secret IS NULL")
+        crate::database::query("UPDATE users SET totp_pending=? WHERE id=? AND totp_secret IS NULL")
             .bind(&secret)
             .bind(&user_id)
             .execute(&mut *tx)
             .await
     } else {
-        sqlx::query("UPDATE users SET totp_pending=? WHERE id=? AND totp_secret IS NOT NULL")
-            .bind(&secret)
-            .bind(&user_id)
-            .execute(&mut *tx)
-            .await
+        crate::database::query(
+            "UPDATE users SET totp_pending=? WHERE id=? AND totp_secret IS NOT NULL",
+        )
+        .bind(&secret)
+        .bind(&user_id)
+        .execute(&mut *tx)
+        .await
     };
     match updated {
         Ok(r) if r.rows_affected() == 1 => {}
@@ -557,7 +568,7 @@ async fn totp_enable(
         );
     }
     let current = now();
-    let challenge = match sqlx::query(
+    let challenge = match crate::database::query(
         "SELECT challenge FROM twofa_challenges WHERE user_id=? AND purpose='totp_setup' AND expires_at>?",
     )
     .bind(&id)
@@ -592,11 +603,11 @@ async fn totp_enable(
             StatusCode::BAD_REQUEST,
         );
     };
-    let mut tx = match state.db.begin_with("BEGIN IMMEDIATE").await {
+    let mut tx = match state.db.begin_write().await {
         Ok(v) => v,
         Err(_) => return db_error(),
     };
-    let deleted = match sqlx::query(
+    let deleted = match crate::database::query(
         "DELETE FROM twofa_challenges WHERE user_id=? AND purpose='totp_setup' AND expires_at>?",
     )
     .bind(&id)
@@ -614,7 +625,7 @@ async fn totp_enable(
             StatusCode::BAD_REQUEST,
         );
     }
-    let updated = match sqlx::query(
+    let updated = match crate::database::query(
         "UPDATE users SET totp_secret=totp_pending,totp_pending=NULL,totp_last_step=? WHERE id=? AND totp_pending=?",
     )
     .bind(step)
@@ -648,22 +659,24 @@ async fn totp_disable(
         return resp;
     }
     let user_id: String = user.try_get("id").unwrap_or_default();
-    let mut tx = match state.db.begin_with("BEGIN IMMEDIATE").await {
+    let mut tx = match state.db.begin_write().await {
         Ok(v) => v,
         Err(_) => return db_error(),
     };
-    if sqlx::query(
+    if crate::database::query(
         "UPDATE users SET totp_secret=NULL,totp_pending=NULL,totp_last_step=0 WHERE id=?",
     )
     .bind(&user_id)
     .execute(&mut *tx)
     .await
     .is_err()
-        || sqlx::query("DELETE FROM twofa_challenges WHERE user_id=? AND purpose='totp_setup'")
-            .bind(&user_id)
-            .execute(&mut *tx)
-            .await
-            .is_err()
+        || crate::database::query(
+            "DELETE FROM twofa_challenges WHERE user_id=? AND purpose='totp_setup'",
+        )
+        .bind(&user_id)
+        .execute(&mut *tx)
+        .await
+        .is_err()
         || tx.commit().await.is_err()
     {
         return db_error();
@@ -696,12 +709,14 @@ async fn require_main_or_twofa(
     if let Some(secret) = secret.as_deref()
         && let Some(step) = verify_totp(secret, code, last_step)
     {
-        match sqlx::query("UPDATE users SET totp_last_step=? WHERE id=? AND totp_last_step<?")
-            .bind(step)
-            .bind(&user_id)
-            .bind(step)
-            .execute(&state.db)
-            .await
+        match crate::database::query(
+            "UPDATE users SET totp_last_step=? WHERE id=? AND totp_last_step<?",
+        )
+        .bind(step)
+        .bind(&user_id)
+        .bind(step)
+        .execute(&state.db)
+        .await
         {
             Ok(r) if r.rows_affected() == 1 => return Ok(()),
             Ok(_) => {
@@ -790,7 +805,7 @@ async fn passkey_register_options(
         Err(e) => return axum::response::IntoResponse::into_response(e),
     };
     let user_id: String = user.try_get("id").unwrap_or_default();
-    let rows = match sqlx::query(
+    let rows = match crate::database::query(
         "SELECT id,public_key,sign_count FROM passkeys WHERE user_id=? ORDER BY created_at",
     )
     .bind(&user_id)
@@ -947,11 +962,11 @@ async fn passkey_register(
         })
         .unwrap_or_default();
     let transports = serde_json::to_string(&transports).unwrap_or_else(|_| "[]".into());
-    let mut tx = match state.db.begin_with("BEGIN IMMEDIATE").await {
+    let mut tx = match state.db.begin_write().await {
         Ok(v) => v,
         Err(_) => return db_error(),
     };
-    let deleted = match sqlx::query(
+    let deleted = match crate::database::query(
         "DELETE FROM twofa_challenges WHERE token_hash=? AND user_id=? AND purpose='register' AND expires_at>?",
     )
     .bind(auth::hash_token(token))
@@ -970,19 +985,20 @@ async fn passkey_register(
             StatusCode::BAD_REQUEST,
         );
     }
-    let count: i64 = match sqlx::query_scalar("SELECT COUNT(*) FROM passkeys WHERE user_id=?")
-        .bind(&user_id)
-        .fetch_one(&mut *tx)
-        .await
-    {
-        Ok(c) => c,
-        Err(_) => return db_error(),
-    };
+    let count: i64 =
+        match crate::database::query_scalar("SELECT COUNT(*) FROM passkeys WHERE user_id=?")
+            .bind(&user_id)
+            .fetch_one(&mut *tx)
+            .await
+        {
+            Ok(c) => c,
+            Err(_) => return db_error(),
+        };
     if count >= 10 {
         let _ = tx.rollback().await;
         return error("You can add at most 10 passkeys", StatusCode::BAD_REQUEST);
     }
-    let result=sqlx::query("INSERT INTO passkeys(id,user_id,public_key,sign_count,transports,name,created_at) VALUES(?,?,?,?,?,?,?)").bind(id).bind(user_id).bind(public_key).bind(sign_count).bind(transports).bind(name).bind(now()).execute(&mut *tx).await;
+    let result=crate::database::query("INSERT INTO passkeys(id,user_id,public_key,sign_count,transports,name,created_at) VALUES(?,?,?,?,?,?,?)").bind(id).bind(user_id).bind(public_key).bind(sign_count).bind(transports).bind(name).bind(now()).execute(&mut *tx).await;
     match result {
         Ok(_) => {}
         Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
@@ -1020,7 +1036,7 @@ async fn passkey_delete(
                 .unwrap_or_else(|| v.to_string())
         })
         .unwrap_or_default();
-    match sqlx::query("DELETE FROM passkeys WHERE id=? AND user_id=?")
+    match crate::database::query("DELETE FROM passkeys WHERE id=? AND user_id=?")
         .bind(id)
         .bind(user_id)
         .execute(&state.db)
@@ -1089,7 +1105,7 @@ async fn login_passkey_options(
             Err(_) => return db_error(),
         }
     };
-    if sqlx::query("UPDATE twofa_challenges SET challenge=? WHERE token_hash=?")
+    if crate::database::query("UPDATE twofa_challenges SET challenge=? WHERE token_hash=?")
         .bind(state_json)
         .bind(auth::hash_token(token))
         .execute(&state.db)
@@ -1139,7 +1155,7 @@ async fn login_second_factor(
             StatusCode::TOO_MANY_REQUESTS,
         );
     }
-    let user = match sqlx::query("SELECT * FROM users WHERE id=?")
+    let user = match crate::database::query("SELECT * FROM users WHERE id=?")
         .bind(&user_id)
         .fetch_optional(&state.db)
         .await
@@ -1180,7 +1196,7 @@ async fn login_second_factor(
             if !slot_valid(&slot) || candidate.is_empty() {
                 false
             } else {
-                match sqlx::query("SELECT auth_hash FROM recovery_codes WHERE user_id=? AND slot=? AND used_at IS NULL").bind(&user_id).bind(&slot).fetch_optional(&state.db).await{Ok(Some(row))=>{let stored=row.try_get::<String,_>("auth_hash").ok();if verify_hash(stored.as_deref(),candidate){recovery_slot=Some(slot);true}else{false}},_=>{let _=auth::verify_password(None,candidate);false}}
+                match crate::database::query("SELECT auth_hash FROM recovery_codes WHERE user_id=? AND slot=? AND used_at IS NULL").bind(&user_id).bind(&slot).fetch_optional(&state.db).await{Ok(Some(row))=>{let stored=row.try_get::<String,_>("auth_hash").ok();if verify_hash(stored.as_deref(),candidate){recovery_slot=Some(slot);true}else{false}},_=>{let _=auth::verify_password(None,candidate);false}}
             }
         }
         "passkey" => {
@@ -1243,17 +1259,19 @@ async fn login_second_factor(
     let pending_upgrade = serde_json::from_str::<Value>(&challenge_raw)
         .ok()
         .and_then(|v| v.get("upgrade").cloned());
-    let mut tx = match state.db.begin_with("BEGIN IMMEDIATE").await {
+    let mut tx = match state.db.begin_write().await {
         Ok(v) => v,
         Err(_) => return db_error(),
     };
     if let Some(step) = totp_step {
-        match sqlx::query("UPDATE users SET totp_last_step=? WHERE id=? AND totp_last_step<?")
-            .bind(step)
-            .bind(&user_id)
-            .bind(step)
-            .execute(&mut *tx)
-            .await
+        match crate::database::query(
+            "UPDATE users SET totp_last_step=? WHERE id=? AND totp_last_step<?",
+        )
+        .bind(step)
+        .bind(&user_id)
+        .bind(step)
+        .execute(&mut *tx)
+        .await
         {
             Ok(v) if v.rows_affected() == 1 => {}
             _ => {
@@ -1263,7 +1281,7 @@ async fn login_second_factor(
         }
     }
     if let Some(slot) = recovery_slot {
-        match sqlx::query(
+        match crate::database::query(
             "UPDATE recovery_codes SET used_at=? WHERE user_id=? AND slot=? AND used_at IS NULL",
         )
         .bind(now())
@@ -1280,7 +1298,7 @@ async fn login_second_factor(
         }
     }
     if let Some((id, serialized, count)) = passkey_update {
-        match sqlx::query(
+        match crate::database::query(
             "UPDATE passkeys SET public_key=?,sign_count=?,last_used_at=? WHERE id=? AND user_id=?",
         )
         .bind(serialized)
@@ -1312,7 +1330,7 @@ async fn login_second_factor(
                 StatusCode::UNAUTHORIZED,
             );
         };
-        match sqlx::query(
+        match crate::database::query(
             "UPDATE users SET passwd=?,auth_version=1,pub_ecdh=?,pub_sign=?,enc_private=? WHERE id=? AND auth_version=0",
         )
         .bind(passwd)
@@ -1334,7 +1352,7 @@ async fn login_second_factor(
             Err(_) => return db_error(),
         }
     }
-    let deleted = sqlx::query("DELETE FROM twofa_challenges WHERE token_hash=?")
+    let deleted = crate::database::query("DELETE FROM twofa_challenges WHERE token_hash=?")
         .bind(auth::hash_token(token))
         .execute(&mut *tx)
         .await;
@@ -1357,15 +1375,33 @@ async fn login_second_factor(
 
 async fn invalid_second_factor(state: &AppState, pending: &SqliteRow) -> axum::response::Response {
     let hash: String = pending.try_get("token_hash").unwrap_or_default();
-    let updated = sqlx::query_scalar::<_, i64>(
-        "UPDATE twofa_challenges SET attempts = attempts + 1 WHERE token_hash=? RETURNING attempts",
-    )
-    .bind(&hash)
-    .fetch_optional(&state.db)
+    // Count up and read the new count in one write transaction (MariaDB has
+    // no UPDATE ... RETURNING).
+    let updated: Result<Option<i64>, sqlx::Error> = async {
+        let mut tx = state.db.begin_write().await?;
+        let done = crate::database::query(
+            "UPDATE twofa_challenges SET attempts = attempts + 1 WHERE token_hash=?",
+        )
+        .bind(&hash)
+        .execute(&mut tx)
+        .await?;
+        let attempts = if done.rows_affected() == 0 {
+            None
+        } else {
+            crate::database::query_scalar::<i64>(
+                "SELECT attempts FROM twofa_challenges WHERE token_hash=?",
+            )
+            .bind(&hash)
+            .fetch_optional(&mut tx)
+            .await?
+        };
+        tx.commit().await?;
+        Ok(attempts)
+    }
     .await;
     match updated {
         Ok(Some(attempts)) if attempts >= MAX_2FA_ATTEMPTS => {
-            let _ = sqlx::query("DELETE FROM twofa_challenges WHERE token_hash=?")
+            let _ = crate::database::query("DELETE FROM twofa_challenges WHERE token_hash=?")
                 .bind(&hash)
                 .execute(&state.db)
                 .await;
@@ -1384,7 +1420,7 @@ async fn invalid_second_factor(state: &AppState, pending: &SqliteRow) -> axum::r
 }
 
 async fn load_passkeys(pool: &SqlitePool, user: &str) -> Result<Vec<Passkey>, sqlx::Error> {
-    let rows = sqlx::query(
+    let rows = crate::database::query(
         "SELECT id,public_key,sign_count FROM passkeys WHERE user_id=? ORDER BY created_at",
     )
     .bind(user)
@@ -1435,8 +1471,8 @@ async fn new_challenge(
     let expires = (chrono::Utc::now() + chrono::Duration::minutes(5))
         .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string();
-    sqlx::query("INSERT INTO twofa_challenges(token_hash,user_id,purpose,challenge,attempts,expires_at) VALUES(?,?,?,?,0,?)").bind(auth::hash_token(&token)).bind(user).bind(purpose).bind(challenge_state).bind(expires).execute(pool).await?;
-    sqlx::query("DELETE FROM twofa_challenges WHERE expires_at<?")
+    crate::database::query("INSERT INTO twofa_challenges(token_hash,user_id,purpose,challenge,attempts,expires_at) VALUES(?,?,?,?,0,?)").bind(auth::hash_token(&token)).bind(user).bind(purpose).bind(challenge_state).bind(expires).execute(pool).await?;
+    crate::database::query("DELETE FROM twofa_challenges WHERE expires_at<?")
         .bind(now())
         .execute(pool)
         .await?;
@@ -1450,12 +1486,14 @@ async fn find_challenge(
     if token.is_empty() || token.len() > 100 {
         return Ok(None);
     }
-    sqlx::query("SELECT * FROM twofa_challenges WHERE token_hash=? AND purpose=? AND expires_at>?")
-        .bind(auth::hash_token(token))
-        .bind(purpose)
-        .bind(now())
-        .fetch_optional(pool)
-        .await
+    crate::database::query(
+        "SELECT * FROM twofa_challenges WHERE token_hash=? AND purpose=? AND expires_at>?",
+    )
+    .bind(auth::hash_token(token))
+    .bind(purpose)
+    .bind(now())
+    .fetch_optional(pool)
+    .await
 }
 
 fn webauthn_for(headers: &HeaderMap) -> ApiResult<Webauthn> {
@@ -1701,17 +1739,19 @@ mod tests {
     async fn invalid_second_factor_increments_atomically_and_locks_out_at_limit() {
         let (state, path) = test_state().await;
         let user_id = Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO users(id,email,username,passwd,auth_version) VALUES(?,?,?,?,1)")
-            .bind(&user_id)
-            .bind("dave@example.com")
-            .bind("dave")
-            .bind("hash")
-            .execute(&state.db)
-            .await
-            .unwrap();
+        crate::database::query(
+            "INSERT INTO users(id,email,username,passwd,auth_version) VALUES(?,?,?,?,1)",
+        )
+        .bind(&user_id)
+        .bind("dave@example.com")
+        .bind("dave")
+        .bind("hash")
+        .execute(&state.db)
+        .await
+        .unwrap();
         let token = "twofa-token-1";
         let token_hash = auth::hash_token(token);
-        sqlx::query("INSERT INTO twofa_challenges(token_hash,user_id,purpose,challenge,attempts,expires_at) VALUES(?,?,'login','c',0,?)")
+        crate::database::query("INSERT INTO twofa_challenges(token_hash,user_id,purpose,challenge,attempts,expires_at) VALUES(?,?,'login','c',0,?)")
             .bind(&token_hash)
             .bind(&user_id)
             .bind("2099-01-01T00:00:00Z")
@@ -1728,11 +1768,12 @@ mod tests {
             let st = state.clone();
             let th = token_hash.clone();
             set.spawn(async move {
-                let row = sqlx::query("SELECT * FROM twofa_challenges WHERE token_hash=?")
-                    .bind(&th)
-                    .fetch_optional(&st.db)
-                    .await
-                    .unwrap();
+                let row =
+                    crate::database::query("SELECT * FROM twofa_challenges WHERE token_hash=?")
+                        .bind(&th)
+                        .fetch_optional(&st.db)
+                        .await
+                        .unwrap();
                 match row {
                     Some(r) => invalid_second_factor(&st, &r).await.status(),
                     None => StatusCode::UNAUTHORIZED,
@@ -1758,12 +1799,13 @@ mod tests {
             2
         );
         assert!(row.try_get::<String, _>("token_hash").is_ok());
-        let remaining: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM twofa_challenges WHERE token_hash=?")
-                .bind(&token_hash)
-                .fetch_one(&state.db)
-                .await
-                .unwrap();
+        let remaining: i64 = crate::database::query_scalar(
+            "SELECT COUNT(*) FROM twofa_challenges WHERE token_hash=?",
+        )
+        .bind(&token_hash)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
         assert_eq!(remaining, 0);
 
         state.db.close().await;
@@ -1775,7 +1817,7 @@ mod tests {
         let (state, path) = test_state().await;
         let user_id = Uuid::new_v4().to_string();
         let secret = "JBSWY3DPEHPK3PXP";
-        sqlx::query("INSERT INTO users(id,email,username,passwd,auth_version,totp_secret,totp_last_step) VALUES(?,?,?,?,1,?,0)")
+        crate::database::query("INSERT INTO users(id,email,username,passwd,auth_version,totp_secret,totp_last_step) VALUES(?,?,?,?,1,?,0)")
             .bind(&user_id)
             .bind("erin@example.com")
             .bind("erin")
@@ -1786,7 +1828,7 @@ mod tests {
             .unwrap();
 
         let token = "twofa-token-single";
-        sqlx::query("INSERT INTO twofa_challenges(token_hash,user_id,purpose,challenge,attempts,expires_at) VALUES(?,?,'login','c',0,?)")
+        crate::database::query("INSERT INTO twofa_challenges(token_hash,user_id,purpose,challenge,attempts,expires_at) VALUES(?,?,'login','c',0,?)")
             .bind(auth::hash_token(token))
             .bind(&user_id)
             .bind("2099-01-01T00:00:00Z")
@@ -1816,7 +1858,7 @@ mod tests {
         // Recovery reset clears pending password_resets and twofa_challenges.
         let code_auth = STANDARD.encode([4u8; 32]);
         let code_hash = auth::hash_password(&code_auth).unwrap();
-        sqlx::query("INSERT INTO recovery_codes(user_id,slot,kdf_salt,auth_hash,enc_private,created_at) VALUES(?,?,?,?,?,?)")
+        crate::database::query("INSERT INTO recovery_codes(user_id,slot,kdf_salt,auth_hash,enc_private,created_at) VALUES(?,?,?,?,?,?)")
             .bind(&user_id)
             .bind("ABCD")
             .bind(STANDARD.encode([5u8; 16]))
@@ -1826,7 +1868,7 @@ mod tests {
             .execute(&state.db)
             .await
             .unwrap();
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO password_resets(token_hash,user_id,created_at,expires_at) VALUES(?,?,?,?)",
         )
         .bind("pending-reset")
@@ -1836,7 +1878,7 @@ mod tests {
         .execute(&state.db)
         .await
         .unwrap();
-        sqlx::query("INSERT INTO twofa_challenges(token_hash,user_id,purpose,challenge,attempts,expires_at) VALUES(?,?,'login','c',0,?)")
+        crate::database::query("INSERT INTO twofa_challenges(token_hash,user_id,purpose,challenge,attempts,expires_at) VALUES(?,?,'login','c',0,?)")
             .bind("pending-2fa")
             .bind(&user_id)
             .bind("2099-01-01T00:00:00Z")
@@ -1878,13 +1920,13 @@ mod tests {
         .await;
         assert_eq!(good_reset.status(), StatusCode::OK);
         let resets: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM password_resets WHERE user_id=?")
+            crate::database::query_scalar("SELECT COUNT(*) FROM password_resets WHERE user_id=?")
                 .bind(&user_id)
                 .fetch_one(&state.db)
                 .await
                 .unwrap();
         let challenges: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM twofa_challenges WHERE user_id=?")
+            crate::database::query_scalar("SELECT COUNT(*) FROM twofa_challenges WHERE user_id=?")
                 .bind(&user_id)
                 .fetch_one(&state.db)
                 .await
@@ -2034,16 +2076,18 @@ mod tests {
         let user_id = Uuid::new_v4().to_string();
         let auth_hash = STANDARD.encode([1u8; 32]);
         let pw_hash = auth::hash_password(&auth_hash).unwrap();
-        sqlx::query("INSERT INTO users(id,email,username,passwd,auth_version) VALUES(?,?,?,?,1)")
-            .bind(&user_id)
-            .bind("pkopt@example.com")
-            .bind("pkopt")
-            .bind(pw_hash)
-            .execute(&state.db)
-            .await
-            .unwrap();
+        crate::database::query(
+            "INSERT INTO users(id,email,username,passwd,auth_version) VALUES(?,?,?,?,1)",
+        )
+        .bind(&user_id)
+        .bind("pkopt@example.com")
+        .bind("pkopt")
+        .bind(pw_hash)
+        .execute(&state.db)
+        .await
+        .unwrap();
         let sess = "sess-pkopt";
-        sqlx::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,?,'2099-01-01T00:00:00Z',?,1)")
+        crate::database::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,?,'2099-01-01T00:00:00Z',?,1)")
             .bind(auth::hash_token(sess))
             .bind(&user_id)
             .bind(now())
@@ -2054,7 +2098,7 @@ mod tests {
         let signing_key = p256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
         let legacy_id = URL_SAFE_NO_PAD.encode(b"legacy-cred-id-123456");
         let legacy_cose = URL_SAFE_NO_PAD.encode(cose_es256_key(&signing_key));
-        sqlx::query("INSERT INTO passkeys(id,user_id,public_key,sign_count,name,created_at) VALUES(?,?,?,1,'Legacy',?)")
+        crate::database::query("INSERT INTO passkeys(id,user_id,public_key,sign_count,name,created_at) VALUES(?,?,?,1,'Legacy',?)")
             .bind(&legacy_id)
             .bind(&user_id)
             .bind(&legacy_cose)
@@ -2090,7 +2134,7 @@ mod tests {
         );
 
         let login_tok = "login-2fa-tok";
-        sqlx::query("INSERT INTO twofa_challenges(token_hash,user_id,purpose,challenge,attempts,expires_at) VALUES(?,?,'login','c',0,'2099-01-01T00:00:00Z')")
+        crate::database::query("INSERT INTO twofa_challenges(token_hash,user_id,purpose,challenge,attempts,expires_at) VALUES(?,?,'login','c',0,'2099-01-01T00:00:00Z')")
             .bind(auth::hash_token(login_tok))
             .bind(&user_id)
             .execute(&state.db)
@@ -2155,16 +2199,18 @@ mod tests {
         let user_id = Uuid::new_v4().to_string();
         let auth_hash = STANDARD.encode([2u8; 32]);
         let pw_hash = auth::hash_password(&auth_hash).unwrap();
-        sqlx::query("INSERT INTO users(id,email,username,passwd,auth_version) VALUES(?,?,?,?,1)")
-            .bind(&user_id)
-            .bind("pkreg@example.com")
-            .bind("pkreg")
-            .bind(pw_hash)
-            .execute(&state.db)
-            .await
-            .unwrap();
+        crate::database::query(
+            "INSERT INTO users(id,email,username,passwd,auth_version) VALUES(?,?,?,?,1)",
+        )
+        .bind(&user_id)
+        .bind("pkreg@example.com")
+        .bind("pkreg")
+        .bind(pw_hash)
+        .execute(&state.db)
+        .await
+        .unwrap();
         let sess = "sess-pkreg";
-        sqlx::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,?,'2099-01-01T00:00:00Z',?,1)")
+        crate::database::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,?,'2099-01-01T00:00:00Z',?,1)")
             .bind(auth::hash_token(sess))
             .bind(&user_id)
             .bind(now())
@@ -2209,7 +2255,7 @@ mod tests {
         .await;
         assert_eq!(reg_resp.status(), StatusCode::OK);
 
-        let row = sqlx::query("SELECT id, sign_count FROM passkeys WHERE user_id=?")
+        let row = crate::database::query("SELECT id, sign_count FROM passkeys WHERE user_id=?")
             .bind(&user_id)
             .fetch_one(&state.db)
             .await
@@ -2248,7 +2294,7 @@ mod tests {
         // Now verify login_second_factor works via result.cred_id() even with mismatched wire id,
         // and updates sign_count to 6.
         let login_tok = "login-pk-tok";
-        sqlx::query("INSERT INTO twofa_challenges(token_hash,user_id,purpose,challenge,attempts,expires_at) VALUES(?,?,'login','c',0,'2099-01-01T00:00:00Z')")
+        crate::database::query("INSERT INTO twofa_challenges(token_hash,user_id,purpose,challenge,attempts,expires_at) VALUES(?,?,'login','c',0,'2099-01-01T00:00:00Z')")
             .bind(auth::hash_token(login_tok))
             .bind(&user_id)
             .execute(&state.db)
@@ -2288,11 +2334,12 @@ mod tests {
         )
         .await;
         assert_eq!(login_resp.status(), StatusCode::OK);
-        let updated_count: i64 = sqlx::query_scalar("SELECT sign_count FROM passkeys WHERE id=?")
-            .bind(&expected_id)
-            .fetch_one(&state.db)
-            .await
-            .unwrap();
+        let updated_count: i64 =
+            crate::database::query_scalar("SELECT sign_count FROM passkeys WHERE id=?")
+                .bind(&expected_id)
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
         assert_eq!(updated_count, 6);
 
         state.db.close().await;
@@ -2305,18 +2352,20 @@ mod tests {
         let user_id = Uuid::new_v4().to_string();
         let auth_hash = STANDARD.encode([3u8; 32]);
         let pw_hash = auth::hash_password(&auth_hash).unwrap();
-        sqlx::query("INSERT INTO users(id,email,username,passwd,auth_version) VALUES(?,?,?,?,1)")
-            .bind(&user_id)
-            .bind("totp@example.com")
-            .bind("totpuser")
-            .bind(pw_hash)
-            .execute(&state.db)
-            .await
-            .unwrap();
+        crate::database::query(
+            "INSERT INTO users(id,email,username,passwd,auth_version) VALUES(?,?,?,?,1)",
+        )
+        .bind(&user_id)
+        .bind("totp@example.com")
+        .bind("totpuser")
+        .bind(pw_hash)
+        .execute(&state.db)
+        .await
+        .unwrap();
         let main_sess = "totp-main-sess";
         let other_sess = "totp-other-sess";
         for tok in [main_sess, other_sess] {
-            sqlx::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,?,'2099-01-01T00:00:00Z',?,1)")
+            crate::database::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,?,'2099-01-01T00:00:00Z',?,1)")
                 .bind(auth::hash_token(tok))
                 .bind(&user_id)
                 .bind(now())
@@ -2324,13 +2373,13 @@ mod tests {
                 .await
                 .unwrap();
         }
-        sqlx::query("UPDATE users SET main_session=? WHERE id=?")
+        crate::database::query("UPDATE users SET main_session=? WHERE id=?")
             .bind(auth::hash_token(main_sess))
             .bind(&user_id)
             .execute(&state.db)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO passkeys(id,user_id,public_key,sign_count,name,created_at) VALUES('pk-del',?,'{}',0,'Key',?)")
+        crate::database::query("INSERT INTO passkeys(id,user_id,public_key,sign_count,name,created_at) VALUES('pk-del',?,'{}',0,'Key',?)")
             .bind(&user_id)
             .bind(now())
             .execute(&state.db)
@@ -2358,7 +2407,7 @@ mod tests {
         assert_eq!(setup_resp.status(), StatusCode::OK);
         let setup_body = response_json(setup_resp).await;
         let pending_secret = setup_body["secret"].as_str().unwrap().to_owned();
-        sqlx::query("UPDATE twofa_challenges SET expires_at='2000-01-01T00:00:00Z' WHERE user_id=? AND purpose='totp_setup'")
+        crate::database::query("UPDATE twofa_challenges SET expires_at='2000-01-01T00:00:00Z' WHERE user_id=? AND purpose='totp_setup'")
             .bind(&user_id)
             .execute(&state.db)
             .await
@@ -2449,15 +2498,17 @@ mod tests {
         let user_id = Uuid::new_v4().to_string();
         let code_auth = STANDARD.encode([4u8; 32]);
         let code_hash = auth::hash_password(&code_auth).unwrap();
-        sqlx::query("INSERT INTO users(id,email,username,passwd,auth_version) VALUES(?,?,?,?,1)")
-            .bind(&user_id)
-            .bind("rlink@example.com")
-            .bind("rlink")
-            .bind("hash")
-            .execute(&state.db)
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO recovery_codes(user_id,slot,kdf_salt,auth_hash,enc_private,created_at) VALUES(?,?,?,?,?,?)")
+        crate::database::query(
+            "INSERT INTO users(id,email,username,passwd,auth_version) VALUES(?,?,?,?,1)",
+        )
+        .bind(&user_id)
+        .bind("rlink@example.com")
+        .bind("rlink")
+        .bind("hash")
+        .execute(&state.db)
+        .await
+        .unwrap();
+        crate::database::query("INSERT INTO recovery_codes(user_id,slot,kdf_salt,auth_hash,enc_private,created_at) VALUES(?,?,?,?,?,?)")
             .bind(&user_id)
             .bind("ABCD")
             .bind(STANDARD.encode([5u8; 16]))
@@ -2467,7 +2518,7 @@ mod tests {
             .execute(&state.db)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO device_links(token_hash,code,pub,created_at,expires_at,user_id,state) VALUES('dl-rec','CODEREC1','pub',?,'2099-01-01T00:00:00Z',?,'approved')")
+        crate::database::query("INSERT INTO device_links(token_hash,code,pub,created_at,expires_at,user_id,state) VALUES('dl-rec','CODEREC1','pub',?,'2099-01-01T00:00:00Z',?,'approved')")
             .bind(now())
             .bind(&user_id)
             .execute(&state.db)
@@ -2492,7 +2543,7 @@ mod tests {
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
         let links_left: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM device_links WHERE user_id=?")
+            crate::database::query_scalar("SELECT COUNT(*) FROM device_links WHERE user_id=?")
                 .bind(&user_id)
                 .fetch_one(&state.db)
                 .await

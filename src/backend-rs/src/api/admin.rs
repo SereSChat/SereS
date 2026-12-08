@@ -28,7 +28,6 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::Row;
 use std::{
     net::{IpAddr, SocketAddr},
     sync::{Mutex, OnceLock},
@@ -279,7 +278,7 @@ async fn audit(
     target: Option<&str>,
     detail: Option<&str>,
 ) {
-    let _ = sqlx::query(
+    let _ = crate::database::query(
         "INSERT INTO admin_audit(at,admin_oid,admin_name,action,target,detail,ip) VALUES(?,?,?,?,?,?,?)",
     )
     .bind(now_iso())
@@ -320,19 +319,20 @@ async fn require_admin(
     let unauthorized = || fail("Not signed in", "login", StatusCode::UNAUTHORIZED);
     let token = cookie_value(headers, session_cookie_name(&cfg)).ok_or_else(unauthorized)?;
     let token_hash = hash_token(&token);
-    let row = sqlx::query("SELECT * FROM admin_sessions WHERE token_hash=? AND expires_at>?")
-        .bind(&token_hash)
-        .bind(now_iso())
-        .fetch_optional(&state.db)
-        .await
-        .map_err(|_| db_error())?
-        .ok_or_else(unauthorized)?;
+    let row =
+        crate::database::query("SELECT * FROM admin_sessions WHERE token_hash=? AND expires_at>?")
+            .bind(&token_hash)
+            .bind(now_iso())
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|_| db_error())?
+            .ok_or_else(unauthorized)?;
     let last_seen: String = row.try_get("last_seen").unwrap_or_default();
     let oid: String = row.try_get("oid").unwrap_or_default();
     // Idle too long, or the account is no longer allowed: sign in again.
     let still_allowed = cfg.allowed_oids.is_empty() || cfg.allowed_oids.contains(&oid);
     if seconds_since(&last_seen) > SESSION_IDLE_SECONDS || !still_allowed {
-        let _ = sqlx::query("DELETE FROM admin_sessions WHERE token_hash=?")
+        let _ = crate::database::query("DELETE FROM admin_sessions WHERE token_hash=?")
             .bind(&token_hash)
             .execute(&state.db)
             .await;
@@ -357,7 +357,7 @@ async fn require_admin(
         }
     }
     if seconds_since(&last_seen) >= 20 {
-        let _ = sqlx::query("UPDATE admin_sessions SET last_seen=? WHERE token_hash=?")
+        let _ = crate::database::query("UPDATE admin_sessions SET last_seen=? WHERE token_hash=?")
             .bind(now_iso())
             .bind(&token_hash)
             .execute(&state.db)
@@ -419,11 +419,11 @@ async fn login_start(
     let nonce = random_token();
     let verifier = random_token();
     let now = now_iso();
-    let _ = sqlx::query("DELETE FROM admin_login_states WHERE expires_at<?")
+    let _ = crate::database::query("DELETE FROM admin_login_states WHERE expires_at<?")
         .bind(&now)
         .execute(&state.db)
         .await;
-    if sqlx::query(
+    if crate::database::query(
         "INSERT INTO admin_login_states(state_hash,nonce,verifier,created_at,expires_at) VALUES(?,?,?,?,?)",
     )
     .bind(hash_token(&flow_state))
@@ -523,7 +523,7 @@ async fn login_callback(
         return done("/?error=invalid");
     }
     // One use only.
-    let row = sqlx::query(
+    let row = crate::database::query(
         "DELETE FROM admin_login_states WHERE state_hash=? AND expires_at>? RETURNING nonce,verifier",
     )
     .bind(hash_token(flow_state))
@@ -590,11 +590,11 @@ async fn login_callback(
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .map(|v| v.chars().take(300).collect::<String>());
-    let _ = sqlx::query("DELETE FROM admin_sessions WHERE expires_at<?")
+    let _ = crate::database::query("DELETE FROM admin_sessions WHERE expires_at<?")
         .bind(&now)
         .execute(&state.db)
         .await;
-    if sqlx::query(
+    if crate::database::query(
         "INSERT INTO admin_sessions(token_hash,csrf,oid,name,upn,ip,user_agent,created_at,expires_at,last_seen) VALUES(?,?,?,?,?,?,?,?,?,?)",
     )
     .bind(hash_token(&token))
@@ -898,13 +898,14 @@ async fn session_info(
     }
     match require_admin(&state, &headers, peer, false).await {
         Ok(admin) => {
-            let row =
-                sqlx::query("SELECT csrf,upn,expires_at FROM admin_sessions WHERE token_hash=?")
-                    .bind(&admin.token_hash)
-                    .fetch_optional(&state.db)
-                    .await
-                    .ok()
-                    .flatten();
+            let row = crate::database::query(
+                "SELECT csrf,upn,expires_at FROM admin_sessions WHERE token_hash=?",
+            )
+            .bind(&admin.token_hash)
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten();
             let Some(row) = row else { return db_error() };
             json_ok(json!({
                 "configured": true,
@@ -927,7 +928,7 @@ async fn logout(
     headers: HeaderMap,
 ) -> Response {
     let admin = admin_or_return!(state, headers, peer, true);
-    let _ = sqlx::query("DELETE FROM admin_sessions WHERE token_hash=?")
+    let _ = crate::database::query("DELETE FROM admin_sessions WHERE token_hash=?")
         .bind(&admin.token_hash)
         .execute(&state.db)
         .await;
@@ -948,7 +949,7 @@ async fn revoke_all_admin_sessions(
     headers: HeaderMap,
 ) -> Response {
     let admin = admin_or_return!(state, headers, peer, true);
-    let _ = sqlx::query("DELETE FROM admin_sessions")
+    let _ = crate::database::query("DELETE FROM admin_sessions")
         .execute(&state.db)
         .await;
     audit(
@@ -966,7 +967,7 @@ async fn revoke_all_admin_sessions(
 // ---------------------------------------------------------------- overview
 
 async fn count(state: &AppState, sql: &str, binds: &[&str]) -> i64 {
-    let mut query = sqlx::query_scalar::<_, i64>(sql);
+    let mut query = crate::database::query_scalar::<i64>(sql);
     for bind in binds {
         query = query.bind(*bind);
     }
@@ -1007,7 +1008,7 @@ struct ListQuery {
     filter: Option<String>,
 }
 
-fn user_summary(row: &sqlx::sqlite::SqliteRow) -> Value {
+fn user_summary(row: &crate::database::Row) -> Value {
     let opt = |name: &str| row.try_get::<Option<String>, _>(name).ok().flatten();
     json!({
         "id": row.try_get::<String, _>("id").unwrap_or_default(),
@@ -1033,14 +1034,15 @@ async fn list_users(
     let banned_only = query.filter.as_deref() == Some("banned");
     let page = query.page.unwrap_or(0).clamp(0, 100_000);
     let filter = "(username LIKE ?1 ESCAPE '\\' OR email LIKE ?1 ESCAPE '\\' OR display_name LIKE ?1 ESCAPE '\\' OR id=?2) AND (?3=0 OR banned_at IS NOT NULL)";
-    let total = sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM users WHERE {filter}"))
-        .bind(&pattern)
-        .bind(query.q.as_deref().unwrap_or("").trim())
-        .bind(i64::from(banned_only))
-        .fetch_one(&state.db)
-        .await
-        .unwrap_or(0);
-    let rows = sqlx::query(&format!(
+    let total =
+        crate::database::query_scalar::<i64>(&format!("SELECT COUNT(*) FROM users WHERE {filter}"))
+            .bind(&pattern)
+            .bind(query.q.as_deref().unwrap_or("").trim())
+            .bind(i64::from(banned_only))
+            .fetch_one(&state.db)
+            .await
+            .unwrap_or(0);
+    let rows = crate::database::query(&format!(
         "SELECT u.*, (SELECT COUNT(*) FROM user_sessions s WHERE s.user_id=u.id AND s.expires_at>?4) AS sessions
          FROM users u WHERE {filter} ORDER BY COALESCE(u.created_at,'') DESC, u.username LIMIT ?5 OFFSET ?6"
     ))
@@ -1070,7 +1072,7 @@ async fn user_detail(
 ) -> Response {
     let _admin = admin_or_return!(state, headers, peer, false);
     let now = now_iso();
-    let user = match sqlx::query(
+    let user = match crate::database::query(
         "SELECT u.*, (SELECT COUNT(*) FROM user_sessions s WHERE s.user_id=u.id AND s.expires_at>?) AS sessions FROM users u WHERE u.id=?",
     )
     .bind(&now)
@@ -1083,7 +1085,7 @@ async fn user_detail(
         Err(_) => return db_error(),
     };
     let main: Option<String> = user.try_get("main_session").ok().flatten();
-    let sessions = sqlx::query(
+    let sessions = crate::database::query(
         "SELECT token_hash,user_agent,created_at,last_seen,expires_at,approved FROM user_sessions WHERE user_id=? AND expires_at>? ORDER BY COALESCE(last_seen,created_at) DESC",
     )
     .bind(&id)
@@ -1105,7 +1107,7 @@ async fn user_detail(
         })
     })
     .collect::<Vec<_>>();
-    let groups = sqlx::query(
+    let groups = crate::database::query(
         "SELECT c.id,c.name,m.role,(SELECT COUNT(*) FROM chat_members x WHERE x.chat_id=c.id) AS members
          FROM chat_members m JOIN chats c ON c.id=m.chat_id WHERE m.user_id=? AND c.type='group' ORDER BY c.name",
     )
@@ -1144,7 +1146,7 @@ async fn user_detail(
 }
 
 async fn user_name(state: &AppState, id: &str) -> Result<String, Response> {
-    match sqlx::query_scalar::<_, Option<String>>("SELECT username FROM users WHERE id=?")
+    match crate::database::query_scalar::<Option<String>>("SELECT username FROM users WHERE id=?")
         .bind(id)
         .fetch_optional(&state.db)
         .await
@@ -1158,7 +1160,7 @@ async fn user_name(state: &AppState, id: &str) -> Result<String, Response> {
 /// Signs the account out everywhere: sessions, pending device approvals,
 /// push registrations.
 async fn sign_out_everywhere(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut crate::database::Tx,
     user_id: &str,
 ) -> Result<(), sqlx::Error> {
     for sql in [
@@ -1169,7 +1171,10 @@ async fn sign_out_everywhere(
         "DELETE FROM twofa_challenges WHERE user_id=?",
         "UPDATE users SET main_session=NULL WHERE id=?",
     ] {
-        sqlx::query(sql).bind(user_id).execute(&mut **tx).await?;
+        crate::database::query(sql)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
     }
     Ok(())
 }
@@ -1185,7 +1190,7 @@ async fn user_logout_all(
         Ok(name) => name,
         Err(response) => return response,
     };
-    let Ok(mut tx) = state.db.begin_with("BEGIN IMMEDIATE").await else {
+    let Ok(mut tx) = state.db.begin_write().await else {
         return db_error();
     };
     if sign_out_everywhere(&mut tx, &id).await.is_err() || tx.commit().await.is_err() {
@@ -1214,11 +1219,11 @@ async fn user_logout_one(
         Ok(name) => name,
         Err(response) => return response,
     };
-    let Ok(mut tx) = state.db.begin_with("BEGIN IMMEDIATE").await else {
+    let Ok(mut tx) = state.db.begin_write().await else {
         return db_error();
     };
     let result = async {
-        sqlx::query("DELETE FROM user_sessions WHERE user_id=? AND token_hash=?")
+        crate::database::query("DELETE FROM user_sessions WHERE user_id=? AND token_hash=?")
             .bind(&id)
             .bind(&session)
             .execute(&mut *tx)
@@ -1227,13 +1232,13 @@ async fn user_logout_one(
             "DELETE FROM push_subscriptions WHERE user_id=? AND session_hash=?",
             "DELETE FROM apns_tokens WHERE user_id=? AND session_hash=?",
         ] {
-            sqlx::query(sql)
+            crate::database::query(sql)
                 .bind(&id)
                 .bind(&session)
                 .execute(&mut *tx)
                 .await?;
         }
-        sqlx::query("UPDATE users SET main_session=NULL WHERE id=? AND main_session=?")
+        crate::database::query("UPDATE users SET main_session=NULL WHERE id=? AND main_session=?")
             .bind(&id)
             .bind(&session)
             .execute(&mut *tx)
@@ -1275,10 +1280,10 @@ async fn user_ban(
         .chars()
         .take(500)
         .collect();
-    let Ok(mut tx) = state.db.begin_with("BEGIN IMMEDIATE").await else {
+    let Ok(mut tx) = state.db.begin_write().await else {
         return db_error();
     };
-    let banned = sqlx::query("UPDATE users SET banned_at=?, ban_reason=? WHERE id=?")
+    let banned = crate::database::query("UPDATE users SET banned_at=?, ban_reason=? WHERE id=?")
         .bind(now_iso())
         .bind(&reason)
         .bind(&id)
@@ -1313,7 +1318,7 @@ async fn user_unban(
         Ok(name) => name,
         Err(response) => return response,
     };
-    if sqlx::query("UPDATE users SET banned_at=NULL, ban_reason=NULL WHERE id=?")
+    if crate::database::query("UPDATE users SET banned_at=NULL, ban_reason=NULL WHERE id=?")
         .bind(&id)
         .execute(&state.db)
         .await
@@ -1347,11 +1352,11 @@ async fn user_reset_2fa(
         Ok(name) => name,
         Err(response) => return response,
     };
-    let Ok(mut tx) = state.db.begin_with("BEGIN IMMEDIATE").await else {
+    let Ok(mut tx) = state.db.begin_write().await else {
         return db_error();
     };
     let result = async {
-        sqlx::query(
+        crate::database::query(
             "UPDATE users SET totp_secret=NULL, totp_pending=NULL, totp_last_step=0 WHERE id=?",
         )
         .bind(&id)
@@ -1361,7 +1366,10 @@ async fn user_reset_2fa(
             "DELETE FROM passkeys WHERE user_id=?",
             "DELETE FROM twofa_challenges WHERE user_id=?",
         ] {
-            sqlx::query(sql).bind(&id).execute(&mut *tx).await?;
+            crate::database::query(sql)
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
         }
         Ok::<_, sqlx::Error>(())
     }
@@ -1392,15 +1400,15 @@ async fn user_reset_profile(
         Ok(name) => name,
         Err(response) => return response,
     };
-    let Ok(mut tx) = state.db.begin_with("BEGIN IMMEDIATE").await else {
+    let Ok(mut tx) = state.db.begin_write().await else {
         return db_error();
     };
     let result = async {
-        sqlx::query("UPDATE users SET display_name=NULL, status_text=NULL WHERE id=?")
+        crate::database::query("UPDATE users SET display_name=NULL, status_text=NULL WHERE id=?")
             .bind(&id)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("DELETE FROM user_avatars WHERE user_id=?")
+        crate::database::query("DELETE FROM user_avatars WHERE user_id=?")
             .bind(&id)
             .execute(&mut *tx)
             .await?;
@@ -1426,15 +1434,15 @@ async fn user_reset_profile(
 /// other chat members (end-to-end encrypted), as the privacy policy says;
 /// chats nobody is left in are removed completely.
 pub(crate) async fn delete_user_data(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut crate::database::Tx,
     user_id: &str,
     display: &str,
 ) -> Result<(), sqlx::Error> {
-    let chats = sqlx::query(
+    let chats = crate::database::query(
         "SELECT m.chat_id, m.role, c.type, c.owner_id FROM chat_members m JOIN chats c ON c.id=m.chat_id WHERE m.user_id=?",
     )
     .bind(user_id)
-    .fetch_all(&mut **tx)
+    .fetch_all(&mut *tx)
     .await?;
     for chat in chats {
         let chat_id: String = chat.try_get("chat_id")?;
@@ -1442,16 +1450,16 @@ pub(crate) async fn delete_user_data(
         let was_owner = chat.try_get::<String, _>("role")? == "owner"
             || chat.try_get::<Option<String>, _>("owner_id")?.as_deref() == Some(user_id);
         crate::api::calls::remove_user_from_chat_calls(tx, &chat_id, user_id).await?;
-        sqlx::query("DELETE FROM chat_members WHERE chat_id=? AND user_id=?")
+        crate::database::query("DELETE FROM chat_members WHERE chat_id=? AND user_id=?")
             .bind(&chat_id)
             .bind(user_id)
-            .execute(&mut **tx)
+            .execute(&mut *tx)
             .await?;
-        let remaining: Vec<String> = sqlx::query_scalar(
+        let remaining: Vec<String> = crate::database::query_scalar(
             "SELECT user_id FROM chat_members WHERE chat_id=? ORDER BY CASE WHEN role='owner' THEN 0 WHEN role='admin' THEN 1 ELSE 2 END, joined_at, user_id",
         )
         .bind(&chat_id)
-        .fetch_all(&mut **tx)
+        .fetch_all(&mut *tx)
         .await?;
         if remaining.is_empty() {
             crate::api::chats::purge_chat(tx, &chat_id).await?;
@@ -1459,16 +1467,18 @@ pub(crate) async fn delete_user_data(
         }
         if is_group {
             if was_owner {
-                sqlx::query("UPDATE chats SET owner_id=? WHERE id=?")
+                crate::database::query("UPDATE chats SET owner_id=? WHERE id=?")
                     .bind(&remaining[0])
                     .bind(&chat_id)
-                    .execute(&mut **tx)
+                    .execute(&mut *tx)
                     .await?;
-                sqlx::query("UPDATE chat_members SET role='owner' WHERE chat_id=? AND user_id=?")
-                    .bind(&chat_id)
-                    .bind(&remaining[0])
-                    .execute(&mut **tx)
-                    .await?;
+                crate::database::query(
+                    "UPDATE chat_members SET role='owner' WHERE chat_id=? AND user_id=?",
+                )
+                .bind(&chat_id)
+                .bind(&remaining[0])
+                .execute(&mut *tx)
+                .await?;
             }
             crate::api::chats::system_message(tx, &chat_id, "left", json!({"actor": display}))
                 .await?;
@@ -1499,7 +1509,10 @@ pub(crate) async fn delete_user_data(
         "DELETE FROM call_participants WHERE user_id=?",
         "DELETE FROM users WHERE id=?",
     ] {
-        sqlx::query(sql).bind(user_id).execute(&mut **tx).await?;
+        crate::database::query(sql)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
     }
     Ok(())
 }
@@ -1515,7 +1528,7 @@ async fn user_delete(
     if let Err(response) = need_fresh(&admin) {
         return response;
     }
-    let row = match sqlx::query("SELECT username, COALESCE(NULLIF(display_name,''),username) AS display FROM users WHERE id=?")
+    let row = match crate::database::query("SELECT username, COALESCE(NULLIF(display_name,''),username) AS display FROM users WHERE id=?")
         .bind(&id)
         .fetch_optional(&state.db)
         .await
@@ -1542,7 +1555,7 @@ async fn user_delete(
             StatusCode::BAD_REQUEST,
         );
     }
-    let Ok(mut tx) = state.db.begin_with("BEGIN IMMEDIATE").await else {
+    let Ok(mut tx) = state.db.begin_write().await else {
         return db_error();
     };
     if let Err(err) = delete_user_data(&mut tx, &id, &display).await {
@@ -1575,14 +1588,14 @@ async fn list_groups(
     let _admin = admin_or_return!(state, headers, peer, false);
     let pattern = like_pattern(query.q.as_deref().unwrap_or("").trim());
     let page = query.page.unwrap_or(0).clamp(0, 100_000);
-    let total = sqlx::query_scalar::<_, i64>(
+    let total = crate::database::query_scalar::<i64>(
         "SELECT COUNT(*) FROM chats c LEFT JOIN users o ON o.id=c.owner_id WHERE c.type='group' AND (COALESCE(c.name,'') LIKE ?1 ESCAPE '\\' OR COALESCE(o.username,'') LIKE ?1 ESCAPE '\\')",
     )
     .bind(&pattern)
     .fetch_one(&state.db)
     .await
     .unwrap_or(0);
-    let rows = sqlx::query(
+    let rows = crate::database::query(
         "SELECT c.id,c.name,c.created_at,c.last_activity,o.username AS owner,
                 (SELECT COUNT(*) FROM chat_members m WHERE m.chat_id=c.id) AS members
          FROM chats c LEFT JOIN users o ON o.id=c.owner_id
@@ -1618,7 +1631,7 @@ async fn group_detail(
     Path(id): Path<String>,
 ) -> Response {
     let _admin = admin_or_return!(state, headers, peer, false);
-    let group = match sqlx::query(
+    let group = match crate::database::query(
         "SELECT c.*,o.username AS owner FROM chats c LEFT JOIN users o ON o.id=c.owner_id WHERE c.id=? AND c.type='group'",
     )
     .bind(&id)
@@ -1629,7 +1642,7 @@ async fn group_detail(
         Ok(None) => return error("Group not found", StatusCode::NOT_FOUND),
         Err(_) => return db_error(),
     };
-    let members: Vec<Value> = sqlx::query(
+    let members: Vec<Value> = crate::database::query(
         "SELECT u.id,u.username,u.display_name,m.role,m.joined_at FROM chat_members m JOIN users u ON u.id=m.user_id WHERE m.chat_id=? ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, u.username",
     )
     .bind(&id)
@@ -1671,7 +1684,7 @@ async fn group_delete(
     if let Err(response) = need_fresh(&admin) {
         return response;
     }
-    let name = match sqlx::query_scalar::<_, Option<String>>(
+    let name = match crate::database::query_scalar::<Option<String>>(
         "SELECT name FROM chats WHERE id=? AND type='group'",
     )
     .bind(&id)
@@ -1689,7 +1702,7 @@ async fn group_delete(
             StatusCode::BAD_REQUEST,
         );
     }
-    let Ok(mut tx) = state.db.begin_with("BEGIN IMMEDIATE").await else {
+    let Ok(mut tx) = state.db.begin_write().await else {
         return db_error();
     };
     if crate::api::chats::purge_chat(&mut tx, &id).await.is_err() || tx.commit().await.is_err() {
@@ -1718,11 +1731,12 @@ async fn audit_log(
     let _admin = admin_or_return!(state, headers, peer, false);
     let page = query.page.unwrap_or(0).clamp(0, 100_000);
     let total = count(&state, "SELECT COUNT(*) FROM admin_audit", &[]).await;
-    let rows = sqlx::query("SELECT * FROM admin_audit ORDER BY id DESC LIMIT ? OFFSET ?")
-        .bind(PAGE_SIZE)
-        .bind(page * PAGE_SIZE)
-        .fetch_all(&state.db)
-        .await;
+    let rows =
+        crate::database::query("SELECT * FROM admin_audit ORDER BY id DESC LIMIT ? OFFSET ?")
+            .bind(PAGE_SIZE)
+            .bind(page * PAGE_SIZE)
+            .fetch_all(&state.db)
+            .await;
     let Ok(rows) = rows else { return db_error() };
     let entries: Vec<Value> = rows
         .iter()
@@ -1924,7 +1938,7 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("seres-admin-test-{}.db", uuid::Uuid::new_v4()));
         let pool = crate::db::connect(&path).await.unwrap();
-        sqlx::raw_sql(
+        crate::database::raw_sql(
             "INSERT INTO users(id,username,email) VALUES('alice','alice','a@x'),('bob','bob','b@x');
              INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at) VALUES('s1','alice','2999-01-01T00:00:00Z','now');
              INSERT INTO friendships(user_a,user_b,created_at) VALUES('alice','bob','now');
@@ -1941,7 +1955,7 @@ mod tests {
         let scalar = |sql: &'static str| {
             let pool = pool.clone();
             async move {
-                sqlx::query_scalar::<_, i64>(sql)
+                crate::database::query_scalar::<i64>(sql)
                     .fetch_one(&pool)
                     .await
                     .unwrap()
