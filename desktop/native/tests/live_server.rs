@@ -1,0 +1,170 @@
+//! Against a real SereS server (the Rust backend), only when
+//! `SERES_TEST_SERVER` is set, e.g.:
+//!
+//! ```text
+//! SERES_DATA_DIR=$(mktemp -d) SERES_PUBLIC_DIR=src/public PORT=5055 \
+//!   SERES_DISABLE_RATE_LIMIT=1 src/backend-rs/target/release/seres-backend &
+//! SERES_TEST_SERVER=<address of that server, port 5055> cargo test --test live_server
+//! ```
+//!
+//! Two accounts register, become friends and write each other; a second
+//! device logs in with the password and waits for the main device; a third
+//! device is linked by its code; a restart restores the session.
+
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+use seres_native::{
+    api::Api,
+    client::{ApprovalState, Client, LinkState, LoginStep, ShownKind},
+    models::Content,
+    storage::Storage,
+};
+
+fn server() -> Option<String> {
+    std::env::var("SERES_TEST_SERVER")
+        .ok()
+        .filter(|s| !s.is_empty())
+}
+
+fn new_client(server: &str) -> (Client, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let client = Client::new(Api::new(server), Storage::at(dir.path().to_path_buf()));
+    (client, dir)
+}
+
+fn text_of(client: &mut Client, chat_id: &str) -> Vec<String> {
+    let page = client.messages(chat_id, "limit=50").unwrap();
+    page.messages
+        .iter()
+        .map(|m| {
+            let shown = client.show(chat_id, m);
+            assert_ne!(shown.kind, ShownKind::Error, "{}", shown.text);
+            shown.text
+        })
+        .collect()
+}
+
+fn send_text(client: &mut Client, chat_id: &str, text: &str) {
+    let content = Content {
+        text: Some(text.into()),
+        ..Default::default()
+    };
+    client.send(chat_id, &content, &[], None).unwrap();
+}
+
+#[test]
+fn two_accounts_devices_and_linking() {
+    let Some(server) = server() else {
+        eprintln!("SERES_TEST_SERVER not set, skipped");
+        return;
+    };
+    let suffix = format!("{}", std::process::id() % 100_000);
+    let (alice_name, bob_name) = (format!("alice{suffix}"), format!("bob{suffix}"));
+    let password_owned = format!("pw-{}", uuid::Uuid::new_v4());
+    let password = password_owned.as_str();
+
+    let (mut alice, alice_dir) = new_client(&server);
+    let codes = alice
+        .register(&alice_name, &format!("{alice_name}@example.com"), password)
+        .unwrap();
+    assert_eq!(codes.len(), 10, "backup codes saved with the account");
+    let (mut bob, _bob_dir) = new_client(&server);
+    bob.register(&bob_name, &format!("{bob_name}@example.com"), password)
+        .unwrap();
+
+    alice
+        .api
+        .post("/api/friends/request", &json!({ "username": bob_name }))
+        .unwrap();
+    bob.api
+        .post("/api/friends/accept", &json!({ "username": alice_name }))
+        .unwrap();
+    assert!(alice
+        .friends()
+        .unwrap()
+        .iter()
+        .any(|f| f.username == bob_name));
+
+    let chat = alice.open_dm(&bob_name).unwrap();
+    assert!(!chat.is_empty());
+    send_text(&mut alice, &chat, "Hallo von Windows ✓ 😀");
+    let chats = bob.chats().unwrap();
+    let row = chats.iter().find(|c| c.id == chat).expect("chat at bob");
+    let shown = bob.show(&chat, row.last_message.as_ref().unwrap());
+    assert_eq!(shown.text, "Hallo von Windows ✓ 😀");
+    send_text(&mut bob, &chat, "Antwort");
+    assert_eq!(
+        text_of(&mut alice, &chat),
+        vec!["Hallo von Windows ✓ 😀", "Antwort"]
+    );
+
+    // A file round trip.
+    let file = alice.upload_file(&chat, "a.txt", b"file contents").unwrap();
+    let content = Content {
+        file: Some(file.clone()),
+        ..Default::default()
+    };
+    alice
+        .send(&chat, &content, std::slice::from_ref(&file.id), None)
+        .unwrap();
+    assert_eq!(bob.download_file(&chat, &file).unwrap(), b"file contents");
+
+    // Second device with the password: waits for the main device (alice).
+    let (mut laptop, _laptop_dir) = new_client(&server);
+    match laptop.login(&alice_name, password).unwrap() {
+        LoginStep::WaitForMain => {}
+        other => panic!("expected to wait for the main device, got {other:?}"),
+    }
+    assert!(matches!(
+        laptop.approval_status(),
+        ApprovalState::Waiting { .. }
+    ));
+    let (devices, is_main) = alice.devices().unwrap();
+    assert!(is_main);
+    let waiting = devices
+        .iter()
+        .find(|d| !d.approved)
+        .expect("waiting device");
+    alice.approve_device(&waiting.id, true).unwrap();
+    assert!(matches!(laptop.approval_status(), ApprovalState::Approved));
+    laptop.finish_approved_login().unwrap();
+    assert_eq!(
+        text_of(&mut laptop, &chat)[..2],
+        ["Hallo von Windows ✓ 😀", "Antwort"]
+    );
+
+    // Third device linked by its code (keys sealed by this app as main device).
+    let (mut phone, _phone_dir) = new_client(&server);
+    let link = phone.link_start().unwrap();
+    let request = alice.find_link(&link.code).unwrap();
+    assert_eq!(
+        request.check, link.check,
+        "both devices show the same check code"
+    );
+    alice.approve_link(&request).unwrap();
+    let started = Instant::now();
+    loop {
+        match phone.link_status(&link).unwrap() {
+            LinkState::Done => break,
+            LinkState::Waiting if started.elapsed() < Duration::from_secs(10) => {
+                std::thread::sleep(Duration::from_millis(300))
+            }
+            _ => panic!("linking failed"),
+        }
+    }
+    assert_eq!(phone.me().unwrap().username, alice_name);
+    assert_eq!(text_of(&mut phone, &chat)[1], "Antwort");
+
+    // Restart: the stored session opens again without a password.
+    let mut restarted = Client::new(
+        Api::new(&server),
+        Storage::at(alice_dir.path().to_path_buf()),
+    );
+    assert!(restarted.restore().unwrap());
+    assert_eq!(restarted.me().unwrap().username, alice_name);
+
+    // Logging out removes the stored session.
+    phone.logout().unwrap();
+    assert!(phone.me().is_none());
+}

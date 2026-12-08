@@ -1,0 +1,128 @@
+name: Desktop native (Windows)
+
+# The native SereS app in desktop/native (Rust + egui, no web view).
+# Builds and tests it on Windows and packs an installer; on Linux it runs
+# the end-to-end test against a real SereS backend.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "desktop/native/**"
+      - "src/public/language/**"
+      - ".github/workflows/desktop-native.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "desktop/native/**"
+      - "src/public/language/**"
+      - "src/backend-rs/**"
+      - ".github/workflows/desktop-native.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "desktop-native-${{ github.ref }}"
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Native Windows-App bauen
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/native -> target
+
+      - name: Check formatting
+        run: cargo fmt --check --manifest-path desktop/native/Cargo.toml
+
+      - name: Run Clippy
+        run: cargo clippy --locked --manifest-path desktop/native/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked --manifest-path desktop/native/Cargo.toml
+
+      - name: Build app
+        run: cargo build --locked --release --manifest-path desktop/native/Cargo.toml
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path desktop/native/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          $makensis = (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source
+          if (-not $makensis) {
+            foreach ($p in @("${env:ProgramFiles(x86)}\NSIS\makensis.exe", "$env:ProgramFiles\NSIS\makensis.exe")) {
+              if (Test-Path $p) { $makensis = $p; break }
+            }
+          }
+          if (-not $makensis) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          }
+          & $makensis "/DVERSION=$version" desktop/native/installer/seres.nsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-FileHash desktop/native/target/release/SereS-Native-Setup-*.exe -Algorithm SHA256 | Format-List
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v7
+        with:
+          name: SereS-Native-Windows
+          path: |
+            desktop/native/target/release/SereS-Native-Setup-*.exe
+            desktop/native/target/release/seres-native.exe
+          if-no-files-found: error
+
+  end-to-end:
+    name: Native-App gegen echten Server testen
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            src/backend-rs -> target
+            desktop/native -> target
+
+      - name: Build backend
+        run: cargo build --locked --release --manifest-path src/backend-rs/Cargo.toml
+
+      - name: Start backend
+        run: |
+          export SERES_DATA_DIR="$(mktemp -d)"
+          SERES_PUBLIC_DIR=src/public PORT=5055 SERES_DISABLE_RATE_LIMIT=1 \
+            nohup src/backend-rs/target/release/seres-backend > /tmp/seres-backend.log 2>&1 &
+          for i in $(seq 1 30); do
+            curl -sf http://127.0.0.1:5055/ > /dev/null && exit 0
+            sleep 1
+          done
+          cat /tmp/seres-backend.log
+          exit 1
+
+      - name: Register, write, approve and link devices
+        env:
+          SERES_TEST_SERVER: http://127.0.0.1:5055
+        run: cargo test --locked --release --manifest-path desktop/native/Cargo.toml --test live_server -- --nocapture
+
+      - name: Audit dependencies
+        uses: taiki-e/install-action@cargo-audit
+
+      - name: Audit Cargo.lock
+        # RUSTSEC-2026-0387: transitive crypto-bigint 0.5.5 via p256 0.13 (same as the backend).
+        run: cargo audit --file desktop/native/Cargo.lock --ignore RUSTSEC-2026-0387

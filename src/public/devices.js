@@ -11,6 +11,11 @@ const SeresDevices = (() => {
             const ipad = /iPad/.test(ua);
             return { type: ipad ? "tablet" : "phone", icon: ipad ? "tablet" : "smartphone", os: ipad ? "iPad" : "iPhone", browser: "SereS App" };
         }
+        // The native Windows app (desktop/native): "SereS-Desktop/2.0.0 (Windows NT 10.0; native)".
+        // It opens the signed key format like a browser, so it is not "SereS App".
+        if (!/Mozilla\//.test(ua) && /SereS-Desktop\//.test(ua)) {
+            return { type: "desktop", icon: "computer", os: "Windows", browser: "SereS Desktop" };
+        }
         if (!/Mozilla\//.test(ua) && /okhttp|Dalvik|Android/i.test(ua)) {
             return { type: "phone", icon: "smartphone", os: "Android", browser: "SereS App" };
         }

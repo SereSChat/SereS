@@ -1,0 +1,1069 @@
+//! End-to-end encryption, byte-for-byte compatible with the web client
+//! (`src/frontend/crypto.ts`) and the iOS app.
+//!
+//! - Account: PBKDF2-SHA256(password) -> HKDF -> "auth hash" for the server and
+//!   an AES-256-GCM key that unwraps the private keys (format 1 and 2).
+//! - Keys: P-256 ECDH + ECDSA, public keys as SPKI, private keys as PKCS#8
+//!   (both base64), signatures as r||s (64 bytes) like WebCrypto.
+//! - Messages: one AES-256-GCM key per message, wrapped for every member with
+//!   HKDF(ECDH(sender, member)), the envelope signed with ECDSA.
+//! - Linking a device: ECDH with the new device's key, sealed format 1 (apps)
+//!   or format 2 (signed, bound to account and device).
+
+use std::collections::BTreeMap;
+
+use aes_gcm::{
+    aead::{Aead, KeyInit, Payload},
+    Aes256Gcm, Nonce,
+};
+use base64::{
+    alphabet,
+    engine::{general_purpose::STANDARD, DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
+    Engine,
+};
+use hkdf::Hkdf;
+use p256::{
+    ecdsa::{
+        signature::{Signer, Verifier},
+        Signature, SigningKey, VerifyingKey,
+    },
+    pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey},
+    PublicKey, SecretKey,
+};
+use rand_core::{OsRng, RngCore};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256, Sha512};
+use zeroize::{Zeroize, Zeroizing};
+
+pub const DEFAULT_ITERATIONS: u32 = 600_000;
+const MIN_ITERATIONS: u32 = 100_000;
+const MAX_ITERATIONS: u32 = 5_000_000;
+const MIN_SALT_BYTES: usize = 16;
+pub const RECOVERY_ITERATIONS: u32 = 100_000;
+const CODE_ALPHABET: &str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CryptoError(pub &'static str);
+
+impl std::fmt::Display for CryptoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for CryptoError {}
+
+pub type Result<T> = std::result::Result<T, CryptoError>;
+
+// ------------------------------------------------------------------ base64
+
+/// Like the web client's `fromB64`: standard or URL-safe alphabet, padding optional.
+const FORGIVING: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    GeneralPurposeConfig::new()
+        .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+        .with_decode_allow_trailing_bits(true),
+);
+
+pub fn to_b64(data: &[u8]) -> String {
+    STANDARD.encode(data)
+}
+
+pub fn to_b64url(data: &[u8]) -> String {
+    to_b64(data)
+        .replace('+', "-")
+        .replace('/', "_")
+        .trim_end_matches('=')
+        .to_string()
+}
+
+pub fn from_b64(value: &str) -> Result<Vec<u8>> {
+    let cleaned: String = value
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .map(|c| match c {
+            '-' => '+',
+            '_' => '/',
+            c => c,
+        })
+        .collect();
+    FORGIVING
+        .decode(cleaned.as_bytes())
+        .map_err(|_| CryptoError("Invalid base64"))
+}
+
+pub fn random_bytes<const N: usize>() -> [u8; N] {
+    // Every byte comes straight from the system RNG.
+    std::array::from_fn(|_| OsRng.next_u32().to_le_bytes()[0])
+}
+
+pub fn new_salt() -> String {
+    to_b64(&random_bytes::<16>())
+}
+
+// ----------------------------------------------------------------- AES-GCM
+
+#[allow(deprecated)]
+fn aes_encrypt(key: &[u8], iv: &[u8], aad: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| CryptoError("Invalid key"))?;
+    if iv.len() != 12 {
+        return Err(CryptoError("Invalid IV"));
+    }
+    cipher
+        .encrypt(Nonce::from_slice(iv), Payload { msg: plain, aad })
+        .map_err(|_| CryptoError("Encryption failed"))
+}
+
+#[allow(deprecated)]
+fn aes_decrypt(key: &[u8], iv: &[u8], aad: &[u8], ct: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| CryptoError("Invalid key"))?;
+    if iv.len() != 12 {
+        return Err(CryptoError("Invalid IV"));
+    }
+    cipher
+        .decrypt(Nonce::from_slice(iv), Payload { msg: ct, aad })
+        .map(Zeroizing::new)
+        .map_err(|_| CryptoError("Decryption failed"))
+}
+
+fn hkdf32(ikm: &[u8], info: &[u8]) -> Zeroizing<[u8; 32]> {
+    // WebCrypto's empty salt is the same as HKDF without salt (HashLen zeros).
+    let hk = Hkdf::<Sha256>::new(Some(&[]), ikm);
+    let mut out = Zeroizing::new([0u8; 32]);
+    hk.expand(info, out.as_mut())
+        .expect("32 bytes is a valid HKDF length");
+    out
+}
+
+fn sha256(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
+}
+
+// ------------------------------------------------------------------- keys
+
+fn import_ecdh_public(b64: &str) -> Result<PublicKey> {
+    PublicKey::from_public_key_der(&from_b64(b64)?).map_err(|_| CryptoError("Invalid public key"))
+}
+
+fn import_sign_public(b64: &str) -> Result<VerifyingKey> {
+    VerifyingKey::from_public_key_der(&from_b64(b64)?)
+        .map_err(|_| CryptoError("Invalid public key"))
+}
+
+fn spki_of(secret: &SecretKey) -> Result<String> {
+    let der = secret
+        .public_key()
+        .to_public_key_der()
+        .map_err(|_| CryptoError("Invalid key"))?;
+    Ok(to_b64(der.as_bytes()))
+}
+
+fn ecdh_shared(secret: &SecretKey, public: &PublicKey) -> Zeroizing<[u8; 32]> {
+    let shared = p256::ecdh::diffie_hellman(secret.to_nonzero_scalar(), public.as_affine());
+    let mut out = Zeroizing::new([0u8; 32]);
+    out.copy_from_slice(shared.raw_secret_bytes());
+    out
+}
+
+fn sign(key: &SecretKey, data: &[u8]) -> String {
+    let signing = SigningKey::from(key);
+    let sig: Signature = signing.sign(data);
+    to_b64(&sig.to_bytes())
+}
+
+fn verify(pub_sign: &str, data: &[u8], sig_b64: &str) -> bool {
+    let Ok(key) = import_sign_public(pub_sign) else {
+        return false;
+    };
+    let Ok(bytes) = from_b64(sig_b64) else {
+        return false;
+    };
+    let Ok(sig) = Signature::from_slice(&bytes) else {
+        return false;
+    };
+    // WebCrypto accepts both forms of s; so do we.
+    let sig = sig.normalize_s().unwrap_or(sig);
+    key.verify(data, &sig).is_ok()
+}
+
+/// The unlocked account: who it is and its private keys.
+#[derive(Clone)]
+pub struct Identity {
+    pub user_id: String,
+    pub pub_ecdh: String,
+    pub pub_sign: String,
+    ecdh: SecretKey,
+    sign: SecretKey,
+    /// The PKCS#8 bytes as they came (re-sealed unchanged for a new device).
+    ecdh_pkcs8: Zeroizing<Vec<u8>>,
+    sign_pkcs8: Zeroizing<Vec<u8>>,
+}
+
+impl std::fmt::Debug for Identity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Identity")
+            .field("user_id", &self.user_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What is kept on disk (protected by Windows) to stay logged in.
+#[derive(Serialize, Deserialize)]
+pub struct StoredIdentity {
+    pub user_id: String,
+    pub pub_ecdh: String,
+    pub pub_sign: String,
+    pub ecdh: String,
+    pub sign: String,
+}
+
+impl Drop for StoredIdentity {
+    fn drop(&mut self) {
+        self.ecdh.zeroize();
+        self.sign.zeroize();
+    }
+}
+
+impl Identity {
+    /// Checks that the private keys belong to the account's public keys.
+    pub fn from_raw(
+        user_id: &str,
+        ecdh_pkcs8: &[u8],
+        sign_pkcs8: &[u8],
+        pub_ecdh: &str,
+        pub_sign: &str,
+    ) -> Result<Self> {
+        let ecdh = SecretKey::from_pkcs8_der(ecdh_pkcs8)
+            .map_err(|_| CryptoError("Invalid private key"))?;
+        let sign = SecretKey::from_pkcs8_der(sign_pkcs8)
+            .map_err(|_| CryptoError("Invalid private key"))?;
+        if spki_of(&ecdh)? != pub_ecdh || spki_of(&sign)? != pub_sign {
+            return Err(CryptoError(
+                "Decrypted private keys do not match public keys",
+            ));
+        }
+        Ok(Self {
+            user_id: user_id.to_string(),
+            pub_ecdh: pub_ecdh.to_string(),
+            pub_sign: pub_sign.to_string(),
+            ecdh,
+            sign,
+            ecdh_pkcs8: Zeroizing::new(ecdh_pkcs8.to_vec()),
+            sign_pkcs8: Zeroizing::new(sign_pkcs8.to_vec()),
+        })
+    }
+
+    pub fn to_stored(&self) -> StoredIdentity {
+        StoredIdentity {
+            user_id: self.user_id.clone(),
+            pub_ecdh: self.pub_ecdh.clone(),
+            pub_sign: self.pub_sign.clone(),
+            ecdh: to_b64(&self.ecdh_pkcs8),
+            sign: to_b64(&self.sign_pkcs8),
+        }
+    }
+
+    pub fn from_stored(stored: &StoredIdentity) -> Result<Self> {
+        let ecdh = Zeroizing::new(from_b64(&stored.ecdh)?);
+        let sign = Zeroizing::new(from_b64(&stored.sign)?);
+        Self::from_raw(
+            &stored.user_id,
+            &ecdh,
+            &sign,
+            &stored.pub_ecdh,
+            &stored.pub_sign,
+        )
+    }
+
+    fn pair_key(&self, other_pub_ecdh: &str) -> Result<Zeroizing<[u8; 32]>> {
+        let public = import_ecdh_public(other_pub_ecdh)?;
+        Ok(hkdf32(&*ecdh_shared(&self.ecdh, &public), b"seres-pair-v1"))
+    }
+
+    pub fn fingerprint(&self) -> String {
+        fingerprint(&self.pub_ecdh, &self.pub_sign)
+    }
+}
+
+// ---------------------------------------------------------------- account
+
+pub struct AccountKeys {
+    pub auth_hash: String,
+    pub wrap_key: Zeroizing<[u8; 32]>,
+}
+
+pub fn derive_account_keys(password: &str, salt_b64: &str, iterations: u32) -> Result<AccountKeys> {
+    if !(MIN_ITERATIONS..=MAX_ITERATIONS).contains(&iterations) {
+        return Err(CryptoError("Invalid KDF iterations"));
+    }
+    derive_account_keys_unchecked(password, salt_b64, iterations)
+}
+
+/// Without the iteration limits (recovery codes use 100,000; tests use fewer).
+pub fn derive_account_keys_unchecked(
+    password: &str,
+    salt_b64: &str,
+    iterations: u32,
+) -> Result<AccountKeys> {
+    let salt = from_b64(salt_b64)?;
+    if salt.len() < MIN_SALT_BYTES {
+        return Err(CryptoError("Invalid KDF salt"));
+    }
+    let mut master = Zeroizing::new([0u8; 32]);
+    pbkdf2::pbkdf2_hmac::<Sha256>(password.as_bytes(), &salt, iterations, master.as_mut());
+    let auth = hkdf32(&*master, b"seres-auth-v1");
+    let wrap_key = hkdf32(&*master, b"seres-keywrap-v1");
+    Ok(AccountKeys {
+        auth_hash: to_b64(&*auth),
+        wrap_key,
+    })
+}
+
+#[derive(Deserialize)]
+struct IdentityBlob {
+    v: Option<u8>,
+    #[serde(default)]
+    unbound: bool,
+    iv: String,
+    ct: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RawKeys {
+    ecdh: String,
+    sign: String,
+}
+
+impl Drop for RawKeys {
+    fn drop(&mut self) {
+        self.ecdh.zeroize();
+        self.sign.zeroize();
+    }
+}
+
+fn identity_aad(user_id: &str, pub_ecdh: &str, pub_sign: &str, unbound: bool) -> Vec<u8> {
+    let who = if unbound { "unbound" } else { user_id };
+    ["seres-identity-v2", who, pub_ecdh, pub_sign]
+        .join("|")
+        .into_bytes()
+}
+
+/// Opens `enc_private` (format 1 or 2) and checks the keys against the public keys.
+pub fn unlock_identity(
+    user_id: &str,
+    enc_private: &str,
+    wrap_key: &[u8],
+    pub_ecdh: &str,
+    pub_sign: &str,
+) -> Result<Identity> {
+    let blob: IdentityBlob =
+        serde_json::from_str(enc_private).map_err(|_| CryptoError("Invalid identity"))?;
+    let aad = match blob.v {
+        Some(2) => {
+            if !blob.unbound && user_id.is_empty() {
+                return Err(CryptoError("Missing userId for identity decryption"));
+            }
+            identity_aad(user_id, pub_ecdh, pub_sign, blob.unbound)
+        }
+        Some(1) | None => b"seres-identity-v1".to_vec(),
+        _ => return Err(CryptoError("Unsupported identity version")),
+    };
+    let plain = aes_decrypt(wrap_key, &from_b64(&blob.iv)?, &aad, &from_b64(&blob.ct)?)?;
+    let keys: RawKeys =
+        serde_json::from_slice(&plain).map_err(|_| CryptoError("Invalid identity"))?;
+    let ecdh = Zeroizing::new(from_b64(&keys.ecdh)?);
+    let sign = Zeroizing::new(from_b64(&keys.sign)?);
+    Identity::from_raw(user_id, &ecdh, &sign, pub_ecdh, pub_sign)
+}
+
+/// Encrypts the private keys in format 1 (what the server stores for now; the apps only read format 1).
+pub fn encrypt_private_keys(identity: &Identity, wrap_key: &[u8]) -> Result<String> {
+    let plain = Zeroizing::new(
+        serde_json::to_vec(&RawKeys {
+            ecdh: to_b64(&identity.ecdh_pkcs8),
+            sign: to_b64(&identity.sign_pkcs8),
+        })
+        .map_err(|_| CryptoError("Encoding failed"))?,
+    );
+    let iv = random_bytes::<12>();
+    let ct = aes_encrypt(wrap_key, &iv, b"seres-identity-v1", &plain)?;
+    Ok(serde_json::json!({"v": 1, "iv": to_b64(&iv), "ct": to_b64(&ct)}).to_string())
+}
+
+/// What the server stores for a new account (or an account from before E2EE).
+#[derive(Debug, Serialize)]
+pub struct KeyBundle {
+    pub pub_ecdh: String,
+    pub pub_sign: String,
+    pub enc_private: String,
+}
+
+pub fn generate_identity(user_id: &str) -> Result<Identity> {
+    let ecdh = SecretKey::random(&mut OsRng);
+    let sign = SecretKey::random(&mut OsRng);
+    let ecdh_pkcs8 = ecdh
+        .to_pkcs8_der()
+        .map_err(|_| CryptoError("Key export failed"))?;
+    let sign_pkcs8 = sign
+        .to_pkcs8_der()
+        .map_err(|_| CryptoError("Key export failed"))?;
+    let pub_ecdh = spki_of(&ecdh)?;
+    let pub_sign = spki_of(&sign)?;
+    Identity::from_raw(
+        user_id,
+        ecdh_pkcs8.as_bytes(),
+        sign_pkcs8.as_bytes(),
+        &pub_ecdh,
+        &pub_sign,
+    )
+}
+
+pub fn create_key_bundle(wrap_key: &[u8]) -> Result<(KeyBundle, Identity)> {
+    let identity = generate_identity("")?;
+    let bundle = KeyBundle {
+        pub_ecdh: identity.pub_ecdh.clone(),
+        pub_sign: identity.pub_sign.clone(),
+        enc_private: encrypt_private_keys(&identity, wrap_key)?,
+    };
+    Ok((bundle, identity))
+}
+
+// ---------------------------------------------------------------- linking
+
+const LINK_INFO: &[u8] = b"seres-link-v1";
+
+/// The new device's one-time key pair; the public key goes into the QR code.
+pub struct LinkKeyPair {
+    secret: SecretKey,
+    pub public: String,
+}
+
+impl LinkKeyPair {
+    pub fn generate() -> Result<Self> {
+        let secret = SecretKey::random(&mut OsRng);
+        let public = spki_of(&secret)?;
+        Ok(Self { secret, public })
+    }
+
+    pub fn from_pkcs8(pkcs8: &[u8]) -> Result<Self> {
+        let secret =
+            SecretKey::from_pkcs8_der(pkcs8).map_err(|_| CryptoError("Invalid private key"))?;
+        let public = spki_of(&secret)?;
+        Ok(Self { secret, public })
+    }
+}
+
+fn link_key(secret: &SecretKey, public_b64: &str) -> Result<Zeroizing<[u8; 32]>> {
+    let public = import_ecdh_public(public_b64)?;
+    Ok(hkdf32(&*ecdh_shared(secret, &public), LINK_INFO))
+}
+
+/// SHA-256 (base64url) of the new device's public key, for the `#k=` part of the link.
+pub fn link_pub_hash(pub_b64: &str) -> String {
+    to_b64url(&sha256(pub_b64.as_bytes()))
+}
+
+/// Six digits both devices show, made from the new device's public key.
+pub fn link_check_code(pub_b64: &str) -> String {
+    let digest = sha256(format!("seres-link-check-v1|{pub_b64}").as_bytes());
+    let value = ((u32::from(digest[0]) << 16) | (u32::from(digest[1]) << 8) | u32::from(digest[2]))
+        % 1_000_000;
+    let digits = format!("{value:06}");
+    format!("{} {}", &digits[..3], &digits[3..])
+}
+
+fn link_aad(user_id: &str, device_pub: &str, epub: &str) -> Vec<u8> {
+    ["seres-link-v2", user_id, device_pub, epub]
+        .join("|")
+        .into_bytes()
+}
+
+fn link_signing_input(
+    user_id: &str,
+    device_pub: &str,
+    epub: &str,
+    ecdh: &str,
+    sign: &str,
+) -> Vec<u8> {
+    ["seres-link-seal-v2", user_id, device_pub, epub, ecdh, sign]
+        .join("\n")
+        .into_bytes()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SealedIdentity {
+    pub epub: String,
+    pub iv: String,
+    pub ct: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<serde_json::Value>,
+}
+
+/// Main device: seals the account keys for a new device. `legacy` for the
+/// iOS/Android app (format 1, compared by the six-digit check code).
+pub fn seal_identity(
+    identity: &Identity,
+    device_pub: &str,
+    legacy: bool,
+) -> Result<SealedIdentity> {
+    let ephemeral = SecretKey::random(&mut OsRng);
+    let epub = spki_of(&ephemeral)?;
+    let key = link_key(&ephemeral, device_pub)?;
+    let iv = random_bytes::<12>();
+    let ecdh_b64 = Zeroizing::new(to_b64(&identity.ecdh_pkcs8));
+    let sign_b64 = Zeroizing::new(to_b64(&identity.sign_pkcs8));
+    let (plain, aad) = if legacy {
+        let plain = serde_json::json!({"ecdh": *ecdh_b64, "sign": *sign_b64}).to_string();
+        (Zeroizing::new(plain), LINK_INFO.to_vec())
+    } else {
+        let sig = sign(
+            &identity.sign,
+            &link_signing_input(&identity.user_id, device_pub, &epub, &ecdh_b64, &sign_b64),
+        );
+        let plain = serde_json::json!({"v": 2, "ecdh": *ecdh_b64, "sign": *sign_b64, "sig": sig})
+            .to_string();
+        (
+            Zeroizing::new(plain),
+            link_aad(&identity.user_id, device_pub, &epub),
+        )
+    };
+    let ct = aes_encrypt(&*key, &iv, &aad, plain.as_bytes())?;
+    Ok(SealedIdentity {
+        epub,
+        iv: to_b64(&iv),
+        ct: to_b64(&ct),
+        trust: None,
+    })
+}
+
+#[derive(Deserialize)]
+struct SealedKeys {
+    v: Option<u8>,
+    ecdh: String,
+    sign: String,
+    sig: Option<String>,
+}
+
+impl Drop for SealedKeys {
+    fn drop(&mut self) {
+        self.ecdh.zeroize();
+        self.sign.zeroize();
+    }
+}
+
+/// New device: opens what the main device sealed (format 2 with signature,
+/// or format 1 from the iOS/Android app) and checks the keys.
+pub fn open_sealed_identity(
+    user_id: &str,
+    pair: &LinkKeyPair,
+    sealed: &SealedIdentity,
+    pub_ecdh: &str,
+    pub_sign: &str,
+) -> Result<Identity> {
+    let key = link_key(&pair.secret, &sealed.epub)?;
+    let iv = from_b64(&sealed.iv)?;
+    let ct = from_b64(&sealed.ct)?;
+    let (plain, legacy) = match aes_decrypt(
+        &*key,
+        &iv,
+        &link_aad(user_id, &pair.public, &sealed.epub),
+        &ct,
+    ) {
+        Ok(plain) => (plain, false),
+        Err(error) => match aes_decrypt(&*key, &iv, LINK_INFO, &ct) {
+            Ok(plain) => (plain, true),
+            Err(_) => return Err(error),
+        },
+    };
+    let keys: SealedKeys =
+        serde_json::from_slice(&plain).map_err(|_| CryptoError("Invalid sealed identity"))?;
+    if !legacy {
+        let sig = keys.sig.as_deref().unwrap_or("");
+        if keys.v != Some(2) || sig.is_empty() {
+            return Err(CryptoError("Missing sealed identity signature"));
+        }
+        let input = link_signing_input(user_id, &pair.public, &sealed.epub, &keys.ecdh, &keys.sign);
+        if !verify(pub_sign, &input, sig) {
+            return Err(CryptoError("Invalid sealed identity signature"));
+        }
+    }
+    let ecdh = Zeroizing::new(from_b64(&keys.ecdh)?);
+    let sign_raw = Zeroizing::new(from_b64(&keys.sign)?);
+    Identity::from_raw(user_id, &ecdh, &sign_raw, pub_ecdh, pub_sign)
+}
+
+// ------------------------------------------------------------ fingerprints
+
+/// Hex fingerprint of a user's identity keys.
+pub fn fingerprint(pub_ecdh: &str, pub_sign: &str) -> String {
+    let digest = sha256(format!("seres-fp-v1|{pub_ecdh}|{pub_sign}").as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 60-digit security code two people can compare.
+pub fn safety_number(fp_a: &str, fp_b: &str) -> String {
+    let (first, second) = if fp_a <= fp_b {
+        (fp_a, fp_b)
+    } else {
+        (fp_b, fp_a)
+    };
+    let digest = Sha512::digest(format!("seres-safety-v1|{first}|{second}").as_bytes());
+    (0..12)
+        .map(|i| {
+            let value = u32::from_be_bytes([
+                digest[i * 4],
+                digest[i * 4 + 1],
+                digest[i * 4 + 2],
+                digest[i * 4 + 3],
+            ]);
+            format!("{:05}", value % 100_000)
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+// --------------------------------------------------------------- messages
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WrappedKey {
+    pub iv: String,
+    pub k: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Envelope {
+    pub v: u8,
+    pub iv: String,
+    pub ct: String,
+    pub sig: String,
+    pub keys: BTreeMap<String, WrappedKey>,
+}
+
+/// A message key another member wrapped again for this account (after a reset).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedKey {
+    pub iv: String,
+    pub k: String,
+    pub from_pub: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicKeys {
+    pub id: String,
+    pub pub_ecdh: String,
+    pub pub_sign: String,
+}
+
+fn signing_input(
+    chat_id: &str,
+    message_id: &str,
+    sender_id: &str,
+    iv: &str,
+    ct: &str,
+    keys: &BTreeMap<String, WrappedKey>,
+) -> Vec<u8> {
+    // BTreeMap iterates sorted by id like Object.keys(...).sort() (UTF-16 order
+    // and byte order are the same for the ids the server makes).
+    let wrapped = keys
+        .iter()
+        .map(|(id, key)| format!("{id}:{}:{}", key.iv, key.k))
+        .collect::<Vec<_>>()
+        .join(",");
+    [
+        "seres-sig-v1",
+        chat_id,
+        message_id,
+        sender_id,
+        iv,
+        ct,
+        &wrapped,
+    ]
+    .join("\n")
+    .into_bytes()
+}
+
+fn content_aad(chat_id: &str, message_id: &str, sender_id: &str) -> Vec<u8> {
+    ["seres-msg-v1", chat_id, message_id, sender_id]
+        .join("|")
+        .into_bytes()
+}
+
+fn key_aad(message_id: &str, recipient_id: &str) -> Vec<u8> {
+    ["seres-key-v1", message_id, recipient_id]
+        .join("|")
+        .into_bytes()
+}
+
+fn share_aad(message_id: &str, recipient_id: &str) -> Vec<u8> {
+    ["seres-share-v1", message_id, recipient_id]
+        .join("|")
+        .into_bytes()
+}
+
+/// Encrypts message content (JSON bytes) for every member, the sender included.
+pub fn encrypt_message(
+    identity: &Identity,
+    chat_id: &str,
+    message_id: &str,
+    content: &[u8],
+    members: &[PublicKeys],
+) -> Result<Envelope> {
+    let message_key = Zeroizing::new(random_bytes::<32>());
+    let iv = random_bytes::<12>();
+    let ct = aes_encrypt(
+        &*message_key,
+        &iv,
+        &content_aad(chat_id, message_id, &identity.user_id),
+        content,
+    )?;
+    let mut keys = BTreeMap::new();
+    for member in members {
+        let wrap_iv = random_bytes::<12>();
+        let pair = identity.pair_key(&member.pub_ecdh)?;
+        let wrapped = aes_encrypt(
+            &*pair,
+            &wrap_iv,
+            &key_aad(message_id, &member.id),
+            &*message_key,
+        )?;
+        keys.insert(
+            member.id.clone(),
+            WrappedKey {
+                iv: to_b64(&wrap_iv),
+                k: to_b64(&wrapped),
+            },
+        );
+    }
+    let iv_b64 = to_b64(&iv);
+    let ct_b64 = to_b64(&ct);
+    let sig = sign(
+        &identity.sign,
+        &signing_input(
+            chat_id,
+            message_id,
+            &identity.user_id,
+            &iv_b64,
+            &ct_b64,
+            &keys,
+        ),
+    );
+    Ok(Envelope {
+        v: 1,
+        iv: iv_b64,
+        ct: ct_b64,
+        sig,
+        keys,
+    })
+}
+
+fn verify_envelope(
+    chat_id: &str,
+    message_id: &str,
+    sender: &PublicKeys,
+    envelope: &Envelope,
+) -> Result<()> {
+    let input = signing_input(
+        chat_id,
+        message_id,
+        &sender.id,
+        &envelope.iv,
+        &envelope.ct,
+        &envelope.keys,
+    );
+    if verify(&sender.pub_sign, &input, &envelope.sig) {
+        Ok(())
+    } else {
+        Err(CryptoError("Invalid signature"))
+    }
+}
+
+fn message_key_bytes(
+    identity: &Identity,
+    message_id: &str,
+    sender: &PublicKeys,
+    envelope: &Envelope,
+    shares: &[SharedKey],
+) -> Result<Zeroizing<Vec<u8>>> {
+    for share in shares {
+        if share.from_pub.is_empty() || share.iv.is_empty() || share.k.is_empty() {
+            continue;
+        }
+        let attempt = (|| {
+            let pair = identity.pair_key(&share.from_pub)?;
+            aes_decrypt(
+                &*pair,
+                &from_b64(&share.iv)?,
+                &share_aad(message_id, &identity.user_id),
+                &from_b64(&share.k)?,
+            )
+        })();
+        // A broken or forged share is skipped.
+        if let Ok(key) = attempt {
+            return Ok(key);
+        }
+    }
+    if let Some(mine) = envelope.keys.get(&identity.user_id) {
+        let pair = identity.pair_key(&sender.pub_ecdh)?;
+        return aes_decrypt(
+            &*pair,
+            &from_b64(&mine.iv)?,
+            &key_aad(message_id, &identity.user_id),
+            &from_b64(&mine.k)?,
+        );
+    }
+    Err(CryptoError("Message was not encrypted for this account"))
+}
+
+/// Verifies the sender's signature and decrypts; returns the content's JSON bytes.
+pub fn decrypt_message(
+    identity: &Identity,
+    chat_id: &str,
+    message_id: &str,
+    sender: &PublicKeys,
+    envelope: &Envelope,
+    shares: &[SharedKey],
+) -> Result<Zeroizing<Vec<u8>>> {
+    verify_envelope(chat_id, message_id, sender, envelope)?;
+    let key = message_key_bytes(identity, message_id, sender, envelope, shares)?;
+    aes_decrypt(
+        &key,
+        &from_b64(&envelope.iv)?,
+        &content_aad(chat_id, message_id, &sender.id),
+        &from_b64(&envelope.ct)?,
+    )
+}
+
+/// Wraps the key of a readable message for a member who reset their keys.
+#[allow(clippy::too_many_arguments)]
+pub fn share_message_key(
+    identity: &Identity,
+    chat_id: &str,
+    message_id: &str,
+    sender: &PublicKeys,
+    envelope: &Envelope,
+    recipient_id: &str,
+    recipient_pub_ecdh: &str,
+    own_shares: &[SharedKey],
+) -> Result<WrappedKey> {
+    if !envelope.keys.contains_key(recipient_id) {
+        return Err(CryptoError("Recipient is not in message envelope"));
+    }
+    verify_envelope(chat_id, message_id, sender, envelope)?;
+    let raw = message_key_bytes(identity, message_id, sender, envelope, own_shares)?;
+    let iv = random_bytes::<12>();
+    let pair = identity.pair_key(recipient_pub_ecdh)?;
+    let wrapped = aes_encrypt(&*pair, &iv, &share_aad(message_id, recipient_id), &raw)?;
+    Ok(WrappedKey {
+        iv: to_b64(&iv),
+        k: to_b64(&wrapped),
+    })
+}
+
+// ------------------------------------------------------------ attachments
+
+const FILE_AAD: &[u8] = b"seres-file-v1";
+
+pub struct EncryptedFile {
+    pub data: Vec<u8>,
+    pub key: String,
+    pub iv: String,
+}
+
+pub fn encrypt_file(data: &[u8]) -> Result<EncryptedFile> {
+    let key = Zeroizing::new(random_bytes::<32>());
+    let iv = random_bytes::<12>();
+    let ct = aes_encrypt(&*key, &iv, FILE_AAD, data)?;
+    Ok(EncryptedFile {
+        data: ct,
+        key: to_b64(&*key),
+        iv: to_b64(&iv),
+    })
+}
+
+pub fn decrypt_file(data: &[u8], key_b64: &str, iv_b64: &str) -> Result<Vec<u8>> {
+    let key = Zeroizing::new(from_b64(key_b64)?);
+    aes_decrypt(&key, &from_b64(iv_b64)?, FILE_AAD, data).map(|plain| plain.to_vec())
+}
+
+// ------------------------------------------------------------------ calls
+
+fn call_signing_input(call_id: &str, from_id: &str, to_id: &str, kind: &str, sdp: &str) -> Vec<u8> {
+    ["seres-call-v1", call_id, from_id, to_id, kind, sdp]
+        .join("\n")
+        .into_bytes()
+}
+
+pub fn sign_call(identity: &Identity, call_id: &str, to_id: &str, kind: &str, sdp: &str) -> String {
+    sign(
+        &identity.sign,
+        &call_signing_input(call_id, &identity.user_id, to_id, kind, sdp),
+    )
+}
+
+pub fn verify_call(
+    from_pub_sign: &str,
+    call_id: &str,
+    from_id: &str,
+    to_id: &str,
+    kind: &str,
+    sdp: &str,
+    sig: &str,
+) -> bool {
+    verify(
+        from_pub_sign,
+        &call_signing_input(call_id, from_id, to_id, kind, sdp),
+        sig,
+    )
+}
+
+// ----------------------------------------------------------- backup codes
+
+/// Accepts codes with or without dashes, spaces or lower case: (slot, code).
+pub fn normalize_code(input: &str) -> Option<(String, String)> {
+    let plain: String = input
+        .to_uppercase()
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect();
+    if plain.chars().count() != 16 || plain.chars().any(|c| !CODE_ALPHABET.contains(c)) {
+        return None;
+    }
+    let groups: Vec<&str> = (0..4).map(|i| &plain[i * 4..i * 4 + 4]).collect();
+    Some((plain[..4].to_string(), groups.join("-")))
+}
+
+fn random_code() -> String {
+    let alphabet: Vec<char> = CODE_ALPHABET.chars().collect();
+    // 256 is a multiple of 32, so taking the byte modulo 32 is unbiased.
+    let chars: Vec<char> = random_bytes::<16>()
+        .iter()
+        .map(|b| alphabet[usize::from(*b) % 32])
+        .collect();
+    chars
+        .chunks(4)
+        .map(|c| c.iter().collect::<String>())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// What the server stores for one backup code.
+#[derive(Debug, Serialize)]
+pub struct StoredCode {
+    pub slot: String,
+    pub kdf_salt: String,
+    pub auth_hash: String,
+    pub enc_private: String,
+}
+
+/// Ten new backup codes: the codes to show once and what the server stores.
+pub fn create_recovery_codes(identity: &Identity) -> Result<(Vec<String>, Vec<StoredCode>)> {
+    let mut codes: Vec<String> = Vec::new();
+    while codes.len() < 10 {
+        let code = random_code();
+        if codes.iter().any(|c| c[..4] == code[..4]) {
+            continue;
+        }
+        codes.push(code);
+    }
+    let mut stored = Vec::new();
+    for code in &codes {
+        let salt = new_salt();
+        let keys = derive_code_keys(code, &salt)?;
+        stored.push(StoredCode {
+            slot: code[..4].to_string(),
+            kdf_salt: salt,
+            auth_hash: keys.auth_hash,
+            enc_private: encrypt_private_keys(identity, &*keys.wrap_key)?,
+        });
+    }
+    Ok((codes, stored))
+}
+
+pub fn derive_code_keys(code: &str, salt_b64: &str) -> Result<AccountKeys> {
+    derive_account_keys_unchecked(code, salt_b64, RECOVERY_ITERATIONS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_is_forgiving() {
+        assert_eq!(from_b64("aGk").unwrap(), b"hi");
+        assert_eq!(from_b64("aGk=").unwrap(), b"hi");
+        assert_eq!(from_b64("-_8").unwrap(), from_b64("+/8=").unwrap());
+        assert!(from_b64("!!").is_err());
+    }
+
+    #[test]
+    fn messages_round_trip_and_reject_tampering() {
+        let alice = generate_identity("alice").unwrap();
+        let bob = generate_identity("bob").unwrap();
+        let members = [
+            PublicKeys {
+                id: "alice".into(),
+                pub_ecdh: alice.pub_ecdh.clone(),
+                pub_sign: alice.pub_sign.clone(),
+            },
+            PublicKeys {
+                id: "bob".into(),
+                pub_ecdh: bob.pub_ecdh.clone(),
+                pub_sign: bob.pub_sign.clone(),
+            },
+        ];
+        let envelope = encrypt_message(&alice, "c1", "m1", br#"{"text":"hi"}"#, &members).unwrap();
+        let plain = decrypt_message(&bob, "c1", "m1", &members[0], &envelope, &[]).unwrap();
+        assert_eq!(&plain[..], br#"{"text":"hi"}"#);
+        // Another chat or message id breaks the signature.
+        assert!(decrypt_message(&bob, "c2", "m1", &members[0], &envelope, &[]).is_err());
+        let mut forged = envelope.clone();
+        forged.ct = to_b64(b"nope");
+        assert!(decrypt_message(&bob, "c1", "m1", &members[0], &forged, &[]).is_err());
+    }
+
+    #[test]
+    fn stored_identity_round_trips() {
+        let alice = generate_identity("alice").unwrap();
+        let back = Identity::from_stored(&alice.to_stored()).unwrap();
+        assert_eq!(back.fingerprint(), alice.fingerprint());
+        let wrap = random_bytes::<32>();
+        let enc = encrypt_private_keys(&alice, &wrap).unwrap();
+        let unlocked =
+            unlock_identity("alice", &enc, &wrap, &alice.pub_ecdh, &alice.pub_sign).unwrap();
+        assert_eq!(unlocked.user_id, "alice");
+    }
+
+    #[test]
+    fn link_seal_round_trips_in_both_formats() {
+        let alice = generate_identity("alice").unwrap();
+        let device = LinkKeyPair::generate().unwrap();
+        for legacy in [false, true] {
+            let sealed = seal_identity(&alice, &device.public, legacy).unwrap();
+            let opened =
+                open_sealed_identity("alice", &device, &sealed, &alice.pub_ecdh, &alice.pub_sign)
+                    .unwrap();
+            assert_eq!(opened.fingerprint(), alice.fingerprint());
+        }
+        // Sealed for one account, opened as another: refused.
+        let sealed = seal_identity(&alice, &device.public, false).unwrap();
+        assert!(open_sealed_identity(
+            "mallory",
+            &device,
+            &sealed,
+            &alice.pub_ecdh,
+            &alice.pub_sign
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn backup_codes_are_normalised() {
+        assert_eq!(
+            normalize_code("k7qf 2m9x-hp4c zt8b"),
+            Some(("K7QF".into(), "K7QF-2M9X-HP4C-ZT8B".into()))
+        );
+        assert_eq!(normalize_code("K7QF-2M9X-HP4C-ZT80"), None);
+        let code = random_code();
+        assert_eq!(normalize_code(&code).map(|c| c.1), Some(code));
+    }
+}
