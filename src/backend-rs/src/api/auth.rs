@@ -52,7 +52,7 @@ pub(crate) async fn current_user(state: &AppState, headers: &HeaderMap) -> Optio
     let token = cookie_value(headers, SESSION_COOKIE)?;
     let token_hash = hash_token(&token);
     let row = crate::database::query(
-        "SELECT u.*, s.last_seen AS session_seen FROM user_sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>? AND s.approved=1",
+        "SELECT u.*, s.last_seen AS session_seen FROM user_sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>? AND s.approved=1 AND u.banned_at IS NULL",
     )
     .bind(&token_hash)
     .bind(now_iso())
@@ -107,7 +107,7 @@ pub(crate) fn session_hash(headers: &HeaderMap) -> Option<String> {
     cookie_value(headers, SESSION_COOKIE).map(|token| hash_token(&token))
 }
 
-fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+pub(crate) fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     headers.get_all(header::COOKIE).iter().find_map(|header| {
         header.to_str().ok()?.split(';').find_map(|part| {
             let (key, value) = part.trim().split_once('=')?;
@@ -827,6 +827,15 @@ pub(crate) async fn create_session(
         Ok(Some(v)) => v,
         _ => return error("Account not found", StatusCode::INTERNAL_SERVER_ERROR),
     };
+    // An administrator suspended this account (admin panel).
+    if user
+        .try_get::<Option<String>, _>("banned_at")
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return error("This account has been suspended", StatusCode::FORBIDDEN);
+    }
     let token = format!("{}.{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let created = now_iso();
     let user_agent = headers

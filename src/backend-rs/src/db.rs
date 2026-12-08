@@ -31,6 +31,9 @@ const COLUMN_UPGRADES: &[(&str, &[(&str, &str)])] = &[
             ("main_session", "TEXT"),
             // Short text shown under the profile, like WhatsApp's "About".
             ("status_text", "TEXT"),
+            // Set by an administrator: the account can't log in.
+            ("banned_at", "TEXT"),
+            ("ban_reason", "TEXT"),
         ],
     ),
     // Per device: when it was last used and which browser / system it is.
@@ -330,6 +333,16 @@ pub async fn connect(path: &Path) -> Result<Db> {
         .execute(&pool).await?;
     crate::database::query("CREATE TRIGGER IF NOT EXISTS apns_call_stopped_ringing AFTER UPDATE OF state ON call_participants WHEN OLD.state='ringing' AND NEW.state!='ringing' AND EXISTS (SELECT 1 FROM apns_tokens WHERE user_id=NEW.user_id AND kind='voip') BEGIN INSERT INTO apns_call_ends(call_id,user_id,created_at) VALUES(NEW.call_id,NEW.user_id,strftime('%Y-%m-%dT%H:%M:%SZ','now')); END")
         .execute(&pool).await?;
+    // Admin panel (Microsoft sign-in): pending sign-ins, sessions, audit log.
+    crate::database::raw_sql(
+        "CREATE TABLE IF NOT EXISTS admin_login_states (state_hash TEXT PRIMARY KEY, nonce TEXT NOT NULL, verifier TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS admin_sessions (token_hash TEXT PRIMARY KEY, csrf TEXT NOT NULL, oid TEXT NOT NULL, name TEXT, upn TEXT, ip TEXT, user_agent TEXT, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, last_seen TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS admin_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, admin_oid TEXT, admin_name TEXT, action TEXT NOT NULL, target TEXT, detail TEXT, ip TEXT);
+         CREATE INDEX IF NOT EXISTS idx_admin_audit_at ON admin_audit(at);",
+    )
+    .execute(&pool)
+    .await
+    .context("create admin tables")?;
     crate::database::query("CREATE TABLE IF NOT EXISTS user_settings (user_id TEXT PRIMARY KEY, show_last_seen INTEGER NOT NULL DEFAULT 1)")
         .execute(&pool).await?;
     crate::database::query("INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1')")
@@ -435,12 +448,19 @@ async fn ensure_columns(pool: &Db, table: &str, columns: &[(&str, &str)]) -> Res
             } else {
                 (*definition).to_owned()
             };
-            crate::database::query(&format!(
+            let added = crate::database::query(&format!(
                 "ALTER TABLE {table} ADD COLUMN {name} {definition}"
             ))
             .execute(pool)
-            .await
-            .with_context(|| format!("add {table}.{name}"))?;
+            .await;
+            // The admin container may start at the same time on the same
+            // database and add the column first: that is fine.
+            if let Err(err) = added
+                // SQLite: "duplicate column name", MariaDB: "Duplicate column name".
+                && !err.to_string().to_ascii_lowercase().contains("duplicate column name")
+            {
+                return Err(err).with_context(|| format!("add {table}.{name}"));
+            }
         }
     }
     Ok(())

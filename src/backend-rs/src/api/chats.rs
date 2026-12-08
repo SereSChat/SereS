@@ -1253,80 +1253,7 @@ async fn delete_chat_for(state: &AppState, me: &User, chat_id: &str) -> axum::re
             Err(_) => return db_error(),
         };
         if remaining.is_empty() {
-            if crate::database::query(
-                "DELETE FROM message_key_shares WHERE message_id IN (SELECT id FROM messages WHERE chat_id=?)",
-            )
-            .bind(chat_id)
-            .execute(&mut *tx)
-            .await
-            .is_err()
-                || crate::database::query("DELETE FROM receipts WHERE chat_id=?")
-                    .bind(chat_id)
-                    .execute(&mut *tx)
-                    .await
-                    .is_err()
-                || crate::database::query("DELETE FROM scheduled_messages WHERE chat_id=?")
-                    .bind(chat_id)
-                    .execute(&mut *tx)
-                    .await
-                    .is_err()
-                || crate::database::query("DELETE FROM group_bans WHERE chat_id=?")
-                    .bind(chat_id)
-                    .execute(&mut *tx)
-                    .await
-                    .is_err()
-                || crate::database::query(
-                    "DELETE FROM call_signals WHERE call_id IN (SELECT id FROM calls WHERE chat_id=?)",
-                )
-                .bind(chat_id)
-                .execute(&mut *tx)
-                .await
-                .is_err()
-                || crate::database::query(
-                    "DELETE FROM call_participants WHERE call_id IN (SELECT id FROM calls WHERE chat_id=?)",
-                )
-                .bind(chat_id)
-                .execute(&mut *tx)
-                .await
-                .is_err()
-                || crate::database::query("DELETE FROM calls WHERE chat_id=?")
-                    .bind(chat_id)
-                    .execute(&mut *tx)
-                    .await
-                    .is_err()
-                || crate::database::query("DELETE FROM group_avatars WHERE chat_id=?")
-                    .bind(chat_id)
-                    .execute(&mut *tx)
-                    .await
-                    .is_err()
-                || crate::database::query(
-                    "DELETE FROM file_blobs WHERE id IN (SELECT id FROM files WHERE chat_id=?)",
-                )
-                .bind(chat_id)
-                .execute(&mut *tx)
-                .await
-                .is_err()
-                || crate::database::query("DELETE FROM files WHERE chat_id=?")
-                    .bind(chat_id)
-                    .execute(&mut *tx)
-                    .await
-                    .is_err()
-                || crate::database::query("DELETE FROM pinned_messages WHERE chat_id=?")
-                    .bind(chat_id)
-                    .execute(&mut *tx)
-                    .await
-                    .is_err()
-                || crate::database::query("DELETE FROM messages WHERE chat_id=?")
-                    .bind(chat_id)
-                    .execute(&mut *tx)
-                    .await
-                    .is_err()
-                || crate::database::query("DELETE FROM chats WHERE id=?")
-                    .bind(chat_id)
-                    .execute(&mut *tx)
-                    .await
-                    .is_err()
-            {
+            if purge_chat(&mut tx, chat_id).await.is_err() {
                 return db_error();
             }
         } else {
@@ -1395,6 +1322,34 @@ async fn delete_chat_for(state: &AppState, me: &User, chat_id: &str) -> axum::re
         crate::api::apns::calls_stopped_ringing(state.db.clone(), None);
     }
     json_ok(json!({"message":"Chat deleted successfully"})).into_response()
+}
+/// Removes a chat and everything stored for it (messages, files, calls, ...).
+pub(crate) async fn purge_chat(
+    tx: &mut crate::database::Tx,
+    chat_id: &str,
+) -> Result<(), sqlx::Error> {
+    for sql in [
+        "DELETE FROM message_key_shares WHERE message_id IN (SELECT id FROM messages WHERE chat_id=?)",
+        "DELETE FROM receipts WHERE chat_id=?",
+        "DELETE FROM scheduled_messages WHERE chat_id=?",
+        "DELETE FROM group_bans WHERE chat_id=?",
+        "DELETE FROM call_signals WHERE call_id IN (SELECT id FROM calls WHERE chat_id=?)",
+        "DELETE FROM call_participants WHERE call_id IN (SELECT id FROM calls WHERE chat_id=?)",
+        "DELETE FROM calls WHERE chat_id=?",
+        "DELETE FROM group_avatars WHERE chat_id=?",
+        "DELETE FROM file_blobs WHERE id IN (SELECT id FROM files WHERE chat_id=?)",
+        "DELETE FROM files WHERE chat_id=?",
+        "DELETE FROM pinned_messages WHERE chat_id=?",
+        "DELETE FROM messages WHERE chat_id=?",
+        "DELETE FROM chat_members WHERE chat_id=?",
+        "DELETE FROM chats WHERE id=?",
+    ] {
+        crate::database::query(sql)
+            .bind(chat_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    Ok(())
 }
 async fn target_member(pool: &SqlitePool, body: &Value) -> ApiResult<(String, String)> {
     let name = body

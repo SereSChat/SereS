@@ -126,6 +126,32 @@ including profile pictures and attachments, is kept in `./data`, the settings an
 - The container uses the host's network (`network_mode: host`, Linux), so a mail server and the
   TURN server on the same machine are reached at `localhost` as before.
 
+## 🛠️ Admin panel (own container, Microsoft sign-in)
+
+The admin panel runs as its own container (`seres-admin`) on its own address, e.g.
+`https://admin.example.com`. The chat server never serves it. Sign-in works only with a Microsoft
+account of your organization (Microsoft Entra ID, single tenant), and only for the accounts you
+allow (object IDs and/or an app role).
+
+```bash
+./deploy/setup-admin.sh
+```
+
+The script explains the app registration in Entra, asks for tenant ID, client ID, client secret
+and the admins' object IDs, writes `admin.env` (never committed) and starts the container on
+`localhost:2323`. Publish that port under the admin domain (Cloudflare tunnel or reverse proxy).
+
+What it can do: overview numbers, search users, sign a user out (everywhere or one device), suspend
+and unsuspend, reset 2FA, reset profile picture / name / status, delete accounts, view and delete
+groups, and an audit log of every admin action. Messages stay end-to-end encrypted and can't be
+read there.
+
+Security: ID token signature, issuer, audience, tenant, nonce and expiry are checked; guest
+accounts are refused; Microsoft always asks for the password again. Admin sessions last at most
+2 hours (30 minutes idle), changes need a CSRF token and the panel's own origin, and deleting or
+resetting 2FA needs a sign-in from the last 15 minutes. Optional: `ADMIN_ALLOWED_IPS`. Recommended
+in Entra: "Assignment required" for the app and a Conditional Access policy that requires MFA.
+
 ## 📞 Voice calls (browser)
 
 - The 📞 button in a chat calls everyone in it; the others get a ringing card with *Answer* and

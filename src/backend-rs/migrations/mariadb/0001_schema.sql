@@ -343,3 +343,36 @@ CREATE TABLE IF NOT EXISTS user_settings (
     user_id VARCHAR(191) PRIMARY KEY,
     show_last_seen BIGINT NOT NULL DEFAULT 1
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_nopad_bin
+$$
+CREATE TABLE IF NOT EXISTS admin_login_states (
+    state_hash VARCHAR(191) PRIMARY KEY,
+    nonce LONGTEXT NOT NULL,
+    verifier LONGTEXT NOT NULL,
+    created_at LONGTEXT NOT NULL,
+    expires_at LONGTEXT NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_nopad_bin
+$$
+CREATE TABLE IF NOT EXISTS admin_sessions (
+    token_hash VARCHAR(191) PRIMARY KEY,
+    csrf LONGTEXT NOT NULL,
+    oid LONGTEXT NOT NULL,
+    name LONGTEXT,
+    upn LONGTEXT,
+    ip LONGTEXT,
+    user_agent LONGTEXT,
+    created_at LONGTEXT NOT NULL,
+    expires_at LONGTEXT NOT NULL,
+    last_seen LONGTEXT NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_nopad_bin
+$$
+CREATE TABLE IF NOT EXISTS admin_audit (
+    id BIGINT PRIMARY KEY AUTO_INCREMENT,
+    at VARCHAR(64) NOT NULL,
+    admin_oid LONGTEXT,
+    admin_name LONGTEXT,
+    action LONGTEXT NOT NULL,
+    target LONGTEXT,
+    detail LONGTEXT,
+    ip LONGTEXT,
+    INDEX idx_admin_audit_at (at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_nopad_bin

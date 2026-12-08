@@ -629,12 +629,12 @@ macro_rules! run {
                 $sqlite(r)
             }
             Ex::Pool(Db::MySql(pool)) => {
-                let sql = translate(&$self.sql);
+                let (sql, args) = for_mysql(&$self.sql, args);
                 let r = bind_mysql(sqlx::query(&sql), args).$method(pool).await?;
                 $mysql(r)
             }
             Ex::Tx(TxInner::MySql(tx)) => {
-                let sql = translate(&$self.sql);
+                let (sql, args) = for_mysql(&$self.sql, args);
                 let r = bind_mysql(sqlx::query(&sql), args)
                     .$method(&mut **tx)
                     .await?;
@@ -717,6 +717,64 @@ impl<T: Decode> QueryScalar<T> {
 
 /// Case-insensitive comparison like SQLite's NOCASE (no trailing-space padding).
 pub const MYSQL_NOCASE: &str = "utf8mb4_unicode_nopad_ci";
+
+/// SQL and values for MariaDB: rewritten spellings, and numbered
+/// placeholders (`?1`, `?2`, which MariaDB lacks) turned into plain `?` with
+/// the values repeated in the order they are used.
+fn for_mysql(sql: &str, args: Vec<Value>) -> (Arc<str>, Vec<Value>) {
+    let translated = translate(sql);
+    match numbered_placeholders(&translated) {
+        None => (translated, args),
+        Some((plain, order)) => {
+            let args = order
+                .into_iter()
+                .map(|i| args.get(i).cloned().unwrap_or(Value::Null))
+                .collect();
+            (plain.into(), args)
+        }
+    }
+}
+
+/// `?N` -> `?` plus the 0-based value index of every placeholder, or None
+/// when the SQL has no numbered placeholders.
+fn numbered_placeholders(sql: &str) -> Option<(String, Vec<usize>)> {
+    let mut out = String::with_capacity(sql.len());
+    let mut order = Vec::new();
+    let mut numbered = false;
+    let mut highest = 0usize;
+    for (is_code, part) in segments(sql) {
+        if !is_code {
+            out.push_str(part);
+            continue;
+        }
+        let bytes = part.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'?' {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                let index = if end > start {
+                    numbered = true;
+                    part[start..end].parse::<usize>().unwrap_or(1)
+                } else {
+                    highest + 1
+                };
+                highest = highest.max(index);
+                order.push(index.saturating_sub(1));
+                out.push('?');
+                i = end;
+            } else {
+                let ch = part[i..].chars().next().unwrap_or(' ');
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    numbered.then_some((out, order))
+}
 
 /// Rewrites the SQLite-only parts of `sql` for MariaDB. Results are cached,
 /// as nearly all queries are fixed strings.
@@ -922,6 +980,10 @@ fn translate_uncached(sql: &str) -> String {
             &format!("COLLATE {MYSQL_NOCASE}"),
         );
         p = replace_words(&p, &["autoincrement"], "AUTO_INCREMENT");
+        // SQLite's LIKE ignores case (ASCII); the binary collation would not.
+        p = replace_words(&p, &["not", "like"], "\u{1}");
+        p = replace_words(&p, &["like"], &format!("COLLATE {MYSQL_NOCASE} LIKE"));
+        p = p.replace('\u{1}', &format!("COLLATE {MYSQL_NOCASE} NOT LIKE"));
         // `key` (column of meta) is a reserved word in MariaDB.
         p = quote_key(&p);
         code.push_str(&p);
@@ -1063,7 +1125,10 @@ mod tests {
             let source = std::fs::read_to_string(&path).unwrap();
             for cap in literal.captures_iter(&source) {
                 let raw = continuation.replace_all(&cap[1], "");
-                let sql = raw.replace("\\\"", "\"").replace("\\n", "\n");
+                let sql = raw
+                    .replace("\\\"", "\"")
+                    .replace("\\n", "\n")
+                    .replace("\\\\", "\\");
                 let upper = sql.to_ascii_uppercase();
                 // SQLite-only: its own files, locks and the old per-chat history.
                 if ["PRAGMA", "SQLITE_", "ROWID", "BEGIN", "ROLLBACK", "CREATE ", "CONTENT,TIMESTAMP"]
@@ -1075,7 +1140,7 @@ mod tests {
                 {
                     continue;
                 }
-                let translated = translate(&sql);
+                let (translated, _) = for_mysql(&sql, Vec::new());
                 checked += 1;
                 if let Err(error) = (&pool).prepare(translated.as_ref()).await {
                     failures.push(format!("{}: {translated}\n  -> {error}", path.display()));
@@ -1090,6 +1155,35 @@ mod tests {
             failures.len(),
             failures.join("\n")
         );
+    }
+
+    #[test]
+    fn numbered_placeholders_become_plain_ones_in_order() {
+        let (sql, args) = for_mysql(
+            "SELECT * FROM users WHERE (username LIKE ?1 OR email LIKE ?1 OR id=?2) AND name NOT LIKE '?3' LIMIT ?3",
+            vec![
+                Value::Text("%a%".into()),
+                Value::Text("id".into()),
+                Value::Int(5),
+            ],
+        );
+        assert_eq!(
+            sql.as_ref(),
+            format!(
+                "SELECT * FROM users WHERE (username COLLATE {MYSQL_NOCASE} LIKE ? OR email COLLATE {MYSQL_NOCASE} LIKE ? OR id=?) AND name COLLATE {MYSQL_NOCASE} NOT LIKE '?3' LIMIT ?"
+            )
+        );
+        assert_eq!(
+            args,
+            vec![
+                Value::Text("%a%".into()),
+                Value::Text("%a%".into()),
+                Value::Text("id".into()),
+                Value::Int(5)
+            ]
+        );
+        let (sql, args) = for_mysql("SELECT ? , ?", vec![Value::Int(1), Value::Int(2)]);
+        assert_eq!((sql.as_ref(), args.len()), ("SELECT ? , ?", 2));
     }
 
     #[test]

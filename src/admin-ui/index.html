@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="de">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex, nofollow" />
+    <title>SereS Admin</title>
+    <link rel="icon" type="image/png" href="favicon.png" />
+    <link rel="stylesheet" href="admin.css" />
+    <script src="admin.js" defer></script>
+  </head>
+  <body>
+    <main id="login-view" class="center" hidden>
+      <div class="card login-card">
+        <img src="favicon.png" alt="" width="56" height="56" />
+        <h1>SereS Admin</h1>
+        <p class="muted">Nur für Administratoren mit Organisationskonto.</p>
+        <p id="login-error" class="error" hidden></p>
+        <a id="login-button" class="button primary" href="/api/admin/auth/login">Mit Microsoft anmelden</a>
+      </div>
+    </main>
+
+    <div id="app-view" hidden>
+      <header class="topbar">
+        <strong>SereS Admin</strong>
+        <nav id="tabs">
+          <button type="button" data-tab="overview" class="active">Übersicht</button>
+          <button type="button" data-tab="users">Nutzer</button>
+          <button type="button" data-tab="groups">Gruppen</button>
+          <button type="button" data-tab="audit">Protokoll</button>
+        </nav>
+        <span class="spacer"></span>
+        <span id="admin-name" class="muted"></span>
+        <button type="button" id="logout-button">Abmelden</button>
+      </header>
+
+      <section id="tab-overview" class="tab">
+        <div id="stats" class="stats"></div>
+        <div class="card">
+          <h2>Sicherheit</h2>
+          <p class="muted">Admin-Sitzungen laufen nach 2 Stunden ab (30 Minuten ohne Aktivität). Löschen und 2FA-Zurücksetzen gehen nur innerhalb von 15 Minuten nach der Anmeldung. Nachrichten sind Ende-zu-Ende-verschlüsselt und können hier nicht gelesen werden.</p>
+          <button type="button" id="revoke-admins" class="danger">Alle Admin-Sitzungen beenden</button>
+        </div>
+      </section>
+
+      <section id="tab-users" class="tab" hidden>
+        <div class="toolbar">
+          <input id="user-search" type="search" placeholder="Name, E-Mail oder ID suchen" autocomplete="off" />
+          <label><input id="user-banned" type="checkbox" /> Nur gesperrte</label>
+        </div>
+        <div class="split">
+          <div class="card list-card">
+            <table>
+              <thead><tr><th>Benutzername</th><th>E-Mail</th><th>Zuletzt online</th><th>Status</th></tr></thead>
+              <tbody id="user-rows"></tbody>
+            </table>
+            <div class="pager" id="user-pager"></div>
+          </div>
+          <div class="card detail-card" id="user-detail"><p class="muted">Nutzer auswählen.</p></div>
+        </div>
+      </section>
+
+      <section id="tab-groups" class="tab" hidden>
+        <div class="toolbar">
+          <input id="group-search" type="search" placeholder="Gruppenname oder Besitzer suchen" autocomplete="off" />
+        </div>
+        <div class="split">
+          <div class="card list-card">
+            <table>
+              <thead><tr><th>Name</th><th>Besitzer</th><th>Mitglieder</th><th>Letzte Aktivität</th></tr></thead>
+              <tbody id="group-rows"></tbody>
+            </table>
+            <div class="pager" id="group-pager"></div>
+          </div>
+          <div class="card detail-card" id="group-detail"><p class="muted">Gruppe auswählen.</p></div>
+        </div>
+      </section>
+
+      <section id="tab-audit" class="tab" hidden>
+        <div class="card list-card">
+          <table>
+            <thead><tr><th>Zeit</th><th>Admin</th><th>Aktion</th><th>Ziel</th><th>Details</th><th>IP</th></tr></thead>
+            <tbody id="audit-rows"></tbody>
+          </table>
+          <div class="pager" id="audit-pager"></div>
+        </div>
+      </section>
+    </div>
+
+    <dialog id="dialog">
+      <form method="dialog" id="dialog-form">
+        <h3 id="dialog-title"></h3>
+        <p id="dialog-text"></p>
+        <input id="dialog-input" autocomplete="off" />
+        <div class="dialog-buttons">
+          <button type="button" id="dialog-cancel">Abbrechen</button>
+          <button type="submit" id="dialog-ok" class="danger">OK</button>
+        </div>
+      </form>
+    </dialog>
+
+    <div id="toast" class="toast" hidden></div>
+  </body>
+</html>

@@ -1,3 +1,4 @@
+pub(crate) mod admin;
 mod apns;
 mod auth;
 mod auth_extra;
@@ -26,6 +27,12 @@ use std::net::{IpAddr, SocketAddr};
 use url::Url;
 
 use crate::state::AppState;
+
+/// Routes of the separate admin container (`SERES_MODE=admin`). The chat
+/// server never serves these.
+pub fn admin_router() -> Router<AppState> {
+    admin::router()
+}
 
 pub fn router() -> Router<AppState> {
     Router::new()
