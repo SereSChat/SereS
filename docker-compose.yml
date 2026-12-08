@@ -16,6 +16,32 @@ services:
       # The database, including profile pictures and attachments.
       - ./data:/data
 
+  # Admin panel: its own container on its own address (e.g.
+  # https://admin.example.com), never reachable through the chat address.
+  # Sign-in only with a Microsoft account of your organization. Set up with
+  #   ./deploy/setup-admin.sh
+  # which writes admin.env and adds COMPOSE_PROFILES=admin to .env, so the
+  # usual "docker compose up -d" starts it too.
+  seres-admin:
+    image: seres:latest
+    container_name: seres-admin
+    profiles: ["admin"]
+    # Same image as the chat server (built by the "seres" service).
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      - seres
+    # Listens only on localhost (ADMIN_PORT in admin.env, default 2323); a
+    # reverse proxy or Cloudflare tunnel publishes it under the admin domain.
+    network_mode: host
+    env_file:
+      - path: admin.env
+        required: false
+    environment:
+      SERES_MODE: admin
+    volumes:
+      - ./data:/data
+
   # Backs up the database every BACKUP_DAYS days into ./backups and keeps the
   # newest BACKUP_KEEP backups. Back up right away:
   #   docker compose run --rm backup now
