@@ -27,7 +27,8 @@ GUID_RE='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F
 current() {
   local file="$1" key="$2"
   [[ -f "$file" ]] || return 0
-  grep -E "^${key}=" "$file" | tail -n1 | cut -d= -f2- | sed -e 's/^"//' -e 's/"$//'
+  # A missing key is fine (grep finds nothing): never stop the script here.
+  { grep -E "^${key}=" "$file" || true; } | tail -n1 | cut -d= -f2- | sed -e 's/^"//' -e 's/"$//'
 }
 
 ask() {
@@ -60,7 +61,9 @@ echo
 
 URL=$(ask "Address of the admin panel (its own subdomain, https://...)" "$(current "$ENV_FILE" ADMIN_PUBLIC_URL)")
 URL="${URL%/}"
-[[ "$URL" =~ ^https://[^/]+$ ]] || { echo "ERROR: must look like https://admin.example.com (no path)" >&2; exit 1; }
+# "panel.example.com" without a scheme: use https.
+[[ "$URL" == *://* ]] || URL="https://$URL"
+[[ "$URL" =~ ^https://[^/]+$ ]] || { echo "ERROR: must look like https://admin.example.com (https, no path)" >&2; exit 1; }
 CHAT_URL=$(current .env PUBLIC_URL)
 if [[ -n "$CHAT_URL" && "$(host_of "$URL")" == "$(host_of "$CHAT_URL")" ]]; then
   echo "ERROR: the admin panel needs its own address, not the chat address ($CHAT_URL)." >&2
