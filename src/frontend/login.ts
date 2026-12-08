@@ -776,6 +776,12 @@
       event.preventDefault();
       showPanel("login");
     });
+    // Main device lost while linking: reset with a backup code instead, which
+    // makes this device the new main device.
+    el("link-lost").addEventListener("click", (event) => {
+      event.preventDefault();
+      showPanel("recover");
+    });
     el("link-copy").addEventListener("click", () => {
       navigator.clipboard
         ?.writeText(el<HTMLInputElement>("link-url").value)
