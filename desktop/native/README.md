@@ -5,9 +5,8 @@ mit [egui](https://github.com/emilk/egui)), die Verschlüsselung läuft in der
 App selbst. Sie spricht mit demselben Server wie die Website und die
 Handy-App und ist mit beiden voll kompatibel.
 
-Die bisherige App in `desktop/src-tauri` (lädt die Website in einem Fenster)
-bleibt vorerst bestehen. Diese App installiert sich daneben als
-**SereS Native**, bis sie die alte ablöst.
+Sie löst die bisherige App in `desktop/src-tauri` (lädt die Website in einem
+Fenster) ab, siehe „Umstieg von der alten App“ unten.
 
 ## Was sie kann
 
@@ -82,3 +81,37 @@ Die App liest `/desktop/version.json` vom Server, aber nur den Teil
 
 Weicht `native.version` von der App ab, ist sie gesperrt, bis der Installer
 geladen, seine SHA-256 geprüft und er (still) gestartet wurde.
+
+## Umstieg von der alten App
+
+Die alte App braucht dafür kein eigenes Update: ihr Pflicht-Update lädt
+einfach den Installer, der in `version` / `windows` von
+`desktop/version.json` steht. Die CI trägt dort nach jedem Release dieser App
+deren Installer ein (Branch `desktop-native-update-<version>`).
+
+1. Die alte App lädt den Installer, prüft die SHA-256 und startet ihn mit
+   `/P /UPDATE /R`. Der Installer läuft dann ohne Fragen.
+2. Er beendet die alte App, deinstalliert sie still und entfernt Autostart
+   und Verknüpfungen. Ihr Datenordner
+   (`%LOCALAPPDATA%\com.seres-chat.desktop`) bleibt vorerst.
+3. Die neue App startet. Bei der Anmeldung (Passwort, ggf. 2FA) liest sie die
+   Anmeldung der alten App aus deren WebView2-Profil (`src/legacy.rs`):
+   War die alte App das Hauptgerät, erlaubt sie damit die neue Anmeldung
+   selbst und gibt die Hauptgerät-Rolle ab. Danach wird die alte App
+   abgemeldet und ihr Web-Speicher gelöscht.
+
+Das Passwort ist einmal nötig, weil die Schlüssel der alten App im
+Web-Speicher liegen; mit dem Passwort kommen sie wie auf jedem neuen Gerät
+vom Server. Gemerkte Kontakt-Schlüssel (Sicherheitscodes) beginnen neu.
+
+## Microsoft Store
+
+`cargo build --release --features store` und `msix/build-msix.ps1` bauen das
+Store-Paket (CI-Artefakt **SereS-Native-Store**, auch am Release). Es hat
+dieselbe Store-Identität wie die alte App (`desktop/msix/store-identity.json`),
+im Partner Center also einfach als neue Einreichung desselben Produkts
+hochladen. Die Store-Version lädt nie selbst Updates: Sie folgt
+`msstore.version` und öffnet die Store-Seite. Diese Nummer trägt der Server
+selbst ein, sobald die neue Version im Store live ist (er fragt den Store
+alle 30 Minuten, `src/backend-rs/src/api/desktop.rs`; aus mit
+`SERES_MSSTORE_CHECK=0`).

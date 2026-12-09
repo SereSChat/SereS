@@ -8,6 +8,11 @@ edition = "2021"
 rust-version = "1.87"
 publish = false
 
+[features]
+# Microsoft Store build (MSIX): updates only through the Store, no autostart,
+# notifications with the package identity.
+store = []
+
 [[bin]]
 name = "seres-native"
 path = "src/main.rs"
@@ -60,6 +65,9 @@ windows = { version = "0.62", features = [
   "Data_Xml_Dom",
   "UI_Notifications",
 ] }
+
+# Reads the old app's login (WebView2 cookie file) when replacing it.
+rusqlite = { version = "0.37", features = ["bundled"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

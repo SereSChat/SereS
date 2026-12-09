@@ -2003,9 +2003,11 @@ impl SeresApp {
                         t("native.notificationText"),
                     )
                     .changed();
-                if ui
-                    .checkbox(&mut self.settings.autostart, t("native.autostart"))
-                    .changed()
+                // Store build: no autostart (the package can't register itself).
+                if !cfg!(feature = "store")
+                    && ui
+                        .checkbox(&mut self.settings.autostart, t("native.autostart"))
+                        .changed()
                 {
                     platform::set_autostart(self.settings.autostart);
                     changed = true;
@@ -2165,7 +2167,10 @@ impl SeresApp {
         });
         if start {
             self.update_error.clear();
-            self.update_progress = Some(0);
+            // Store build: the Store app does the update, the button stays.
+            if !cfg!(feature = "store") {
+                self.update_progress = Some(0);
+            }
             self.send(Cmd::Update(release));
         }
         true

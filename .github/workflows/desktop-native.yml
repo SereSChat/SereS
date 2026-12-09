@@ -1,8 +1,12 @@
 name: Desktop native (Windows)
 
 # The native SereS app in desktop/native (Rust + egui, no web view).
-# Builds and tests it on Windows and packs an installer; on Linux it runs
-# the end-to-end test against a real SereS backend.
+# Builds and tests it on Windows and packs an installer and the Microsoft
+# Store package; on Linux it runs the end-to-end test against a real SereS
+# backend. A new version in desktop/native/Cargo.toml on main is released by
+# itself (tag desktop-native-v<version>) and a branch with the new
+# desktop/version.json is pushed: once that is merged and the server is
+# updated, the old web-view app and older native versions update to it.
 
 on:
   push:
@@ -24,8 +28,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: "desktop-native-${{ github.ref }}"
-  cancel-in-progress: true
+  group: "desktop-native-${{ github.event_name }}-${{ github.ref }}"
+  # Never cancel a release on main.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   windows:
@@ -84,6 +89,46 @@ jobs:
             desktop/native/target/release/seres-native.exe
           if-no-files-found: error
 
+  store:
+    name: Microsoft-Store-Paket (MSIX) der nativen App
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/native -> target
+          key: store
+
+      - name: Run Clippy (Store build)
+        run: cargo clippy --locked --manifest-path desktop/native/Cargo.toml --all-targets --features store -- -D warnings
+
+      - name: Build app (Store build)
+        run: cargo build --locked --release --manifest-path desktop/native/Cargo.toml --features store
+
+      # Same Store product as the old app (desktop/msix/store-identity.json,
+      # repository variables override it).
+      - name: Pack MSIX
+        working-directory: desktop/native
+        env:
+          MSSTORE_IDENTITY_NAME: ${{ vars.MSSTORE_IDENTITY_NAME }}
+          MSSTORE_PUBLISHER: ${{ vars.MSSTORE_PUBLISHER }}
+          MSSTORE_PUBLISHER_NAME: ${{ vars.MSSTORE_PUBLISHER_NAME }}
+        run: ./msix/build-msix.ps1
+
+      - name: Upload MSIX
+        uses: actions/upload-artifact@v7
+        with:
+          name: SereS-Native-Store
+          path: desktop/native/msix-out/*.msix
+          if-no-files-found: error
+
   end-to-end:
     name: Native-App gegen echten Server testen
     runs-on: ubuntu-latest
@@ -126,3 +171,99 @@ jobs:
       - name: Audit Cargo.lock
         # RUSTSEC-2026-0387: transitive crypto-bigint 0.5.5 via p256 0.13 (same as the backend).
         run: cargo audit --file desktop/native/Cargo.lock --ignore RUSTSEC-2026-0387
+
+  # A new version in Cargo.toml on main: release it and prepare the required
+  # update. The PR for desktop/version.json is opened by hand (Actions may not
+  # open PRs here); merging it and updating the server switches every Windows
+  # app (old web-view app included) to this version.
+  release:
+    name: Release und Pflicht-Update vorbereiten
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [windows, store, end-to-end]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Find version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' desktop/native/Cargo.toml | head -1)
+          tag="desktop-native-v$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $tag exists already, nothing to do."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/download-artifact@v8
+        if: steps.version.outputs.skip != 'true'
+        with:
+          name: SereS-Native-Windows
+          path: dist
+
+      - uses: actions/download-artifact@v8
+        if: steps.version.outputs.skip != 'true'
+        with:
+          name: SereS-Native-Store
+          path: dist-store
+
+      - name: Create GitHub release
+        if: steps.version.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "SereS for Windows $VERSION" \
+            --notes "Installer for Windows 10 and 11. Replaces the previous SereS app; the .msix is the Microsoft Store package (upload it in Partner Center)." \
+            dist/SereS-Native-Setup-*.exe dist-store/*.msix
+
+      - name: Push branch with the new desktop/version.json
+        if: steps.version.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          file=$(ls dist/SereS-Native-Setup-*.exe | head -1)
+          name=$(basename "$file")
+          sum=$(sha256sum "$file" | cut -d' ' -f1)
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$name"
+          # "native": this app's required update. "version"/"windows": the old
+          # web-view app's required update, which installs this app instead.
+          URL="$url" SUM="$sum" node -e '
+            const fs = require("fs");
+            const p = "src/public/desktop/version.json";
+            const data = JSON.parse(fs.readFileSync(p, "utf8"));
+            const download = { url: process.env.URL, sha256: process.env.SUM };
+            data.version = process.env.VERSION;
+            data.windows = download;
+            data.native = { version: process.env.VERSION, windows: download };
+            fs.writeFileSync(p, JSON.stringify(data, null, 2) + "\n");
+          '
+          branch="desktop-native-update-$VERSION"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git commit -am "Desktop: require native app version $VERSION"
+          git push origin "$branch"
+          {
+            echo "Neue Windows-Version **$VERSION** (native App)."
+            echo
+            echo "Nach dem Merge und Server-Update aktualisieren sich alle Windows-Apps auf $VERSION, auch die alte App (sie installiert dabei die neue)."
+            echo
+            echo "- Installer: $url"
+            echo "- SHA-256: \`$sum\`"
+          } > body.md
+          gh api "repos/$GITHUB_REPOSITORY/pulls" -f title="Desktop: require native app version $VERSION" \
+            -f head="$branch" -f base=main -F body=@body.md \
+            || echo "::warning::PR konnte nicht erstellt werden (Actions dürfen evtl. keine PRs anlegen). Branch $branch ist gepusht."

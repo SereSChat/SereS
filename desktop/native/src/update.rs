@@ -12,6 +12,10 @@
 //! locked until the new installer is downloaded, its SHA-256 checked and it
 //! is started. Without the `native` part (or the file) nothing is locked, so
 //! the old app's version numbers never affect this one.
+//!
+//! The Microsoft Store build (`--features store`) never downloads anything:
+//! it follows `msstore.version` (the server fills in the version that is live
+//! in the Store) and opens `msstore.url` in the Store app.
 
 use std::{io::Read, time::Duration};
 
@@ -31,13 +35,21 @@ pub struct Release {
     pub version: String,
     #[serde(default)]
     pub windows: Option<Download>,
+    /// Store build: the Store page to open instead of a download.
+    #[serde(default, rename = "url")]
+    pub store_url: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct VersionFile {
     #[serde(default)]
     native: Option<Release>,
+    #[serde(default)]
+    msstore: Option<Release>,
 }
+
+/// Opens the Store's update list when no product link is set.
+const STORE_FALLBACK: &str = "ms-windows-store://downloadsandupdates";
 
 fn client() -> reqwest::Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
@@ -49,8 +61,16 @@ fn client() -> reqwest::Result<reqwest::blocking::Client> {
 
 /// What the server's version file means for this version.
 pub fn required(file: &str, current: &str) -> Option<Release> {
+    required_for(file, current, cfg!(feature = "store"))
+}
+
+fn required_for(file: &str, current: &str, store: bool) -> Option<Release> {
     let parsed: VersionFile = serde_json::from_str(file).ok()?;
-    let release = parsed.native?;
+    let release = if store {
+        parsed.msstore?
+    } else {
+        parsed.native?
+    };
     let wanted = release.version.trim();
     if wanted.is_empty() || wanted == current {
         return None;
@@ -81,8 +101,29 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The Store link of the Store build (only Store links are opened).
+fn store_link(release: &Release) -> Result<String, String> {
+    let link = release
+        .store_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .unwrap_or(STORE_FALLBACK);
+    let ok =
+        link.starts_with("ms-windows-store://") || link.starts_with("https://apps.microsoft.com/");
+    if !ok || link.chars().any(|c| c.is_whitespace() || c == '"') {
+        return Err("Invalid Store link".into());
+    }
+    Ok(link.to_string())
+}
+
 /// Downloads the installer, checks it and starts it; the app then quits.
+/// Store build: opens the app's page in the Store instead.
 pub fn download_and_install(release: &Release, progress: &dyn Fn(u8)) -> Result<(), String> {
+    if cfg!(feature = "store") {
+        crate::platform::open_url(&store_link(release)?);
+        return Ok(());
+    }
     let download = release
         .windows
         .as_ref()
@@ -140,5 +181,33 @@ mod tests {
             r#"{"native":{"version":"2.0.1","windows":{"url":"https://x/b.exe","sha256":"ab"}}}"#;
         assert_eq!(required(newer, "2.0.0").unwrap().version, "2.0.1");
         assert!(required("not json", "2.0.0").is_none());
+    }
+
+    #[test]
+    fn store_build_follows_the_store_version() {
+        let file = r#"{"version":"2.0.0","native":{"version":"2.0.1"},
+            "msstore":{"version":"2.0.0","url":"ms-windows-store://pdp/?productid=9P0ZWNGKB4MD"}}"#;
+        assert!(required_for(file, "2.0.0", true).is_none());
+        assert_eq!(required_for(file, "2.0.0", false).unwrap().version, "2.0.1");
+        let newer = file.replace(r#""version":"2.0.0","url""#, r#""version":"2.1.0","url""#);
+        let release = required_for(&newer, "2.0.0", true).unwrap();
+        assert_eq!(release.version, "2.1.0");
+        assert_eq!(
+            store_link(&release).unwrap(),
+            "ms-windows-store://pdp/?productid=9P0ZWNGKB4MD"
+        );
+        assert!(required_for(r#"{"native":{"version":"3.0.0"}}"#, "2.0.0", true).is_none());
+    }
+
+    #[test]
+    fn only_store_links_are_opened() {
+        let mut release = Release {
+            version: "2.1.0".into(),
+            windows: None,
+            store_url: Some("https://evil.example/x".into()),
+        };
+        assert!(store_link(&release).is_err());
+        release.store_url = None;
+        assert_eq!(store_link(&release).unwrap(), STORE_FALLBACK);
     }
 }

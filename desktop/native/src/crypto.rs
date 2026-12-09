@@ -114,7 +114,7 @@ pub fn new_salt() -> String {
 // ----------------------------------------------------------------- AES-GCM
 
 #[allow(deprecated)]
-fn aes_encrypt(key: &[u8], iv: &[u8], aad: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn aes_encrypt(key: &[u8], iv: &[u8], aad: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
     let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| CryptoError("Invalid key"))?;
     if iv.len() != 12 {
         return Err(CryptoError("Invalid IV"));
@@ -125,7 +125,12 @@ fn aes_encrypt(key: &[u8], iv: &[u8], aad: &[u8], plain: &[u8]) -> Result<Vec<u8
 }
 
 #[allow(deprecated)]
-fn aes_decrypt(key: &[u8], iv: &[u8], aad: &[u8], ct: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+pub(crate) fn aes_decrypt(
+    key: &[u8],
+    iv: &[u8],
+    aad: &[u8],
+    ct: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
     let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| CryptoError("Invalid key"))?;
     if iv.len() != 12 {
         return Err(CryptoError("Invalid IV"));
