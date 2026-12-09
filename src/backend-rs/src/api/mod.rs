@@ -6,6 +6,7 @@ mod avatars;
 mod calls;
 pub(crate) mod chats;
 pub(crate) mod devices;
+mod keys;
 mod links;
 mod password_reset;
 mod profile;
@@ -47,6 +48,7 @@ pub fn router() -> Router<AppState> {
         .merge(chats::router())
         .merge(calls::router())
         .merge(devices::router())
+        .merge(keys::router())
         .merge(links::router())
         .merge(profile::router())
         .merge(push::router())

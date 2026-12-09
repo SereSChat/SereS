@@ -283,7 +283,7 @@ async fn complete_reset(
         .execute(&mut *tx)
         .await?;
     }
-    crate::database::query("UPDATE users SET passwd=?,auth_version=1,kdf_salt=?,kdf_iterations=?,pub_ecdh=?,pub_sign=?,enc_private=? WHERE id=?")
+    crate::database::query("UPDATE users SET passwd=?,auth_version=1,kdf_salt=?,kdf_iterations=?,pub_ecdh=?,pub_sign=?,enc_private=?,pub_kem=NULL,kem_sig=NULL WHERE id=?")
         .bind(password_hash)
         .bind(kdf_salt)
         .bind(kdf_iterations)

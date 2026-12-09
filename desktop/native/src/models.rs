@@ -43,6 +43,12 @@ pub struct Me {
     pub pub_sign: String,
     pub enc_private: String,
     pub lang: Option<String>,
+    /// Published post-quantum (ML-KEM) key of the account.
+    #[serde(default)]
+    pub pub_kem: Option<String>,
+    /// This device already said it holds that key.
+    #[serde(default)]
+    pub kem_ready: bool,
 }
 
 impl Me {
@@ -84,6 +90,11 @@ pub struct Member {
     pub display_name: Option<String>,
     pub pub_ecdh: Option<String>,
     pub pub_sign: Option<String>,
+    /// Post-quantum key, only when every device of the member holds it.
+    #[serde(default)]
+    pub pub_kem: Option<String>,
+    #[serde(default)]
+    pub kem_sig: Option<String>,
     #[serde(deserialize_with = "lossy_vec")]
     pub previous_keys: Vec<OldKeys>,
     pub role: Option<String>,

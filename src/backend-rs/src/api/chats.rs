@@ -443,7 +443,15 @@ async fn chat_details(
     };
     match chat_summary(&state, &row, &me.id).await {
         Ok(mut chat) => {
-            let members=crate::database::query("SELECT u.id,u.username,u.display_name,u.pub_ecdh,u.pub_sign,m.role,m.joined_seq,m.reset_seq,m.reset_cleared_seq FROM chat_members m JOIN users u ON u.id=m.user_id WHERE m.chat_id=? ORDER BY m.joined_at,u.username COLLATE NOCASE").bind(&chat_id).fetch_all(&state.db).await;
+            let members_sql = format!(
+                "SELECT u.id,u.username,u.display_name,u.pub_ecdh,u.pub_sign,{} AS pub_kem,{} AS kem_sig,m.role,m.joined_seq,m.reset_seq,m.reset_cleared_seq FROM chat_members m JOIN users u ON u.id=m.user_id WHERE m.chat_id=? ORDER BY m.joined_at,u.username COLLATE NOCASE",
+                super::keys::PUB_KEM_SQL,
+                super::keys::KEM_SIG_SQL
+            );
+            let members = crate::database::query(&members_sql)
+                .bind(&chat_id)
+                .fetch_all(&state.db)
+                .await;
             let members = match members {
                 Ok(v) => v,
                 Err(_) => return db_error(),
@@ -458,7 +466,7 @@ async fn chat_details(
             };
             chat["members"] = Value::Array(members.iter().map(|m| {
                 let id=m.try_get::<String,_>("id").unwrap_or_default();
-                json!({"id":id,"username":m.try_get::<String,_>("username").unwrap_or_default(),"display_name":display_name(m),"pub_ecdh":m.try_get::<Option<String>,_>("pub_ecdh").ok().flatten(),"pub_sign":m.try_get::<Option<String>,_>("pub_sign").ok().flatten(),"previous_keys":history.get(&id).cloned().unwrap_or_default(),"role":m.try_get::<String,_>("role").unwrap_or_default(),"history_reset":history_reset(m)})
+                json!({"id":id,"username":m.try_get::<String,_>("username").unwrap_or_default(),"display_name":display_name(m),"pub_ecdh":m.try_get::<Option<String>,_>("pub_ecdh").ok().flatten(),"pub_sign":m.try_get::<Option<String>,_>("pub_sign").ok().flatten(),"pub_kem":m.try_get::<Option<String>,_>("pub_kem").ok().flatten(),"kem_sig":m.try_get::<Option<String>,_>("kem_sig").ok().flatten(),"previous_keys":history.get(&id).cloned().unwrap_or_default(),"role":m.try_get::<String,_>("role").unwrap_or_default(),"history_reset":history_reset(m)})
             }).collect());
             chat["owner_id"] = row
                 .try_get::<Option<String>, _>("owner_id")
@@ -2107,6 +2115,9 @@ async fn share_history(
             || !wrapped.is_object()
             || !valid_b64_field(wrapped.get("iv"), 64)
             || !valid_b64_field(wrapped.get("k"), 128)
+            || wrapped.get("kem").is_some_and(|kem| {
+                !kem.is_null() && !valid_b64_field(Some(kem), super::keys::KEM_CIPHERTEXT_B64_MAX)
+            })
         {
             return error("Invalid keys", StatusCode::BAD_REQUEST);
         }
@@ -2165,8 +2176,9 @@ async fn share_history(
             .and_then(Value::as_str)
             .unwrap_or_default();
         let k = wrapped.get("k").and_then(Value::as_str).unwrap_or_default();
+        let kem = wrapped.get("kem").and_then(Value::as_str);
         match crate::database::query(
-            "INSERT INTO message_key_shares(message_id,recipient_id,sharer_id,sharer_pub_ecdh,iv,k,created_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(message_id,recipient_id,sharer_id) DO UPDATE SET sharer_pub_ecdh=excluded.sharer_pub_ecdh,iv=excluded.iv,k=excluded.k,created_at=excluded.created_at",
+            "INSERT INTO message_key_shares(message_id,recipient_id,sharer_id,sharer_pub_ecdh,iv,k,kem,created_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(message_id,recipient_id,sharer_id) DO UPDATE SET sharer_pub_ecdh=excluded.sharer_pub_ecdh,iv=excluded.iv,k=excluded.k,kem=excluded.kem,created_at=excluded.created_at",
         )
         .bind(id)
         .bind(&target_id)
@@ -2174,6 +2186,7 @@ async fn share_history(
         .bind(&pub_ecdh)
         .bind(iv)
         .bind(k)
+        .bind(kem)
         .bind(&now_ts)
         .execute(&mut *tx)
         .await
@@ -2599,7 +2612,7 @@ fn validate_and_clean_envelope(payload: &Value, members: &[String]) -> Result<Va
     }
     if obj
         .keys()
-        .any(|k| !matches!(k.as_str(), "v" | "iv" | "ct" | "sig" | "keys"))
+        .any(|k| !matches!(k.as_str(), "v" | "iv" | "ct" | "sig" | "keys" | "kem"))
     {
         return Err("Unknown fields in message".into());
     }
@@ -2639,13 +2652,33 @@ fn validate_and_clean_envelope(payload: &Value, members: &[String]) -> Result<Va
             }),
         );
     }
-    Ok(json!({
+    // Post-quantum: ML-KEM ciphertext for members whose key is wrapped hybrid.
+    let mut clean_kem = serde_json::Map::new();
+    match obj.get("kem") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(kem)) => {
+            for (member_id, ct) in kem {
+                if !clean_keys.contains_key(member_id)
+                    || !valid_b64_field(Some(ct), super::keys::KEM_CIPHERTEXT_B64_MAX)
+                {
+                    return Err("Invalid key".into());
+                }
+                clean_kem.insert(member_id.clone(), ct.clone());
+            }
+        }
+        Some(_) => return Err("Invalid key".into()),
+    }
+    let mut clean = json!({
         "v": 1,
         "iv": obj["iv"].as_str().unwrap_or_default(),
         "ct": obj["ct"].as_str().unwrap_or_default(),
         "sig": obj["sig"].as_str().unwrap_or_default(),
         "keys": Value::Object(clean_keys),
-    }))
+    });
+    if !clean_kem.is_empty() {
+        clean["kem"] = Value::Object(clean_kem);
+    }
+    Ok(clean)
 }
 
 #[cfg(test)]
@@ -2733,7 +2766,7 @@ async fn add_shares(
             continue;
         };
         let rows = crate::database::query(
-            "SELECT sharer_id,iv,k,sharer_pub_ecdh FROM message_key_shares WHERE recipient_id=? AND message_id=? ORDER BY created_at DESC, sharer_id",
+            "SELECT sharer_id,iv,k,sharer_pub_ecdh,kem FROM message_key_shares WHERE recipient_id=? AND message_id=? ORDER BY created_at DESC, sharer_id",
         )
         .bind(user)
         .bind(id)
@@ -2742,12 +2775,16 @@ async fn add_shares(
         if !rows.is_empty() {
             let mut shares = Vec::with_capacity(rows.len());
             for row in rows {
-                shares.push(json!({
+                let mut share = json!({
                     "sharer_id": row.try_get::<String, _>("sharer_id")?,
                     "iv": row.try_get::<String, _>("iv")?,
                     "k": row.try_get::<String, _>("k")?,
                     "from_pub": row.try_get::<String, _>("sharer_pub_ecdh")?,
-                }));
+                });
+                if let Some(kem) = row.try_get::<Option<String>, _>("kem").ok().flatten() {
+                    share["kem"] = Value::String(kem);
+                }
+                shares.push(share);
             }
             message["share"] = shares[0].clone();
             message["shares"] = Value::Array(shares);
@@ -3491,6 +3528,41 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn validate_envelope_keeps_post_quantum_ciphertexts_of_members_only() {
+        let members = ["alice".to_string(), "bob".to_string()];
+        let kem = "A".repeat(1452);
+        let mut payload = json!({
+            "v": 1,
+            "iv": "AAAA",
+            "sig": "AAAA",
+            "ct": "AAAA",
+            "keys": {
+                "alice": {"iv": "AAAA", "k": "AAAA"},
+                "bob": {"iv": "AAAA", "k": "AAAA"}
+            },
+            "kem": {"bob": kem}
+        });
+        let clean = validate_and_clean_envelope(&payload, &members).unwrap();
+        assert_eq!(clean["kem"]["bob"], json!(kem));
+        assert!(clean["kem"].get("alice").is_none());
+        // Without post-quantum entries there is no "kem" (old clients see the same as before).
+        payload.as_object_mut().unwrap().remove("kem");
+        assert!(
+            validate_and_clean_envelope(&payload, &members)
+                .unwrap()
+                .get("kem")
+                .is_none()
+        );
+        // Not a member, too long, or not an object: refused.
+        payload["kem"] = json!({"mallory": "AAAA"});
+        assert!(validate_envelope(&payload, &members).is_some());
+        payload["kem"] = json!({"bob": "A".repeat(1456)});
+        assert!(validate_envelope(&payload, &members).is_some());
+        payload["kem"] = json!("AAAA");
+        assert!(validate_envelope(&payload, &members).is_some());
     }
 
     #[test]

@@ -1331,7 +1331,7 @@ async fn login_second_factor(
             );
         };
         match crate::database::query(
-            "UPDATE users SET passwd=?,auth_version=1,pub_ecdh=?,pub_sign=?,enc_private=? WHERE id=? AND auth_version=0",
+            "UPDATE users SET passwd=?,auth_version=1,pub_ecdh=?,pub_sign=?,enc_private=?,pub_kem=NULL,kem_sig=NULL WHERE id=? AND auth_version=0",
         )
         .bind(passwd)
         .bind(ecdh)

@@ -48,8 +48,10 @@ async fn user_keys(
         return json_ok(json!({"users":[]})).into_response();
     }
     let marks = vec!["?"; ids.len()].join(",");
+    let pub_kem = super::keys::PUB_KEM_SQL;
+    let kem_sig = super::keys::KEM_SIG_SQL;
     let sql = format!(
-        "SELECT u.id,u.username,u.display_name,u.pub_ecdh,u.pub_sign FROM users u
+        "SELECT u.id,u.username,u.display_name,u.pub_ecdh,u.pub_sign,{pub_kem} AS pub_kem,{kem_sig} AS kem_sig FROM users u
          WHERE u.id IN ({marks}) AND (
              u.id = ?
              OR EXISTS (
@@ -118,7 +120,7 @@ async fn user_keys(
         let id: String = row.try_get("user_id").unwrap_or_default();
         history.entry(id).or_default().push(json!({"pub_ecdh":row.try_get::<String,_>("pub_ecdh").unwrap_or_default(),"pub_sign":row.try_get::<String,_>("pub_sign").unwrap_or_default(),"until":row.try_get::<String,_>("replaced_at").unwrap_or_default()}))
     }
-    let users=rows.iter().map(|row|{let id:String=row.try_get("id").unwrap_or_default();json!({"id":id,"username":row.try_get::<String,_>("username").unwrap_or_default(),"display_name":row.try_get::<Option<String>,_>("display_name").ok().flatten().filter(|s|!s.is_empty()).or_else(||row.try_get("username").ok()),"pub_ecdh":row.try_get::<Option<String>,_>("pub_ecdh").ok().flatten(),"pub_sign":row.try_get::<Option<String>,_>("pub_sign").ok().flatten(),"previous_keys":history.remove(&id).unwrap_or_default()})}).collect::<Vec<_>>();
+    let users=rows.iter().map(|row|{let id:String=row.try_get("id").unwrap_or_default();json!({"id":id,"username":row.try_get::<String,_>("username").unwrap_or_default(),"display_name":row.try_get::<Option<String>,_>("display_name").ok().flatten().filter(|s|!s.is_empty()).or_else(||row.try_get("username").ok()),"pub_ecdh":row.try_get::<Option<String>,_>("pub_ecdh").ok().flatten(),"pub_sign":row.try_get::<Option<String>,_>("pub_sign").ok().flatten(),"pub_kem":row.try_get::<Option<String>,_>("pub_kem").ok().flatten(),"kem_sig":row.try_get::<Option<String>,_>("kem_sig").ok().flatten(),"previous_keys":history.remove(&id).unwrap_or_default()})}).collect::<Vec<_>>();
     json_ok(json!({"users":users})).into_response()
 }
 

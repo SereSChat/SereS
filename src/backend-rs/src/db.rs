@@ -34,6 +34,10 @@ const COLUMN_UPGRADES: &[(&str, &[(&str, &str)])] = &[
             // Set by an administrator: the account can't log in.
             ("banned_at", "TEXT"),
             ("ban_reason", "TEXT"),
+            // Post-quantum (ML-KEM-768) public key and its signature by the
+            // account's signing key. The seed is inside enc_private.
+            ("pub_kem", "TEXT"),
+            ("kem_sig", "TEXT"),
         ],
     ),
     // Per device: when it was last used and which browser / system it is.
@@ -44,6 +48,8 @@ const COLUMN_UPGRADES: &[(&str, &[(&str, &str)])] = &[
             ("user_agent", "TEXT"),
             // 0 while a new device waits for the main device to allow it.
             ("approved", "INTEGER NOT NULL DEFAULT 1"),
+            // 1 once the device holds the account's ML-KEM key (see keys.rs).
+            ("kem_ready", "INTEGER NOT NULL DEFAULT 0"),
         ],
     ),
     // Invite link of a group (only the owner sees and changes it).
@@ -77,6 +83,8 @@ const COLUMN_UPGRADES: &[(&str, &[(&str, &str)])] = &[
     // Servers that ran #63 created group_bans without banned_at.
     ("group_bans", &[("banned_at", "TEXT")]),
     ("scheduled_messages", &[("member_keys", "TEXT")]),
+    // ML-KEM ciphertext of a key shared post-quantum.
+    ("message_key_shares", &[("kem", "TEXT")]),
 ];
 
 /// Statements of a MariaDB migration file (separated by "$$" lines).
@@ -407,6 +415,7 @@ async fn migrate_message_key_shares(pool: &Db) -> Result<()> {
             iv TEXT NOT NULL,
             k TEXT NOT NULL,
             created_at TEXT NOT NULL,
+            kem TEXT,
             PRIMARY KEY (message_id, recipient_id, sharer_id)
         );
         INSERT OR IGNORE INTO message_key_shares_new (message_id, recipient_id, sharer_id, sharer_pub_ecdh, iv, k, created_at)
