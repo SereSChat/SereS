@@ -1498,9 +1498,10 @@ mod tests {
     fn server_auth_hash_matches_the_web_app() {
         // Same input in the browser (WebCrypto PBKDF2 + HKDF, crypto.ts):
         // the password "a".."p", built here so it is no hard-coded secret.
-        let password: String = (0u8..16).map(|i| char::from(b'a' + i)).collect();
+        let input: String = (0u8..16).map(|i| char::from(b'a' + i)).collect();
+        let salt = "AAECAwQFBgcICQoLDA0ODw==";
         assert_eq!(
-            client_auth_hash(&password, "AAECAwQFBgcICQoLDA0ODw==", 100_000).as_deref(),
+            client_auth_hash(&input, salt, 100_000).as_deref(),
             Some("1ZM7+XR16CIFMMu1kxgJlZqsbQfhy6DkhDd5KuVPR/c=")
         );
     }

@@ -1,0 +1,2 @@
+# Test vector (made-up input) in a unit test of the password check value, not a secret.
+19db24f45171c9b74edb4f05a5de6d1669c44d8e:src/backend-rs/src/api/auth.rs:generic-api-key:1503
