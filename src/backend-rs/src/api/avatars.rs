@@ -9,7 +9,6 @@ use axum::{
     routing::{get, post},
 };
 use image::{ImageFormat, imageops::FilterType};
-use sqlx::Row;
 use std::io::Cursor;
 
 const MAX_AVATAR_BYTES: usize = 2 * 1024 * 1024;
@@ -51,7 +50,7 @@ async fn get_user_avatar(
         Err(e) => return axum::response::IntoResponse::into_response(e),
     };
     let viewer_id: String = viewer.try_get("id").unwrap_or_default();
-    let other = sqlx::query("SELECT id FROM users WHERE username=? COLLATE NOCASE")
+    let other = crate::database::query("SELECT id FROM users WHERE username=? COLLATE NOCASE")
         .bind(username.trim())
         .fetch_optional(&state.db)
         .await;
@@ -70,7 +69,7 @@ async fn get_user_avatar(
     let allowed = if viewer_id == other_id {
         true
     } else {
-        match sqlx::query(
+        match crate::database::query(
             "SELECT 1 FROM friendships WHERE user_a=MIN(?,?) AND user_b=MAX(?,?)
              UNION
              SELECT 1 FROM chat_members a JOIN chat_members b ON a.chat_id=b.chat_id
@@ -106,7 +105,7 @@ async fn get_group_avatar(
         Err(e) => return axum::response::IntoResponse::into_response(e),
     };
     let user_id: String = user.try_get("id").unwrap_or_default();
-    let chat=sqlx::query("SELECT c.type FROM chats c JOIN chat_members m ON m.chat_id=c.id WHERE c.id=? AND m.user_id=?").bind(&chat_id).bind(&user_id).fetch_optional(&state.db).await;
+    let chat=crate::database::query("SELECT c.type FROM chats c JOIN chat_members m ON m.chat_id=c.id WHERE c.id=? AND m.user_id=?").bind(&chat_id).bind(&user_id).fetch_optional(&state.db).await;
     match chat {
         Ok(Some(row)) if row.try_get::<String, _>("type").ok().as_deref() == Some("group") => {
             avatar_response(&state, "group_avatars", "chat_id", &chat_id).await
@@ -137,7 +136,7 @@ async fn upload_avatar(
         Ok(v) => v,
         Err(e) => return axum::response::IntoResponse::into_response(e),
     };
-    match sqlx::query("INSERT INTO user_avatars(user_id,image,updated_at) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET image=excluded.image,updated_at=excluded.updated_at").bind(user_id).bind(image).bind(now()).execute(&state.db).await{
+    match crate::database::query("INSERT INTO user_avatars(user_id,image,updated_at) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET image=excluded.image,updated_at=excluded.updated_at").bind(user_id).bind(image).bind(now()).execute(&state.db).await{
         Ok(_)=>json_ok(serde_json::json!({"message":"Image uploaded successfully"})).into_response(),Err(_)=>db_error()
     }
 }
@@ -153,7 +152,7 @@ async fn upload_group_avatar(
         Err(e) => return axum::response::IntoResponse::into_response(e),
     };
     let user_id: String = user.try_get("id").unwrap_or_default();
-    let chat=sqlx::query("SELECT c.type,m.role FROM chats c JOIN chat_members m ON m.chat_id=c.id WHERE c.id=? AND m.user_id=?").bind(&chat_id).bind(&user_id).fetch_optional(&state.db).await;
+    let chat=crate::database::query("SELECT c.type,m.role FROM chats c JOIN chat_members m ON m.chat_id=c.id WHERE c.id=? AND m.user_id=?").bind(&chat_id).bind(&user_id).fetch_optional(&state.db).await;
     match chat {
         Ok(Some(row))
             if row.try_get::<String, _>("type").ok().as_deref() == Some("group")
@@ -173,11 +172,11 @@ async fn upload_group_avatar(
         Err(e) => return axum::response::IntoResponse::into_response(e),
     };
     let updated = uuid::Uuid::new_v4().simple().to_string();
-    let mut tx = match state.db.begin_with("BEGIN IMMEDIATE").await {
+    let mut tx = match state.db.begin_write().await {
         Ok(v) => v,
         Err(_) => return db_error(),
     };
-    if sqlx::query("INSERT INTO group_avatars(chat_id,image,updated_at) VALUES(?,?,?) ON CONFLICT(chat_id) DO UPDATE SET image=excluded.image,updated_at=excluded.updated_at").bind(&chat_id).bind(image).bind(now()).execute(&mut *tx).await.is_err()||sqlx::query("UPDATE chats SET avatar_updated_at=? WHERE id=?").bind(updated).bind(&chat_id).execute(&mut *tx).await.is_err()||tx.commit().await.is_err(){return db_error()}
+    if crate::database::query("INSERT INTO group_avatars(chat_id,image,updated_at) VALUES(?,?,?) ON CONFLICT(chat_id) DO UPDATE SET image=excluded.image,updated_at=excluded.updated_at").bind(&chat_id).bind(image).bind(now()).execute(&mut *tx).await.is_err()||crate::database::query("UPDATE chats SET avatar_updated_at=? WHERE id=?").bind(updated).bind(&chat_id).execute(&mut *tx).await.is_err()||tx.commit().await.is_err(){return db_error()}
     json_ok(serde_json::json!({"message":"Group picture uploaded"})).into_response()
 }
 
@@ -191,7 +190,7 @@ async fn delete_group_avatar(
         Err(e) => return axum::response::IntoResponse::into_response(e),
     };
     let user_id: String = user.try_get("id").unwrap_or_default();
-    let chat=sqlx::query("SELECT c.type,m.role FROM chats c JOIN chat_members m ON m.chat_id=c.id WHERE c.id=? AND m.user_id=?").bind(&chat_id).bind(&user_id).fetch_optional(&state.db).await;
+    let chat=crate::database::query("SELECT c.type,m.role FROM chats c JOIN chat_members m ON m.chat_id=c.id WHERE c.id=? AND m.user_id=?").bind(&chat_id).bind(&user_id).fetch_optional(&state.db).await;
     match chat {
         Ok(Some(row))
             if row.try_get::<String, _>("type").ok().as_deref() == Some("group")
@@ -200,16 +199,16 @@ async fn delete_group_avatar(
         Ok(None) => return error("Chat not found", StatusCode::NOT_FOUND),
         Err(_) => return db_error(),
     }
-    let mut tx = match state.db.begin_with("BEGIN IMMEDIATE").await {
+    let mut tx = match state.db.begin_write().await {
         Ok(v) => v,
         Err(_) => return db_error(),
     };
-    if sqlx::query("DELETE FROM group_avatars WHERE chat_id=?")
+    if crate::database::query("DELETE FROM group_avatars WHERE chat_id=?")
         .bind(&chat_id)
         .execute(&mut *tx)
         .await
         .is_err()
-        || sqlx::query("UPDATE chats SET avatar_updated_at=NULL WHERE id=?")
+        || crate::database::query("UPDATE chats SET avatar_updated_at=NULL WHERE id=?")
             .bind(&chat_id)
             .execute(&mut *tx)
             .await
@@ -297,7 +296,7 @@ fn process_avatar_bytes(raw: &[u8]) -> ApiResult<Vec<u8>> {
 async fn avatar_response(state: &AppState, table: &str, key: &str, id: &str) -> Response {
     // Table and column identifiers are selected from the fixed endpoint definitions above.
     let sql = format!("SELECT image FROM {table} WHERE {key}=?");
-    match sqlx::query_scalar::<_, Vec<u8>>(&sql)
+    match crate::database::query_scalar::<Vec<u8>>(&sql)
         .bind(id)
         .fetch_optional(&state.db)
         .await
@@ -323,8 +322,8 @@ fn now() -> String {
 fn db_error() -> Response {
     error("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR)
 }
-async fn is_blocked(pool: &sqlx::SqlitePool, a: &str, b: &str) -> Result<bool, sqlx::Error> {
-    Ok(sqlx::query(
+async fn is_blocked(pool: &crate::database::Db, a: &str, b: &str) -> Result<bool, sqlx::Error> {
+    Ok(crate::database::query(
         "SELECT 1 FROM blocks WHERE (blocker_id=? AND blocked_id=?) OR (blocker_id=? AND blocked_id=?)",
     )
     .bind(a)
@@ -356,10 +355,10 @@ mod tests {
         }
     }
 
-    async fn auth_headers(pool: &sqlx::SqlitePool, user_id: &str) -> HeaderMap {
+    async fn auth_headers(pool: &crate::database::Db, user_id: &str) -> HeaderMap {
         let token = format!("tok-{user_id}");
         let hash = crate::api::auth::hash_token(&token);
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,?,'2999-01-01T00:00:00Z','now',1)",
         )
         .bind(hash)
@@ -433,20 +432,20 @@ mod tests {
     async fn blocked_users_cannot_fetch_avatar_and_uploads_are_rate_limited() {
         let (_fix, state) = Fixture::new().await;
         for id in ["alice", "bob"] {
-            sqlx::query("INSERT INTO users(id,username) VALUES(?,?)")
+            crate::database::query("INSERT INTO users(id,username) VALUES(?,?)")
                 .bind(id)
                 .bind(id)
                 .execute(&state.db)
                 .await
                 .unwrap();
         }
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO friendships(user_a,user_b,created_at) VALUES('alice','bob','now')",
         )
         .execute(&state.db)
         .await
         .unwrap();
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO user_avatars(user_id,image,updated_at) VALUES('bob',X'89504E47','now')",
         )
         .execute(&state.db)
@@ -464,7 +463,7 @@ mod tests {
         assert_eq!(ok.status(), StatusCode::OK);
 
         // Bob blocks Alice -> Alice cannot fetch Bob's avatar
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO blocks(blocker_id,blocked_id,created_at) VALUES('bob','alice','now')",
         )
         .execute(&state.db)
@@ -478,7 +477,7 @@ mod tests {
         .await;
         assert_eq!(denied.status(), StatusCode::NOT_FOUND);
         // Bob also cannot fetch Alice's avatar if Alice had one, and cannot if blocked either way
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO user_avatars(user_id,image,updated_at) VALUES('alice',X'89504E47','now')",
         )
         .execute(&state.db)
@@ -509,7 +508,7 @@ mod tests {
     async fn group_avatar_uses_role_owner_and_user_avatar_requires_non_hidden_chat() {
         let (_fix, state) = Fixture::new().await;
         for id in ["alice", "bob"] {
-            sqlx::query("INSERT INTO users(id,username) VALUES(?,?)")
+            crate::database::query("INSERT INTO users(id,username) VALUES(?,?)")
                 .bind(id)
                 .bind(id)
                 .execute(&state.db)
@@ -517,13 +516,13 @@ mod tests {
                 .unwrap();
         }
         // Stale chats.owner_id='alice' while chat_members.role='member' for alice and 'owner' for bob.
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO chats(id,type,name,owner_id,created_at,last_activity) VALUES('g1','group','Team','alice','now','now')",
         )
         .execute(&state.db)
         .await
         .unwrap();
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO chat_members(chat_id,user_id,role,joined_at,hidden) VALUES('g1','alice','member','now',0),('g1','bob','owner','now',0)",
         )
         .execute(&state.db)
@@ -555,26 +554,26 @@ mod tests {
         assert_eq!(del.status(), StatusCode::FORBIDDEN);
 
         // Hidden DM does not allow get_user_avatar.
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO user_avatars(user_id,image,updated_at) VALUES('bob',X'89504E47','now')",
         )
         .execute(&state.db)
         .await
         .unwrap();
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO chats(id,type,dm_key,created_at,last_activity) VALUES('dm1','dm','alice:bob','now','now')",
         )
         .execute(&state.db)
         .await
         .unwrap();
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO chat_members(chat_id,user_id,role,joined_at,hidden) VALUES('dm1','alice','member','now',1),('dm1','bob','member','now',0)",
         )
         .execute(&state.db)
         .await
         .unwrap();
         // Remove g1 so only hidden dm1 connects them.
-        sqlx::query("DELETE FROM chat_members WHERE chat_id='g1'")
+        crate::database::query("DELETE FROM chat_members WHERE chat_id='g1'")
             .execute(&state.db)
             .await
             .unwrap();

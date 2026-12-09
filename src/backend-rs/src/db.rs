@@ -1,36 +1,17 @@
+use crate::database::Db;
 use anyhow::{Context, Result};
 use sqlx::{
-    Row, SqlitePool, sqlite::SqliteConnectOptions, sqlite::SqliteJournalMode,
-    sqlite::SqlitePoolOptions, sqlite::SqliteSynchronous,
+    sqlite::SqliteConnectOptions, sqlite::SqliteJournalMode, sqlite::SqlitePoolOptions,
+    sqlite::SqliteSynchronous,
 };
 use std::{collections::HashSet, fs, path::Path, str::FromStr, time::Duration};
 use uuid::Uuid;
 
-pub async fn connect(path: &Path) -> Result<SqlitePool> {
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    ensure_private_db_permissions(path, true)?;
-    let options = SqliteConnectOptions::from_str(&format!("sqlite:{}", path.display()))?
-        .create_if_missing(true)
-        .foreign_keys(true)
-        .journal_mode(SqliteJournalMode::Wal)
-        // Safe with WAL (no corruption risk) and avoids an fsync per commit.
-        .synchronous(SqliteSynchronous::Normal)
-        .busy_timeout(Duration::from_secs(15));
-    let pool = SqlitePoolOptions::new()
-        .max_connections(16)
-        .connect_with(options)
-        .await
-        .context("connect to SQLite database")?;
-    ensure_private_db_permissions(path, false)?;
-
-    sqlx::raw_sql(include_str!("../migrations/0001_existing_schema.sql"))
-        .execute(&pool)
-        .await
-        .context("create base schema")?;
-    ensure_columns(
-        &pool,
+/// Columns added after the first schema, per table (SQLite types). New
+/// columns go here: SQLite and MariaDB both get them on start (MariaDB with
+/// INTEGER -> BIGINT, TEXT -> LONGTEXT).
+const COLUMN_UPGRADES: &[(&str, &[(&str, &str)])] = &[
+    (
         "users",
         &[
             ("auth_version", "INTEGER NOT NULL DEFAULT 0"),
@@ -50,12 +31,19 @@ pub async fn connect(path: &Path) -> Result<SqlitePool> {
             ("main_session", "TEXT"),
             // Short text shown under the profile, like WhatsApp's "About".
             ("status_text", "TEXT"),
+            // Set by an administrator: the account can't log in.
+            ("banned_at", "TEXT"),
+            ("ban_reason", "TEXT"),
+            // Created by an administrator with a temporary password: until this
+            // time the owner can sign in once to choose their own password
+            // (and create their keys). NULL for every normal account.
+            ("password_setup_until", "TEXT"),
+            // When the e-mail address was confirmed with a code (registration).
+            ("email_verified_at", "TEXT"),
         ],
-    )
-    .await?;
+    ),
     // Per device: when it was last used and which browser / system it is.
-    ensure_columns(
-        &pool,
+    (
         "user_sessions",
         &[
             ("last_seen", "TEXT"),
@@ -63,18 +51,11 @@ pub async fn connect(path: &Path) -> Result<SqlitePool> {
             // 0 while a new device waits for the main device to allow it.
             ("approved", "INTEGER NOT NULL DEFAULT 1"),
         ],
-    )
-    .await?;
+    ),
     // Invite link of a group (only the owner sees and changes it).
-    ensure_columns(&pool, "chats", &[("invite_token", "TEXT")]).await?;
-    ensure_columns(
-        &pool,
-        "blocks",
-        &[("was_friend", "INTEGER NOT NULL DEFAULT 0")],
-    )
-    .await?;
-    ensure_columns(
-        &pool,
+    ("chats", &[("invite_token", "TEXT")]),
+    ("blocks", &[("was_friend", "INTEGER NOT NULL DEFAULT 0")]),
+    (
         "chat_members",
         &[
             ("delivered_seq", "INTEGER NOT NULL DEFAULT 0"),
@@ -83,44 +64,197 @@ pub async fn connect(path: &Path) -> Result<SqlitePool> {
             ("reset_seq", "INTEGER NOT NULL DEFAULT 0"),
             ("reset_cleared_seq", "INTEGER NOT NULL DEFAULT 0"),
         ],
-    )
-    .await?;
-    ensure_columns(
-        &pool,
+    ),
+    (
         "messages",
         &[
             ("edited_at", "TEXT"),
             ("silent", "INTEGER NOT NULL DEFAULT 0"),
             ("expires_at", "TEXT"),
         ],
-    )
-    .await?;
-    ensure_columns(
-        &pool,
+    ),
+    (
         "chats",
         &[
             ("disappear_seconds", "INTEGER NOT NULL DEFAULT 0"),
             ("avatar_updated_at", "TEXT"),
         ],
-    )
-    .await?;
+    ),
+    // Servers that ran #63 created group_bans without banned_at.
+    ("group_bans", &[("banned_at", "TEXT")]),
+    ("scheduled_messages", &[("member_keys", "TEXT")]),
+];
 
-    sqlx::raw_sql(include_str!("../migrations/0002_indexes.sql"))
+/// Statements of a MariaDB migration file (separated by "$$" lines).
+fn mariadb_statements(file: &str) -> impl Iterator<Item = &str> {
+    file.split("\n$$\n").map(str::trim).filter(|statement| {
+        statement
+            .lines()
+            .any(|line| !line.trim().is_empty() && !line.trim_start().starts_with("--"))
+    })
+}
+
+const MARIADB_SCHEMA: &str = include_str!("../migrations/mariadb/0001_schema.sql");
+const MARIADB_TRIGGERS: &str = include_str!("../migrations/mariadb/0002_triggers.sql");
+
+/// Accepts mysql://, mariadb:// (the same protocol) as the database address.
+pub fn mariadb_url(url: &str) -> String {
+    match url.strip_prefix("mariadb://") {
+        Some(rest) => format!("mysql://{rest}"),
+        None => url.to_owned(),
+    }
+}
+
+/// Connects to MariaDB (or MySQL) and creates or updates the schema.
+pub async fn connect_mariadb(url: &str) -> Result<Db> {
+    let db = open_mariadb(url).await?;
+    create_mariadb_schema(&db).await?;
+    create_mariadb_triggers(&db).await?;
+    crate::database::query("INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1')")
+        .execute(&db)
+        .await?;
+    Ok(db)
+}
+
+/// Opens the pool only (no schema changes).
+pub async fn open_mariadb(url: &str) -> Result<Db> {
+    use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
+    let options = MySqlConnectOptions::from_str(&mariadb_url(url))
+        .context("SERES_DATABASE_URL is not a valid mysql:// or mariadb:// address")?
+        .charset("utf8mb4");
+    let pool = MySqlPoolOptions::new()
+        .max_connections(16)
+        .acquire_timeout(Duration::from_secs(30))
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                use sqlx::Executor;
+                // Backslashes in literals mean the same as in SQLite; reads
+                // in a transaction see what others committed (like SQLite).
+                // Text and parameters compare like SQLite (case-sensitive).
+                conn.execute("SET NAMES utf8mb4 COLLATE utf8mb4_nopad_bin")
+                    .await?;
+                conn.execute(
+                    "SET SESSION sql_mode = CONCAT(@@sql_mode, ',NO_BACKSLASH_ESCAPES,STRICT_ALL_TABLES')",
+                )
+                .await?;
+                conn.execute("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with(options)
+        .await
+        .context("connect to MariaDB")?;
+    Ok(Db::from(pool))
+}
+
+pub async fn create_mariadb_schema(db: &Db) -> Result<()> {
+    for statement in mariadb_statements(MARIADB_SCHEMA) {
+        crate::database::raw_sql(statement)
+            .execute(db)
+            .await
+            .with_context(|| format!("create MariaDB schema: {}", first_line(statement)))?;
+    }
+    for (table, columns) in COLUMN_UPGRADES {
+        ensure_columns(db, table, columns).await?;
+    }
+    Ok(())
+}
+
+pub async fn create_mariadb_triggers(db: &Db) -> Result<()> {
+    for statement in mariadb_statements(MARIADB_TRIGGERS) {
+        crate::database::raw_sql(statement)
+            .execute(db)
+            .await
+            .with_context(|| format!("create MariaDB trigger: {}", first_line(statement)))?;
+    }
+    Ok(())
+}
+
+pub async fn drop_mariadb_triggers(db: &Db) -> Result<()> {
+    for statement in mariadb_statements(MARIADB_TRIGGERS) {
+        if let Some(name) = statement
+            .split_whitespace()
+            .skip_while(|word| *word != "EXISTS")
+            .nth(1)
+        {
+            crate::database::raw_sql(&format!("DROP TRIGGER IF EXISTS {name}"))
+                .execute(db)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+fn first_line(statement: &str) -> &str {
+    statement
+        .lines()
+        .find(|line| !line.trim().is_empty() && !line.trim_start().starts_with("--"))
+        .unwrap_or("")
+}
+
+pub async fn connect(path: &Path) -> Result<Db> {
+    // Tests run against MariaDB too: SERES_TEST_MARIADB_URL=mysql://root:pw@host:3306
+    // gives every test its own new database.
+    #[cfg(test)]
+    if let Ok(url) = std::env::var("SERES_TEST_MARIADB_URL") {
+        let name = format!("seres_test_{}", Uuid::new_v4().simple());
+        let admin = open_mariadb(&url).await?;
+        crate::database::raw_sql(&format!("CREATE DATABASE {name}"))
+            .execute(&admin)
+            .await?;
+        admin.close().await;
+        return connect_mariadb(&format!("{}/{name}", url.trim_end_matches('/'))).await;
+    }
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    ensure_private_db_permissions(path, true)?;
+    let options = SqliteConnectOptions::from_str(&format!("sqlite:{}", path.display()))?
+        .create_if_missing(true)
+        .foreign_keys(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        // Safe with WAL (no corruption risk) and avoids an fsync per commit.
+        .synchronous(SqliteSynchronous::Normal)
+        .busy_timeout(Duration::from_secs(15));
+    let pool = SqlitePoolOptions::new()
+        .max_connections(16)
+        .connect_with(options)
+        .await
+        .context("connect to SQLite database")?;
+    let pool = Db::from(pool);
+    ensure_private_db_permissions(path, false)?;
+
+    crate::database::raw_sql(include_str!("../migrations/0001_existing_schema.sql"))
+        .execute(&pool)
+        .await
+        .context("create base schema")?;
+    // Servers that ran #63 created group_bans without banned_at.
+    crate::database::query(
+        "CREATE TABLE IF NOT EXISTS group_bans (chat_id TEXT NOT NULL, user_id TEXT NOT NULL, banned_at TEXT NOT NULL, PRIMARY KEY(chat_id, user_id))",
+    )
+    .execute(&pool)
+    .await?;
+    for (table, columns) in COLUMN_UPGRADES {
+        ensure_columns(&pool, table, columns).await?;
+    }
+
+    crate::database::raw_sql(include_str!("../migrations/0002_indexes.sql"))
         .execute(&pool)
         .await
         .context("create indexes")?;
-    sqlx::raw_sql(include_str!("../migrations/0003_email_uniqueness.sql"))
+    crate::database::raw_sql(include_str!("../migrations/0003_email_uniqueness.sql"))
         .execute(&pool)
         .await
         .context("enforce email uniqueness")?;
     // Older installations can contain names that differ only by case. Keep
     // their data intact and enforce case-insensitive uniqueness on new users.
-    let _ = sqlx::query(
+    let _ = crate::database::query(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_nocase ON users(username COLLATE NOCASE)",
     )
     .execute(&pool)
     .await;
-    sqlx::raw_sql(
+    crate::database::raw_sql(
         "CREATE TRIGGER IF NOT EXISTS users_username_unique_insert
          BEFORE INSERT ON users
          WHEN NEW.username IS NOT NULL AND EXISTS (
@@ -141,82 +275,88 @@ pub async fn connect(path: &Path) -> Result<SqlitePool> {
     .execute(&pool)
     .await
     .context("enforce username uniqueness")?;
-    sqlx::query("CREATE INDEX IF NOT EXISTS idx_messages_rev ON messages(rev)")
+    crate::database::query("CREATE INDEX IF NOT EXISTS idx_messages_rev ON messages(rev)")
         .execute(&pool)
         .await?;
     // For "did this person write in one of my chats" (keys of former members).
-    sqlx::query(
+    crate::database::query(
         "CREATE INDEX IF NOT EXISTS idx_messages_chat_sender ON messages(chat_id, sender_id)",
     )
     .execute(&pool)
     .await?;
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS group_bans (chat_id TEXT NOT NULL, user_id TEXT NOT NULL, banned_at TEXT NOT NULL, PRIMARY KEY(chat_id, user_id))",
-    )
-    .execute(&pool)
-    .await?;
-    // Servers that ran #63 created group_bans without banned_at.
-    ensure_columns(&pool, "group_bans", &[("banned_at", "TEXT")]).await?;
-    ensure_columns(&pool, "scheduled_messages", &[("member_keys", "TEXT")]).await?;
     migrate_message_key_shares(&pool).await?;
-    sqlx::query(
+    crate::database::query(
         "CREATE INDEX IF NOT EXISTS idx_key_shares_message ON message_key_shares(message_id)",
     )
     .execute(&pool)
     .await?;
-    sqlx::query("CREATE TABLE IF NOT EXISTS user_avatars (user_id TEXT PRIMARY KEY, image BLOB NOT NULL, updated_at TEXT NOT NULL)")
+    crate::database::query("CREATE TABLE IF NOT EXISTS user_avatars (user_id TEXT PRIMARY KEY, image BLOB NOT NULL, updated_at TEXT NOT NULL)")
         .execute(&pool).await?;
-    sqlx::query("CREATE TABLE IF NOT EXISTS group_avatars (chat_id TEXT PRIMARY KEY, image BLOB NOT NULL, updated_at TEXT NOT NULL)")
+    crate::database::query("CREATE TABLE IF NOT EXISTS group_avatars (chat_id TEXT PRIMARY KEY, image BLOB NOT NULL, updated_at TEXT NOT NULL)")
         .execute(&pool).await?;
-    sqlx::query("CREATE TABLE IF NOT EXISTS file_blobs (id TEXT PRIMARY KEY, data BLOB NOT NULL)")
-        .execute(&pool)
-        .await?;
+    crate::database::query(
+        "CREATE TABLE IF NOT EXISTS file_blobs (id TEXT PRIMARY KEY, data BLOB NOT NULL)",
+    )
+    .execute(&pool)
+    .await?;
     // Linking a new device by QR code, link or code (see api/devices.rs).
-    sqlx::query("CREATE TABLE IF NOT EXISTS device_links (token_hash TEXT PRIMARY KEY, code TEXT NOT NULL UNIQUE, pub TEXT NOT NULL, user_agent TEXT, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, user_id TEXT, sealed TEXT, state TEXT NOT NULL DEFAULT 'waiting')")
+    crate::database::query("CREATE TABLE IF NOT EXISTS device_links (token_hash TEXT PRIMARY KEY, code TEXT NOT NULL UNIQUE, pub TEXT NOT NULL, user_agent TEXT, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, user_id TEXT, sealed TEXT, state TEXT NOT NULL DEFAULT 'waiting')")
         .execute(&pool).await?;
     // Web push: one subscription per device, tied to the device's session.
-    sqlx::query("CREATE TABLE IF NOT EXISTS push_subscriptions (endpoint TEXT PRIMARY KEY, user_id TEXT NOT NULL, session_hash TEXT NOT NULL, p256dh TEXT NOT NULL, auth TEXT NOT NULL, created_at TEXT NOT NULL)")
+    crate::database::query("CREATE TABLE IF NOT EXISTS push_subscriptions (endpoint TEXT PRIMARY KEY, user_id TEXT NOT NULL, session_hash TEXT NOT NULL, p256dh TEXT NOT NULL, auth TEXT NOT NULL, created_at TEXT NOT NULL)")
         .execute(&pool).await?;
-    sqlx::query(
+    crate::database::query(
         "CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user ON push_subscriptions(user_id)",
     )
     .execute(&pool)
     .await?;
-    sqlx::query(
+    crate::database::query(
         "CREATE INDEX IF NOT EXISTS idx_push_subscriptions_session ON push_subscriptions(session_hash)",
     )
     .execute(&pool)
     .await?;
-    sqlx::query("CREATE TRIGGER IF NOT EXISTS push_subscriptions_logout AFTER DELETE ON user_sessions BEGIN DELETE FROM push_subscriptions WHERE session_hash=OLD.token_hash; END")
+    crate::database::query("CREATE TRIGGER IF NOT EXISTS push_subscriptions_logout AFTER DELETE ON user_sessions BEGIN DELETE FROM push_subscriptions WHERE session_hash=OLD.token_hash; END")
         .execute(&pool).await?;
     // APNs (iOS app): device tokens for alerts and VoIP calls, also tied to
     // the device's session (see api/apns.rs). They go when the device logs out.
-    sqlx::query("CREATE TABLE IF NOT EXISTS apns_tokens (token TEXT PRIMARY KEY, user_id TEXT NOT NULL, session_hash TEXT NOT NULL, kind TEXT NOT NULL, environment TEXT NOT NULL, topic TEXT, created_at TEXT NOT NULL, last_used_at TEXT)")
+    crate::database::query("CREATE TABLE IF NOT EXISTS apns_tokens (token TEXT PRIMARY KEY, user_id TEXT NOT NULL, session_hash TEXT NOT NULL, kind TEXT NOT NULL, environment TEXT NOT NULL, topic TEXT, created_at TEXT NOT NULL, last_used_at TEXT)")
         .execute(&pool).await?;
-    sqlx::query("CREATE INDEX IF NOT EXISTS idx_apns_tokens_user ON apns_tokens(user_id, kind)")
-        .execute(&pool)
-        .await?;
-    sqlx::query("CREATE INDEX IF NOT EXISTS idx_apns_tokens_session ON apns_tokens(session_hash)")
-        .execute(&pool)
-        .await?;
-    sqlx::query("CREATE TRIGGER IF NOT EXISTS apns_tokens_logout AFTER DELETE ON user_sessions BEGIN DELETE FROM apns_tokens WHERE session_hash=OLD.token_hash; END")
+    crate::database::query(
+        "CREATE INDEX IF NOT EXISTS idx_apns_tokens_user ON apns_tokens(user_id, kind)",
+    )
+    .execute(&pool)
+    .await?;
+    crate::database::query(
+        "CREATE INDEX IF NOT EXISTS idx_apns_tokens_session ON apns_tokens(session_hash)",
+    )
+    .execute(&pool)
+    .await?;
+    crate::database::query("CREATE TRIGGER IF NOT EXISTS apns_tokens_logout AFTER DELETE ON user_sessions BEGIN DELETE FROM apns_tokens WHERE session_hash=OLD.token_hash; END")
         .execute(&pool).await?;
     // A call stopped ringing for someone with an iOS device: noted in the same
     // transaction, sent afterwards as a silent push so CallKit stops ringing.
-    sqlx::query("CREATE TABLE IF NOT EXISTS apns_call_ends (call_id TEXT NOT NULL, user_id TEXT NOT NULL, created_at TEXT NOT NULL)")
+    crate::database::query("CREATE TABLE IF NOT EXISTS apns_call_ends (call_id TEXT NOT NULL, user_id TEXT NOT NULL, created_at TEXT NOT NULL)")
         .execute(&pool).await?;
-    sqlx::query("CREATE TRIGGER IF NOT EXISTS apns_call_stopped_ringing AFTER UPDATE OF state ON call_participants WHEN OLD.state='ringing' AND NEW.state!='ringing' AND EXISTS (SELECT 1 FROM apns_tokens WHERE user_id=NEW.user_id AND kind='voip') BEGIN INSERT INTO apns_call_ends(call_id,user_id,created_at) VALUES(NEW.call_id,NEW.user_id,strftime('%Y-%m-%dT%H:%M:%SZ','now')); END")
+    crate::database::query("CREATE TRIGGER IF NOT EXISTS apns_call_stopped_ringing AFTER UPDATE OF state ON call_participants WHEN OLD.state='ringing' AND NEW.state!='ringing' AND EXISTS (SELECT 1 FROM apns_tokens WHERE user_id=NEW.user_id AND kind='voip') BEGIN INSERT INTO apns_call_ends(call_id,user_id,created_at) VALUES(NEW.call_id,NEW.user_id,strftime('%Y-%m-%dT%H:%M:%SZ','now')); END")
         .execute(&pool).await?;
-    sqlx::query("CREATE TABLE IF NOT EXISTS user_settings (user_id TEXT PRIMARY KEY, show_last_seen INTEGER NOT NULL DEFAULT 1)")
+    // Admin panel (Microsoft sign-in): pending sign-ins, sessions, audit log.
+    crate::database::raw_sql(
+        "CREATE TABLE IF NOT EXISTS admin_login_states (state_hash TEXT PRIMARY KEY, nonce TEXT NOT NULL, verifier TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS admin_sessions (token_hash TEXT PRIMARY KEY, csrf TEXT NOT NULL, oid TEXT NOT NULL, name TEXT, upn TEXT, ip TEXT, user_agent TEXT, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, last_seen TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS admin_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, admin_oid TEXT, admin_name TEXT, action TEXT NOT NULL, target TEXT, detail TEXT, ip TEXT);
+         CREATE INDEX IF NOT EXISTS idx_admin_audit_at ON admin_audit(at);
+         CREATE TABLE IF NOT EXISTS reports (id TEXT PRIMARY KEY, reporter_id TEXT NOT NULL, reported_id TEXT NOT NULL, reason TEXT NOT NULL, details TEXT, chat_id TEXT, message_id TEXT, message_text TEXT, message_sent_at TEXT, status TEXT NOT NULL DEFAULT 'open', note TEXT, handled_by TEXT, handled_at TEXT, created_at TEXT NOT NULL);
+         CREATE INDEX IF NOT EXISTS idx_reports_status ON reports(status, created_at);",
+    )
+    .execute(&pool)
+    .await
+    .context("create admin tables")?;
+    // Codes that confirm the e-mail address before an account is created.
+    crate::database::query("CREATE TABLE IF NOT EXISTS email_codes (email TEXT PRIMARY KEY, code_hash TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, expires_at TEXT NOT NULL)")
         .execute(&pool).await?;
-    // Reports of users and messages (api/reports.rs). message_text is the
-    // decrypted text the reporter chose to send along.
-    sqlx::query("CREATE TABLE IF NOT EXISTS reports (id TEXT PRIMARY KEY, reporter_id TEXT NOT NULL, reported_id TEXT NOT NULL, reason TEXT NOT NULL, details TEXT, chat_id TEXT, message_id TEXT, message_text TEXT, message_sent_at TEXT, status TEXT NOT NULL DEFAULT 'open', note TEXT, handled_by TEXT, handled_at TEXT, created_at TEXT NOT NULL)")
+    crate::database::query("CREATE TABLE IF NOT EXISTS user_settings (user_id TEXT PRIMARY KEY, show_last_seen INTEGER NOT NULL DEFAULT 1)")
         .execute(&pool).await?;
-    sqlx::query("CREATE INDEX IF NOT EXISTS idx_reports_status ON reports(status, created_at)")
-        .execute(&pool)
-        .await?;
-    sqlx::query("INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1')")
+    crate::database::query("INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1')")
         .execute(&pool)
         .await?;
     ensure_private_db_permissions(path, false)?;
@@ -255,8 +395,8 @@ fn ensure_private_db_permissions(path: &Path, create_if_missing: bool) -> Result
     Ok(())
 }
 
-async fn migrate_message_key_shares(pool: &SqlitePool) -> Result<()> {
-    let cols = sqlx::query("PRAGMA table_info(message_key_shares)")
+async fn migrate_message_key_shares(pool: &Db) -> Result<()> {
+    let cols = crate::database::query("PRAGMA table_info(message_key_shares)")
         .fetch_all(pool)
         .await?;
     let sharer_is_pk = cols.iter().any(|row| {
@@ -266,8 +406,8 @@ async fn migrate_message_key_shares(pool: &SqlitePool) -> Result<()> {
     if sharer_is_pk {
         return Ok(());
     }
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    sqlx::raw_sql(
+    let mut tx = pool.begin_write().await?;
+    crate::database::raw_sql(
         "CREATE TABLE message_key_shares_new (
             message_id TEXT NOT NULL,
             recipient_id TEXT NOT NULL,
@@ -291,31 +431,55 @@ async fn migrate_message_key_shares(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
-async fn ensure_columns(pool: &SqlitePool, table: &str, columns: &[(&str, &str)]) -> Result<()> {
+async fn ensure_columns(pool: &Db, table: &str, columns: &[(&str, &str)]) -> Result<()> {
     // Table names and definitions come only from the static migration list above.
-    let rows = sqlx::query(&format!("PRAGMA table_info({table})"))
+    let existing: std::collections::HashSet<String> = if pool.is_mysql() {
+        crate::database::query_scalar::<String>(
+            "SELECT column_name FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name=?",
+        )
+        .bind(table)
         .fetch_all(pool)
-        .await?;
-    let existing: std::collections::HashSet<String> = rows
-        .iter()
-        .filter_map(|row| sqlx::Row::try_get::<String, _>(row, "name").ok())
-        .collect();
+        .await?
+        .into_iter()
+        .collect()
+    } else {
+        crate::database::query(&format!("PRAGMA table_info({table})"))
+            .fetch_all(pool)
+            .await?
+            .iter()
+            .filter_map(|row| row.try_get::<String, _>("name").ok())
+            .collect()
+    };
     for (name, definition) in columns {
         if !existing.contains(*name) {
-            sqlx::query(&format!(
+            let definition = if pool.is_mysql() {
+                definition
+                    .replace("INTEGER", "BIGINT")
+                    .replace("TEXT", "LONGTEXT")
+            } else {
+                (*definition).to_owned()
+            };
+            let added = crate::database::query(&format!(
                 "ALTER TABLE {table} ADD COLUMN {name} {definition}"
             ))
             .execute(pool)
-            .await
-            .with_context(|| format!("add {table}.{name}"))?;
+            .await;
+            // The admin container may start at the same time on the same
+            // database and add the column first: that is fine.
+            if let Err(err) = added
+                // SQLite: "duplicate column name", MariaDB: "Duplicate column name".
+                && !err.to_string().to_ascii_lowercase().contains("duplicate column name")
+            {
+                return Err(err).with_context(|| format!("add {table}.{name}"));
+            }
         }
     }
     Ok(())
 }
 
-pub async fn ensure_server_secret(pool: &SqlitePool) -> Result<()> {
+pub async fn ensure_server_secret(pool: &Db) -> Result<()> {
     let secret =
-        sqlx::query_scalar::<_, String>("SELECT value FROM meta WHERE key='server_secret'")
+        crate::database::query_scalar::<String>("SELECT value FROM meta WHERE key='server_secret'")
             .fetch_optional(pool)
             .await?;
     if secret.is_none() {
@@ -323,7 +487,7 @@ pub async fn ensure_server_secret(pool: &SqlitePool) -> Result<()> {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
-        sqlx::query("INSERT OR IGNORE INTO meta(key,value) VALUES('server_secret',?)")
+        crate::database::query("INSERT OR IGNORE INTO meta(key,value) VALUES('server_secret',?)")
             .bind(secret)
             .execute(pool)
             .await?;
@@ -333,15 +497,16 @@ pub async fn ensure_server_secret(pool: &SqlitePool) -> Result<()> {
 
 /// Imports the previous JSON/per-chat SQLite format once, without deleting the
 /// original files. Data remains end-to-end encrypted exactly as before.
-pub async fn import_legacy(pool: &SqlitePool, data_dir: &Path) -> Result<()> {
-    let done =
-        sqlx::query_scalar::<_, String>("SELECT value FROM meta WHERE key='legacy_files_migrated'")
-            .fetch_optional(pool)
-            .await?;
+pub async fn import_legacy(pool: &Db, data_dir: &Path) -> Result<()> {
+    let done = crate::database::query_scalar::<String>(
+        "SELECT value FROM meta WHERE key='legacy_files_migrated'",
+    )
+    .fetch_optional(pool)
+    .await?;
     if done.is_some() {
         return Ok(());
     }
-    let user_ids: HashSet<String> = sqlx::query_scalar("SELECT id FROM users")
+    let user_ids: HashSet<String> = crate::database::query_scalar("SELECT id FROM users")
         .fetch_all(pool)
         .await?
         .into_iter()
@@ -365,7 +530,7 @@ pub async fn import_legacy(pool: &SqlitePool, data_dir: &Path) -> Result<()> {
                         } else {
                             (friend, user_id.as_str())
                         };
-                        sqlx::query("INSERT OR IGNORE INTO friendships(user_a,user_b,created_at) VALUES(?,?,?)")
+                        crate::database::query("INSERT OR IGNORE INTO friendships(user_a,user_b,created_at) VALUES(?,?,?)")
                                 .bind(a).bind(b).bind(&now).execute(&mut *tx).await?;
                     }
                 }
@@ -375,7 +540,7 @@ pub async fn import_legacy(pool: &SqlitePool, data_dir: &Path) -> Result<()> {
             {
                 for from_id in pending.iter().filter_map(serde_json::Value::as_str) {
                     if user_ids.contains(from_id) && from_id != user_id {
-                        sqlx::query("INSERT OR IGNORE INTO friend_requests(from_id,to_id,created_at) VALUES(?,?,?)")
+                        crate::database::query("INSERT OR IGNORE INTO friend_requests(from_id,to_id,created_at) VALUES(?,?,?)")
                                 .bind(from_id).bind(&user_id).bind(&now).execute(&mut *tx).await?;
                     }
                 }
@@ -412,7 +577,7 @@ pub async fn import_legacy(pool: &SqlitePool, data_dir: &Path) -> Result<()> {
                 (second, first)
             };
             let dm_key = format!("{a}:{b}");
-            let found = sqlx::query("SELECT 1 FROM chats WHERE dm_key=?")
+            let found = crate::database::query("SELECT 1 FROM chats WHERE dm_key=?")
                 .bind(&dm_key)
                 .fetch_optional(&mut *tx)
                 .await?;
@@ -427,10 +592,10 @@ pub async fn import_legacy(pool: &SqlitePool, data_dir: &Path) -> Result<()> {
                 .last()
                 .map(|m| legacy_timestamp(&m.timestamp))
                 .unwrap_or_else(|| now.clone());
-            sqlx::query("INSERT INTO chats(id,type,name,owner_id,dm_key,created_at,last_activity) VALUES(?,'dm',NULL,NULL,?,?,?)")
+            crate::database::query("INSERT INTO chats(id,type,name,owner_id,dm_key,created_at,last_activity) VALUES(?,'dm',NULL,NULL,?,?,?)")
                 .bind(&chat_id).bind(&dm_key).bind(&now).bind(&last_activity).execute(&mut *tx).await?;
             for user_id in [a, b] {
-                sqlx::query("INSERT INTO chat_members(chat_id,user_id,role,joined_at) VALUES(?,?,'member',?)")
+                crate::database::query("INSERT INTO chat_members(chat_id,user_id,role,joined_at) VALUES(?,?,'member',?)")
                     .bind(&chat_id).bind(user_id).bind(&now).execute(&mut *tx).await?;
             }
             for message in messages {
@@ -447,11 +612,11 @@ pub async fn import_legacy(pool: &SqlitePool, data_dir: &Path) -> Result<()> {
                     .unwrap_or_else(|| Uuid::new_v4().to_string());
                 let payload =
                     serde_json::json!({"text":message.content.unwrap_or_default()}).to_string();
-                let inserted=sqlx::query("INSERT OR IGNORE INTO messages(id,chat_id,sender_id,kind,payload,created_at) VALUES(?,?,?,'legacy',?,?)")
+                let inserted=crate::database::query("INSERT OR IGNORE INTO messages(id,chat_id,sender_id,kind,payload,created_at) VALUES(?,?,?,'legacy',?,?)")
                     .bind(id).bind(&chat_id).bind(message.sender_id).bind(payload).bind(legacy_timestamp(&message.timestamp)).execute(&mut *tx).await?;
                 if inserted.rows_affected() > 0 {
                     let seq = inserted.last_insert_rowid();
-                    sqlx::query("UPDATE messages SET rev=seq WHERE seq=?")
+                    crate::database::query("UPDATE messages SET rev=seq WHERE seq=?")
                         .bind(seq)
                         .execute(&mut *tx)
                         .await?;
@@ -459,7 +624,7 @@ pub async fn import_legacy(pool: &SqlitePool, data_dir: &Path) -> Result<()> {
             }
         }
     }
-    sqlx::query("INSERT INTO meta(key,value) VALUES('legacy_files_migrated',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+    crate::database::query("INSERT INTO meta(key,value) VALUES('legacy_files_migrated',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
         .bind(now).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(())
@@ -488,10 +653,11 @@ async fn legacy_messages(path: &Path) -> Result<Vec<LegacyMessage>> {
         .connect_with(options)
         .await
         .with_context(|| format!("open legacy history {}", path.display()))?;
-    let rows =
-        sqlx::query("SELECT id,sender_id,content,timestamp FROM messages ORDER BY timestamp ASC")
-            .fetch_all(&pool)
-            .await;
+    let rows = crate::database::query(
+        "SELECT id,sender_id,content,timestamp FROM messages ORDER BY timestamp ASC",
+    )
+    .fetch_all(&Db::from(pool.clone()))
+    .await;
     pool.close().await;
     let rows = rows.with_context(|| format!("read legacy history {}", path.display()))?;
     rows.into_iter()
@@ -543,8 +709,8 @@ fn legacy_timestamp(value: &str) -> String {
 
 /// Moves legacy avatar and attachment bytes into SQLite BLOB tables. Files are
 /// retained as a backup; new uploads never touch the filesystem.
-pub async fn migrate_binary_files(pool: &SqlitePool, data_dir: &Path) -> Result<()> {
-    if sqlx::query("SELECT 1 FROM meta WHERE key='legacy_binary_files_migrated'")
+pub async fn migrate_binary_files(pool: &Db, data_dir: &Path) -> Result<()> {
+    if crate::database::query("SELECT 1 FROM meta WHERE key='legacy_binary_files_migrated'")
         .fetch_optional(pool)
         .await?
         .is_some()
@@ -552,13 +718,13 @@ pub async fn migrate_binary_files(pool: &SqlitePool, data_dir: &Path) -> Result<
         return Ok(());
     }
     let mut tx = pool.begin().await?;
-    let users = sqlx::query_scalar::<_, String>("SELECT id FROM users")
+    let users = crate::database::query_scalar::<String>("SELECT id FROM users")
         .fetch_all(&mut *tx)
         .await?;
     for user_id in users {
         let path = data_dir.join("user_data").join(&user_id).join("avatar.png");
         if let Some(bytes) = optional_file(&path)? {
-            sqlx::query(
+            crate::database::query(
                 "INSERT OR IGNORE INTO user_avatars(user_id,image,updated_at) VALUES(?,?,?)",
             )
             .bind(user_id)
@@ -568,9 +734,10 @@ pub async fn migrate_binary_files(pool: &SqlitePool, data_dir: &Path) -> Result<
             .await?;
         }
     }
-    let groups = sqlx::query("SELECT id,avatar_updated_at FROM chats WHERE type='group'")
-        .fetch_all(&mut *tx)
-        .await?;
+    let groups =
+        crate::database::query("SELECT id,avatar_updated_at FROM chats WHERE type='group'")
+            .fetch_all(&mut *tx)
+            .await?;
     for row in groups {
         let chat_id: String = row.try_get("id")?;
         let path = data_dir
@@ -578,7 +745,7 @@ pub async fn migrate_binary_files(pool: &SqlitePool, data_dir: &Path) -> Result<
             .join(format!("{chat_id}.png"));
         if let Some(bytes) = optional_file(&path)? {
             let updated: Option<String> = row.try_get("avatar_updated_at").ok().flatten();
-            sqlx::query(
+            crate::database::query(
                 "INSERT OR IGNORE INTO group_avatars(chat_id,image,updated_at) VALUES(?,?,?)",
             )
             .bind(chat_id)
@@ -588,20 +755,20 @@ pub async fn migrate_binary_files(pool: &SqlitePool, data_dir: &Path) -> Result<
             .await?;
         }
     }
-    let ids = sqlx::query_scalar::<_, String>("SELECT id FROM files")
+    let ids = crate::database::query_scalar::<String>("SELECT id FROM files")
         .fetch_all(&mut *tx)
         .await?;
     for id in ids {
         let path = data_dir.join("files").join(&id);
         if let Some(bytes) = optional_file(&path)? {
-            sqlx::query("INSERT OR IGNORE INTO file_blobs(id,data) VALUES(?,?)")
+            crate::database::query("INSERT OR IGNORE INTO file_blobs(id,data) VALUES(?,?)")
                 .bind(id)
                 .bind(bytes)
                 .execute(&mut *tx)
                 .await?;
         }
     }
-    sqlx::query("INSERT INTO meta(key,value) VALUES('legacy_binary_files_migrated',?)")
+    crate::database::query("INSERT INTO meta(key,value) VALUES('legacy_binary_files_migrated',?)")
         .bind(now_iso())
         .execute(&mut *tx)
         .await?;
@@ -639,7 +806,7 @@ mod tests {
         let fixture = Fixture::new();
         let pool = connect(&fixture.0.join("users.db")).await.unwrap();
         for id in ["alice", "bob"] {
-            sqlx::query("INSERT INTO users(id,username) VALUES(?,?)")
+            crate::database::query("INSERT INTO users(id,username) VALUES(?,?)")
                 .bind(id)
                 .bind(id)
                 .execute(&pool)
@@ -652,14 +819,14 @@ mod tests {
         fs::write(chat.join("history.db"), b"corrupt sqlite history").unwrap();
         assert!(import_legacy(&pool, &fixture.0).await.is_err());
         assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM chats")
+            crate::database::query_scalar::<i64>("SELECT COUNT(*) FROM chats")
                 .fetch_one(&pool)
                 .await
                 .unwrap(),
             0
         );
         assert!(
-            sqlx::query("SELECT 1 FROM meta WHERE key='legacy_files_migrated'")
+            crate::database::query("SELECT 1 FROM meta WHERE key='legacy_files_migrated'")
                 .fetch_optional(&pool)
                 .await
                 .unwrap()
@@ -681,10 +848,12 @@ mod tests {
         import_legacy(&pool, &fixture.0).await.unwrap();
         import_legacy(&pool, &fixture.0).await.unwrap();
         assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM messages WHERE id='old-message'")
-                .fetch_one(&pool)
-                .await
-                .unwrap(),
+            crate::database::query_scalar::<i64>(
+                "SELECT COUNT(*) FROM messages WHERE id='old-message'"
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
             1
         );
         pool.close().await;
@@ -695,19 +864,19 @@ mod tests {
         let fixture = Fixture::new();
         let database = fixture.0.join("users.db");
         let pool = connect(&database).await.unwrap();
-        sqlx::query("INSERT INTO chats(id,type,created_at,last_activity) VALUES('group','group','now','now')")
+        crate::database::query("INSERT INTO chats(id,type,created_at,last_activity) VALUES('group','group','now','now')")
             .execute(&pool).await.unwrap();
         fs::create_dir(fixture.0.join("group_avatars")).unwrap();
         fs::write(fixture.0.join("group_avatars/group.png"), b"legacy picture").unwrap();
         migrate_binary_files(&pool, &fixture.0).await.unwrap();
         assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM group_avatars")
+            crate::database::query_scalar::<i64>("SELECT COUNT(*) FROM group_avatars")
                 .fetch_one(&pool)
                 .await
                 .unwrap(),
             1
         );
-        sqlx::query("DELETE FROM group_avatars WHERE chat_id='group'")
+        crate::database::query("DELETE FROM group_avatars WHERE chat_id='group'")
             .execute(&pool)
             .await
             .unwrap();
@@ -715,7 +884,7 @@ mod tests {
         let pool = connect(&database).await.unwrap();
         migrate_binary_files(&pool, &fixture.0).await.unwrap();
         assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM group_avatars")
+            crate::database::query_scalar::<i64>("SELECT COUNT(*) FROM group_avatars")
                 .fetch_one(&pool)
                 .await
                 .unwrap(),
@@ -730,18 +899,18 @@ mod tests {
         let fixture = Fixture::new();
         let pool = connect(&fixture.0.join("users.db")).await.unwrap();
         let (a, b) = tokio::join!(
-            sqlx::query(
+            crate::database::query(
                 "INSERT INTO users(id,username,email) VALUES('alice','alice','Shared@example.com')"
             )
             .execute(&pool),
-            sqlx::query(
+            crate::database::query(
                 "INSERT INTO users(id,username,email) VALUES('bob','bob','shared@example.com')"
             )
             .execute(&pool)
         );
         assert_ne!(a.is_ok(), b.is_ok());
         assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM users")
+            crate::database::query_scalar::<i64>("SELECT COUNT(*) FROM users")
                 .fetch_one(&pool)
                 .await
                 .unwrap(),
@@ -752,6 +921,10 @@ mod tests {
 
     #[tokio::test]
     async fn email_constraints_preserve_existing_duplicates_but_block_new_claims() {
+        // Tests SQLite files and locks; MariaDB has its own tests.
+        if std::env::var_os("SERES_TEST_MARIADB_URL").is_some() {
+            return;
+        }
         let fixture = Fixture::new();
         let database = fixture.0.join("users.db");
         let pool = SqlitePoolOptions::new()
@@ -772,29 +945,29 @@ mod tests {
         pool.close().await;
         let pool = connect(&database).await.unwrap();
         assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM users")
+            crate::database::query_scalar::<i64>("SELECT COUNT(*) FROM users")
                 .fetch_one(&pool)
                 .await
                 .unwrap(),
             2
         );
         assert!(
-            sqlx::query("INSERT INTO users(id,email) VALUES('c','same@example.com')")
+            crate::database::query("INSERT INTO users(id,email) VALUES('c','same@example.com')")
                 .execute(&pool)
                 .await
                 .is_err()
         );
-        sqlx::query("INSERT INTO users(id,email) VALUES('c','other@example.com')")
+        crate::database::query("INSERT INTO users(id,email) VALUES('c','other@example.com')")
             .execute(&pool)
             .await
             .unwrap();
         assert!(
-            sqlx::query("UPDATE users SET email='same@example.com' WHERE id='c'")
+            crate::database::query("UPDATE users SET email='same@example.com' WHERE id='c'")
                 .execute(&pool)
                 .await
                 .is_err()
         );
-        sqlx::query("UPDATE users SET email=email WHERE id='a'")
+        crate::database::query("UPDATE users SET email=email WHERE id='a'")
             .execute(&pool)
             .await
             .unwrap();
@@ -805,11 +978,11 @@ mod tests {
     async fn deleting_session_removes_its_push_subscriptions() {
         let fixture = Fixture::new();
         let pool = connect(&fixture.0.join("users.db")).await.unwrap();
-        sqlx::query("INSERT INTO users(id,username) VALUES('u1','alice')")
+        crate::database::query("INSERT INTO users(id,username) VALUES('u1','alice')")
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at) VALUES
              ('s1','u1','2999-01-01T00:00:00Z','now'),
              ('s2','u1','2999-01-01T00:00:00Z','now')",
@@ -817,7 +990,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO push_subscriptions(endpoint,user_id,session_hash,p256dh,auth,created_at) VALUES
              ('https://fcm.googleapis.com/1','u1','s1','k','a','now'),
              ('https://fcm.googleapis.com/2','u1','s2','k','a','now')",
@@ -826,22 +999,27 @@ mod tests {
         .await
         .unwrap();
 
-        sqlx::query("DELETE FROM user_sessions WHERE token_hash='s1'")
+        crate::database::query("DELETE FROM user_sessions WHERE token_hash='s1'")
             .execute(&pool)
             .await
             .unwrap();
 
-        let remaining: Vec<String> =
-            sqlx::query_scalar("SELECT endpoint FROM push_subscriptions ORDER BY endpoint")
-                .fetch_all(&pool)
-                .await
-                .unwrap();
+        let remaining: Vec<String> = crate::database::query_scalar(
+            "SELECT endpoint FROM push_subscriptions ORDER BY endpoint",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
         assert_eq!(remaining, vec!["https://fcm.googleapis.com/2"]);
         pool.close().await;
     }
 
     #[tokio::test]
     async fn username_constraints_preserve_existing_duplicates_but_block_new_claims() {
+        // Tests SQLite files and locks; MariaDB has its own tests.
+        if std::env::var_os("SERES_TEST_MARIADB_URL").is_some() {
+            return;
+        }
         let fixture = Fixture::new();
         let database = fixture.0.join("users.db");
         let pool = SqlitePoolOptions::new()
@@ -865,29 +1043,29 @@ mod tests {
 
         let pool = connect(&database).await.unwrap();
         assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM users")
+            crate::database::query_scalar::<i64>("SELECT COUNT(*) FROM users")
                 .fetch_one(&pool)
                 .await
                 .unwrap(),
             2
         );
         assert!(
-            sqlx::query("INSERT INTO users(id,username) VALUES('c','aLiCe')")
+            crate::database::query("INSERT INTO users(id,username) VALUES('c','aLiCe')")
                 .execute(&pool)
                 .await
                 .is_err()
         );
-        sqlx::query("INSERT INTO users(id,username) VALUES('c','charlie')")
+        crate::database::query("INSERT INTO users(id,username) VALUES('c','charlie')")
             .execute(&pool)
             .await
             .unwrap();
         assert!(
-            sqlx::query("UPDATE users SET username='alice' WHERE id='c'")
+            crate::database::query("UPDATE users SET username='alice' WHERE id='c'")
                 .execute(&pool)
                 .await
                 .is_err()
         );
-        sqlx::query("UPDATE users SET username=username WHERE id='a'")
+        crate::database::query("UPDATE users SET username=username WHERE id='a'")
             .execute(&pool)
             .await
             .unwrap();
@@ -896,6 +1074,10 @@ mod tests {
 
     #[tokio::test]
     async fn connect_creates_rev_index_group_bans_multi_sharer_pk_and_private_permissions() {
+        // Tests SQLite files and locks; MariaDB has its own tests.
+        if std::env::var_os("SERES_TEST_MARIADB_URL").is_some() {
+            return;
+        }
         let fixture = Fixture::new();
         let database = fixture.0.join("users.db");
         #[cfg(unix)]
@@ -907,7 +1089,7 @@ mod tests {
 
         let pool = connect(&database).await.unwrap();
 
-        let rev_idx: Option<String> = sqlx::query_scalar(
+        let rev_idx: Option<String> = crate::database::query_scalar(
             "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_messages_rev'",
         )
         .fetch_optional(&pool)
@@ -915,17 +1097,19 @@ mod tests {
         .unwrap();
         assert_eq!(rev_idx.as_deref(), Some("idx_messages_rev"));
 
-        sqlx::query("INSERT INTO group_bans(chat_id,user_id,banned_at) VALUES('g1','u1','now')")
-            .execute(&pool)
-            .await
-            .unwrap();
+        crate::database::query(
+            "INSERT INTO group_bans(chat_id,user_id,banned_at) VALUES('g1','u1','now')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
 
         // Two distinct sharers must be able to store shares for the same (message_id, recipient_id).
-        sqlx::query("INSERT INTO message_key_shares(message_id,recipient_id,sharer_id,sharer_pub_ecdh,iv,k,created_at) VALUES('m1','u1','s1','p1','iv1','k1','now')")
+        crate::database::query("INSERT INTO message_key_shares(message_id,recipient_id,sharer_id,sharer_pub_ecdh,iv,k,created_at) VALUES('m1','u1','s1','p1','iv1','k1','now')")
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO message_key_shares(message_id,recipient_id,sharer_id,sharer_pub_ecdh,iv,k,created_at) VALUES('m1','u1','s2','p2','iv2','k2','now')")
+        crate::database::query("INSERT INTO message_key_shares(message_id,recipient_id,sharer_id,sharer_pub_ecdh,iv,k,created_at) VALUES('m1','u1','s2','p2','iv2','k2','now')")
             .execute(&pool)
             .await
             .unwrap();

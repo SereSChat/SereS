@@ -4099,76 +4099,6 @@
             await refreshAll();
         }
     }
-    let reportsStatus = "open";
-    async function openReports(status = reportsStatus) {
-        reportsStatus = status;
-        $("reports-open-tab").className = "pill-btn" + (status === "open" ? "" : " secondary");
-        $("reports-done-tab").className = "pill-btn" + (status === "done" ? "" : " secondary");
-        const list = $("reports-list");
-        list.textContent = t("common.loading");
-        $("reports-modal").classList.remove("modal-hidden");
-        let data;
-        try {
-            data = await api("/api/admin/reports?status=" + status);
-        }
-        catch (error) {
-            list.textContent = errorText(error);
-            return;
-        }
-        $("reports-open-tab").textContent = t("reports.open") + (data.open ? ` (${data.open})` : "");
-        list.textContent = "";
-        if (!data.reports.length) {
-            list.appendChild(h("p", { className: "settings-hint", text: t("reports.empty") }));
-            return;
-        }
-        for (const report of data.reports)
-            list.appendChild(reportCard(report));
-    }
-    function reportCard(report) {
-        const reported = report.reported || {};
-        const who = reported.username ? "@" + reported.username : t("reports.deletedUser");
-        const card = h("div", { className: "report-card" }, [
-            h("div", { className: "report-head" }, [
-                h("strong", { text: who }),
-                h("span", { className: "report-reason", text: t("report.reason." + report.reason) }),
-                h("span", { className: "report-time", text: formatDateTime(report.created_at) }),
-            ]),
-            h("p", {
-                className: "settings-hint",
-                text: t("reports.meta", { reporter: report.reporter?.username ? "@" + report.reporter.username : "?", count: String(reported.reports || 1) }),
-            }),
-            report.details ? h("p", { className: "report-details", text: report.details }) : null,
-            report.message
-                ? h("div", { className: "report-quote" }, [
-                    h("span", { className: "settings-hint", text: t("reports.messageFrom", { time: report.message.sent_at ? formatDateTime(report.message.sent_at) : "?" }) }),
-                    h("p", { text: report.message.text || t("reports.notSent") }),
-                ])
-                : null,
-            report.status === "done"
-                ? h("p", { className: "settings-hint", text: t("reports.handled", { name: report.handled_by || "?", time: report.handled_at ? formatDateTime(report.handled_at) : "" }) + (report.note ? " – " + report.note : "") })
-                : null,
-        ]);
-        const actions = h("div", { className: "report-actions" }, [
-            reported.username ? button(t("profile.view"), "pill-btn secondary", () => openProfile(reported.username)) : null,
-            button(t(report.status === "done" ? "reports.reopen" : "reports.markDone"), "pill-btn", async () => {
-                const note = report.status === "done" ? null : window.prompt(t("reports.notePrompt"), "");
-                if (note === null && report.status !== "done")
-                    return;
-                try {
-                    await post("/api/admin/reports/" + encodeURIComponent(report.id), {
-                        status: report.status === "done" ? "open" : "done",
-                        note: note || null,
-                    });
-                }
-                catch (error) {
-                    showAlert(errorText(error));
-                }
-                openReports();
-            }),
-        ]);
-        card.appendChild(actions);
-        return card;
-    }
     // ------------------------------------------------------------- modals
     function openModal(id) {
         closeFloatingMenus();
@@ -4769,7 +4699,6 @@
             $(id).textContent = "";
         });
         $("display-name-current").textContent = nameOf(me);
-        $("reports-section").classList.toggle("modal-hidden", !me.is_admin);
         showOwnStatus();
         ["display-name-modal", "status-modal", "avatar-modal", "password-modal"].forEach(closeSubModal);
         showCookieStatus();
@@ -5129,13 +5058,6 @@
             event.preventDefault();
             sendReport();
         });
-        // The list opens instead of the settings, so profiles opened from it show on top.
-        $("reports-open-btn").addEventListener("click", () => {
-            $("settings-modal").classList.add("modal-hidden");
-            openReports("open");
-        });
-        $("reports-open-tab").addEventListener("click", () => openReports("open"));
-        $("reports-done-tab").addEventListener("click", () => openReports("done"));
         $("theme-toggle-btn").addEventListener("click", toggleTheme);
         $("twofa-form").addEventListener("submit", (event) => event.preventDefault());
         $("twofa-add-passkey").addEventListener("click", addPasskey);

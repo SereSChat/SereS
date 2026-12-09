@@ -5369,7 +5369,42 @@ body.bright-body .skeleton-bubble::after {
   }
 }
 
-/* Reporting users and messages, and the reports list for admins. */
+/* Hover tooltips for icon buttons (tooltip.js). */
+.seres-tooltip {
+  position: fixed;
+  z-index: 10000;
+  left: 0;
+  top: 0;
+  max-width: 260px;
+  padding: 5px 9px;
+  border: 1px solid var(--ui-border, #303838);
+  border-radius: 7px;
+  background: var(--ui-raised-surface, #252c2d);
+  color: var(--ui-text, #e2e6e5);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.28);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(2px);
+  transition: opacity 0.12s ease, transform 0.12s ease;
+}
+.seres-tooltip.visible {
+  opacity: 1;
+  transform: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .seres-tooltip { transition: none; }
+}
+@media (hover: none) {
+  .seres-tooltip { display: none; }
+}
+
+/* Reporting users and messages. */
 #report-form select,
 #report-form textarea {
   width: 100%;
@@ -5397,20 +5432,3 @@ body.bright-body .skeleton-bubble::after {
   max-height: 160px;
   overflow-y: auto;
 }
-.report-quote p { margin: 4px 0 0; color: var(--ui-text) !important; }
-.reports-tabs { display: flex; gap: 8px; }
-.reports-list { display: flex; flex-direction: column; gap: 10px; max-height: 60vh; overflow-y: auto; }
-.report-card {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 10px 12px;
-  border: 1px solid var(--ui-border);
-  border-radius: 10px;
-}
-.report-card p { margin: 0; }
-.report-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; color: var(--ui-text); }
-.report-reason { font-size: 0.85rem; color: #bd746c; }
-.report-time { margin-left: auto; font-size: 0.8rem; color: var(--ui-muted); }
-.report-details { color: var(--ui-text) !important; white-space: pre-wrap; overflow-wrap: anywhere; }
-.report-actions { display: flex; flex-wrap: wrap; gap: 8px; }

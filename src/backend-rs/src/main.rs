@@ -1,6 +1,8 @@
 mod api;
+mod database;
 mod db;
 mod heartbeat;
+mod migrate;
 mod state;
 
 use anyhow::Result;
@@ -86,7 +88,48 @@ async fn main() -> Result<()> {
     let public_dir = std::env::var_os("SERES_PUBLIC_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| manifest.join("../public"));
-    let pool = db::connect(&db_path).await?;
+    // SQLite (data/users.db) unless SERES_DATABASE_URL names a MariaDB/MySQL
+    // server, e.g. mysql://seres:password@127.0.0.1:3306/seres
+    let database_url = std::env::var("SERES_DATABASE_URL")
+        .ok()
+        .map(|url| url.trim().to_owned())
+        .filter(|url| !url.is_empty());
+    let mut args = std::env::args().skip(1);
+    if let Some(command) = args.next() {
+        let rest: Vec<String> = args.collect();
+        return run_command(&command, &rest, &db_path, database_url.as_deref()).await;
+    }
+    let pool = match &database_url {
+        Some(url) => {
+            tracing::info!("using MariaDB/MySQL database");
+            db::connect_mariadb(url).await?
+        }
+        None => db::connect(&db_path).await?,
+    };
+    // The admin panel runs as its own container on its own address, on the
+    // same database; it serves only the admin API and the admin page.
+    if std::env::var("SERES_MODE").is_ok_and(|mode| mode.trim() == "admin") {
+        let admin_ui = std::env::var_os("SERES_ADMIN_UI_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| manifest.join("../admin-ui"));
+        if let Err(reason) = api::admin::config() {
+            tracing::warn!(reason, "admin panel is locked until it is configured");
+        }
+        let app = Router::new()
+            .merge(api::admin_router())
+            .fallback_service(ServeDir::new(admin_ui).append_index_html_on_directories(true))
+            .with_state(state::AppState::new(pool))
+            .layer(middleware::from_fn(api::admin::admin_headers))
+            .layer(middleware::from_fn(api::security_middleware))
+            .layer(CompressionLayer::new().compress_when(compressible))
+            .layer(TraceLayer::new_for_http());
+        // Own port (ADMIN_PORT, default 2323), never the chat server's.
+        let port = std::env::var("ADMIN_PORT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .unwrap_or(2323);
+        return serve(app, port).await;
+    }
     db::import_legacy(&pool, &data_dir).await?;
     db::migrate_binary_files(&pool, &data_dir).await?;
     db::ensure_server_secret(&pool).await?;
@@ -102,12 +145,15 @@ async fn main() -> Result<()> {
         .layer(middleware::from_fn(api::security_middleware))
         .layer(CompressionLayer::new().compress_when(compressible))
         .layer(TraceLayer::new_for_http());
-
-    let host = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".into());
     let port = std::env::var("PORT")
         .ok()
         .and_then(|v| v.parse::<u16>().ok())
         .unwrap_or(2222);
+    serve(app, port).await
+}
+
+async fn serve(app: Router, port: u16) -> Result<()> {
+    let host = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".into());
     let address: SocketAddr = format!("{host}:{port}").parse()?;
     let mut listeners = vec![(address, TcpListener::bind(address).await?)];
     // An empty value (e.g. "SERES_EXTRA_HOST=" in .env) means no second listener.
@@ -156,6 +202,55 @@ async fn main() -> Result<()> {
         result??;
     }
     Ok(())
+}
+
+/// Commands besides starting the server.
+async fn run_command(
+    command: &str,
+    args: &[String],
+    db_path: &std::path::Path,
+    database_url: Option<&str>,
+) -> Result<()> {
+    match command {
+        // Copies the SQLite database into MariaDB (SERES_DATABASE_URL).
+        //   seres-backend migrate-to-mariadb [--from /data/users.db] [--force]
+        "migrate-to-mariadb" => {
+            let Some(url) = database_url else {
+                anyhow::bail!(
+                    "Set SERES_DATABASE_URL (mysql://user:password@host:3306/database) first."
+                );
+            };
+            let mut from = db_path.to_path_buf();
+            let mut force = false;
+            let mut iter = args.iter();
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--force" => force = true,
+                    "--from" => {
+                        from = PathBuf::from(
+                            iter.next()
+                                .ok_or_else(|| anyhow::anyhow!("--from needs a path"))?,
+                        )
+                    }
+                    other => anyhow::bail!("unknown option {other}"),
+                }
+            }
+            migrate::migrate_to_mariadb(&from, url, force).await
+        }
+        // Exits with 0 once the database answers (used by the setup script).
+        "check-database" => {
+            let pool = match database_url {
+                Some(url) => db::open_mariadb(url).await?,
+                None => db::connect(db_path).await?,
+            };
+            database::query("SELECT 1").fetch_one(&pool).await?;
+            println!("database reachable");
+            Ok(())
+        }
+        other => {
+            anyhow::bail!("unknown command {other}; known: migrate-to-mariadb, check-database")
+        }
+    }
 }
 
 async fn shutdown_signal() {

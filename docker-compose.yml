@@ -15,6 +15,75 @@ services:
     volumes:
       # The database, including profile pictures and attachments.
       - ./data:/data
+    # Only with MariaDB (COMPOSE_PROFILES=mariadb in .env): wait until it runs.
+    depends_on:
+      mariadb:
+        condition: service_healthy
+        required: false
+
+  # Optional: SereS on MariaDB instead of the SQLite file data/users.db.
+  # Set up and move the data with: sh deploy/setup-mariadb.sh
+  # It then runs with the other services (COMPOSE_PROFILES=mariadb in .env).
+  mariadb:
+    image: mariadb:11.4
+    container_name: seres-mariadb
+    restart: unless-stopped
+    profiles: ["mariadb"]
+    # Like SereS on the host network, but only reachable on this server.
+    network_mode: host
+    command:
+      - --bind-address=127.0.0.1
+      - --port=${MARIADB_PORT:-3306}
+      # Attachments are up to 16 MB.
+      - --max-allowed-packet=64M
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_nopad_bin
+    environment:
+      MARIADB_DATABASE: seres
+      MARIADB_USER: seres
+      MARIADB_PASSWORD: ${MARIADB_PASSWORD:-}
+      MARIADB_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD:-}
+      MARIADB_AUTO_UPGRADE: "1"
+    volumes:
+      - ./mariadb:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+
+  # Admin panel: its own container on its own address (e.g.
+  # https://admin.example.com), never reachable through the chat address.
+  # Sign-in only with a Microsoft account of your organization. Set up with
+  #   ./deploy/setup-admin.sh
+  # which writes admin.env and adds COMPOSE_PROFILES=admin to .env, so the
+  # usual "docker compose up -d" starts it too.
+  seres-admin:
+    image: seres:latest
+    container_name: seres-admin
+    profiles: ["admin"]
+    # Same image as the chat server (built by the "seres" service).
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      - seres
+    # Listens only on localhost (ADMIN_PORT in admin.env, default 2323); a
+    # reverse proxy or Cloudflare tunnel publishes it under the admin domain.
+    network_mode: host
+    # .env gives it the chat address and mail settings (password reset
+    # links); admin.env comes last and wins.
+    env_file:
+      - path: .env
+        required: false
+      - path: admin.env
+        required: false
+    environment:
+      SERES_MODE: admin
+      # Same database as the chat server (MariaDB when set, else data/users.db).
+      SERES_DATABASE_URL: ${SERES_DATABASE_URL:-}
+    volumes:
+      - ./data:/data
 
   # Backs up the database every BACKUP_DAYS days into ./backups and keeps the
   # newest BACKUP_KEEP backups. Back up right away:
@@ -26,10 +95,13 @@ services:
     restart: unless-stopped
     # Same user as SereS, so the database files keep their owner.
     user: "1000:1000"
-    network_mode: none
+    # Host network only to reach MariaDB on localhost (when used).
+    network_mode: host
     environment:
       BACKUP_DAYS: ${BACKUP_DAYS:-7}
       BACKUP_KEEP: ${BACKUP_KEEP:-4}
+      # Set: back up MariaDB with mariadb-dump instead of the SQLite file.
+      SERES_DATABASE_URL: ${SERES_DATABASE_URL:-}
     volumes:
       - ./data:/data
       - ./backups:/backups

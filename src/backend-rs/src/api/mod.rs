@@ -1,3 +1,4 @@
+pub(crate) mod admin;
 mod apns;
 mod auth;
 mod auth_extra;
@@ -5,11 +6,12 @@ mod avatars;
 mod calls;
 pub(crate) mod chats;
 pub(crate) mod devices;
+mod email_verify;
 mod links;
 mod password_reset;
 mod profile;
 pub(crate) mod push;
-pub(crate) mod reports;
+mod reports;
 mod social;
 
 use axum::{
@@ -27,6 +29,12 @@ use std::net::{IpAddr, SocketAddr};
 use url::Url;
 
 use crate::state::AppState;
+
+/// Routes of the separate admin container (`SERES_MODE=admin`). The chat
+/// server never serves these.
+pub fn admin_router() -> Router<AppState> {
+    admin::router()
+}
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -286,6 +294,16 @@ fn origin_allowed_with(
 }
 
 fn origin_allowed(headers: &HeaderMap, origin: &str) -> bool {
+    // The admin container also loads the chat server's .env (database, mail);
+    // its own requests come from the admin address, not the chat address.
+    if std::env::var("SERES_MODE").is_ok_and(|mode| mode.trim() == "admin") {
+        return origin_allowed_with(
+            headers,
+            origin,
+            std::env::var("ADMIN_PUBLIC_URL").ok().as_deref(),
+            None,
+        );
+    }
     origin_allowed_with(
         headers,
         origin,

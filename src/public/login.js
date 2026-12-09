@@ -46,6 +46,12 @@
             body.keys = await SeresCrypto.createKeyBundle(wrapKey);
         }
         const res = await postJson("/api/login", body);
+        if (!res.ok && res.data.code === "password_setup" && typeof res.data.setup_token === "string") {
+            // Account an administrator created: choose your own password first.
+            setup = { token: res.data.setup_token, nameomail, temp: password };
+            showSetup();
+            return;
+        }
         if (!res.ok) {
             throw new Error(res.status === 429
                 ? res.data.message
@@ -203,6 +209,8 @@
             setBusy(false, error instanceof Error ? error.message : t("common.unreachable"));
         }
     }
+    // Registration waiting for the e-mail code (kept only in this page's memory).
+    let pending = null;
     async function register() {
         if (busy)
             return;
@@ -213,11 +221,83 @@
             setWarning(t("login.invalidUsername"));
             return;
         }
+        if (!email) {
+            setWarning(t("login.missingFields"));
+            return;
+        }
         if (password.length < 8) {
             setWarning(t("login.passwordTooShort"));
             return;
         }
-        setBusy(true, t("login.creating"));
+        setBusy(true, t("verify.sending"));
+        try {
+            // First the e-mail address is confirmed with a code (if the server can send e-mail).
+            const res = await postJson("/api/register/email_code", {
+                email,
+                username,
+                lang: SeresI18n.getLanguage(),
+            });
+            if (!res.ok) {
+                setBusy(false, res.data.message || t("login.registerFailed"));
+                return;
+            }
+            if (res.data.required === false) {
+                await createAccount(username, email, password, null, setWarning);
+                return;
+            }
+            pending = { username, email, password };
+            setBusy(false, "");
+            showPanel("verify");
+            el("verify-hint").textContent = t("verify.hint", { email });
+            el("verify-warning").textContent = "";
+            const input = el("verify-code");
+            input.value = "";
+            input.focus();
+        }
+        catch (error) {
+            setBusy(false, error instanceof Error ? error.message : t("common.unreachable"));
+        }
+    }
+    async function submitEmailCode() {
+        if (busy || !pending)
+            return;
+        const warning = el("verify-warning");
+        const code = el("verify-code").value.replace(/[\s-]/g, "").toUpperCase();
+        if (!/^[A-Z0-9]{8,12}$/.test(code)) {
+            warning.textContent = t("verify.invalid");
+            return;
+        }
+        el("verify-submit").disabled = true;
+        const show = (message) => (warning.textContent = message);
+        const result = await createAccount(pending.username, pending.email, pending.password, code, show);
+        el("verify-submit").disabled = false;
+        if (result === "code")
+            show(t("verify.wrong"));
+    }
+    async function resendEmailCode() {
+        if (busy || !pending)
+            return;
+        const warning = el("verify-warning");
+        busy = true;
+        try {
+            const res = await postJson("/api/register/email_code", {
+                email: pending.email,
+                username: pending.username,
+                lang: SeresI18n.getLanguage(),
+            });
+            warning.textContent = res.ok ? t("verify.resent") : res.data.message || t("common.requestFailed");
+        }
+        catch {
+            warning.textContent = t("common.unreachable");
+        }
+        finally {
+            busy = false;
+        }
+    }
+    /** Creates the account; "code" means the e-mail code was wrong or missing. */
+    async function createAccount(username, email, password, emailCode, show) {
+        setBusy(true);
+        show(t("login.creating"));
         try {
             const kdfSalt = SeresCrypto.newSalt();
             const iterations = SeresCrypto.DEFAULT_ITERATIONS;
@@ -238,43 +318,138 @@
                 kdf_iterations: iterations,
                 keys,
                 recovery_codes: created ? created.stored : null,
+                email_code: emailCode,
             });
             if (!res.ok) {
-                setBusy(false, res.data.message || t("login.registerFailed"));
-                return;
+                setBusy(false);
+                if (res.data.email_code_invalid || res.data.email_code_required)
+                    return "code";
+                show(res.data.message || t("login.registerFailed"));
+                return "error";
             }
-            setWarning(t("login.created"));
+            pending = null;
+            show(t("login.created"));
             if (created && res.data.recovery_codes_saved) {
                 // Without codes they can still be created later in the settings.
                 await new Promise((resolve) => SeresCodes.show(created.codes, username, resolve));
             }
             await finishLogin(res.data.user, wrapKey);
+            return "ok";
         }
         catch (error) {
-            setBusy(false, error instanceof Error ? error.message : t("login.registerFailed"));
+            setBusy(false);
+            show(error instanceof Error ? error.message : t("login.registerFailed"));
+            return "error";
+        }
+    }
+    // ----------------------------------------- first sign-in (temporary password)
+    let setup = null;
+    function showSetup() {
+        busy = false;
+        el("login").disabled = false;
+        showPanel("setup");
+        el("setup-new").value = "";
+        el("setup-new2").value = "";
+        el("setup-warning").textContent = "";
+        el("setup-submit").disabled = false;
+        el("setup-new").focus();
+    }
+    /** Own password and the account's keys, made here in the browser. */
+    async function confirmSetup() {
+        if (!setup || busy)
+            return;
+        const current = setup;
+        const warning = el("setup-warning");
+        const password = el("setup-new").value;
+        if (password.length < 8) {
+            warning.textContent = t("login.passwordTooShort");
+            return;
+        }
+        if (password !== el("setup-new2").value) {
+            warning.textContent = t("recover.mismatch");
+            return;
+        }
+        if (password === current.temp) {
+            warning.textContent = t("setup.same");
+            return;
+        }
+        busy = true;
+        el("setup-submit").disabled = true;
+        warning.textContent = t("login.creating");
+        try {
+            const salt = SeresCrypto.newSalt();
+            const iterations = SeresCrypto.DEFAULT_ITERATIONS;
+            const { authHash, wrapKey } = await SeresCrypto.deriveAccountKeys(password, salt, iterations);
+            const keys = await SeresCrypto.createKeyBundle(wrapKey);
+            const res = await postJson("/api/login/setup", {
+                token: current.token,
+                auth_hash: authHash,
+                kdf_salt: salt,
+                kdf_iterations: iterations,
+                keys,
+            });
+            if (!res.ok) {
+                if (res.status === 401) {
+                    setup = null;
+                    showPanel("login");
+                    setWarning(t("setup.expired"));
+                    busy = false;
+                    return;
+                }
+                throw new Error(res.status === 429 ? res.data.message : res.data.message || t("common.requestFailed"));
+            }
+            setup = null;
+            const user = res.data.user;
+            // Backup codes right away, like after registering.
+            if (user && user.enc_private) {
+                try {
+                    const created = await SeresCrypto.createRecoveryCodes(user.enc_private, wrapKey, {
+                        pubEcdh: user.pub_ecdh,
+                        pubSign: user.pub_sign,
+                    });
+                    const saved = await postJson("/api/recovery/codes", { old_auth_hash: authHash, codes: created.stored });
+                    if (saved.ok)
+                        await new Promise((resolve) => SeresCodes.show(created.codes, user.username, resolve));
+                }
+                catch {
+                    /* codes can still be created later in the settings */
+                }
+            }
+            await finishLogin(user, wrapKey, {}, !!res.data.approval_required);
+        }
+        catch (error) {
+            warning.textContent = error instanceof Error ? error.message : t("common.unreachable");
+            busy = false;
+            el("setup-submit").disabled = false;
         }
     }
     // ------------------------------------------------------ forgot password
     function showPanel(panel) {
+        el("verify-panel").classList.toggle("modal-hidden", panel !== "verify");
         el("twofa-panel").classList.toggle("modal-hidden", panel !== "twofa");
         el("login-panel").classList.toggle("modal-hidden", panel !== "login");
         el("recover-panel").classList.toggle("modal-hidden", panel !== "recover");
         el("reset-panel").classList.toggle("modal-hidden", panel !== "reset");
         el("approval-panel").classList.toggle("modal-hidden", panel !== "approval");
         el("link-panel").classList.toggle("modal-hidden", panel !== "link");
+        el("setup-panel").classList.toggle("modal-hidden", panel !== "setup");
         if (panel !== "link")
             stopLinking();
-        el("landr").textContent = t(panel === "twofa"
-            ? "twofa.loginTitle"
-            : panel === "approval"
-                ? "approval.title"
-                : panel === "link"
-                    ? "link.title"
-                    : panel !== "login"
-                        ? "recover.title"
-                        : mode === "register"
-                            ? "login.registerTitle"
-                            : "login.title");
+        el("landr").textContent = t(panel === "verify"
+            ? "verify.title"
+            : panel === "twofa"
+                ? "twofa.loginTitle"
+                : panel === "approval"
+                    ? "approval.title"
+                    : panel === "link"
+                        ? "link.title"
+                        : panel === "setup"
+                            ? "setup.title"
+                            : panel !== "login"
+                                ? "recover.title"
+                                : mode === "register"
+                                    ? "login.registerTitle"
+                                    : "login.title");
         el("recover-warning").textContent = "";
         if (panel === "recover") {
             const typed = el("email").value.trim();
@@ -746,6 +921,12 @@
             event.preventDefault();
             showPanel("login");
         });
+        // Main device lost while linking: reset with a backup code instead, which
+        // makes this device the new main device.
+        el("link-lost").addEventListener("click", (event) => {
+            event.preventDefault();
+            showPanel("recover");
+        });
         el("link-copy").addEventListener("click", () => {
             navigator.clipboard
                 ?.writeText(el("link-url").value)
@@ -789,6 +970,20 @@
         });
         el("twofa-backup-submit").addEventListener("click", useBackupCode);
         el("reset-mail-submit").addEventListener("click", requestResetMail);
+        el("verify-submit").addEventListener("click", submitEmailCode);
+        el("verify-code").addEventListener("keydown", (event) => {
+            if (event.key === "Enter")
+                submitEmailCode();
+        });
+        el("verify-resend").addEventListener("click", (event) => {
+            event.preventDefault();
+            resendEmailCode();
+        });
+        el("verify-back").addEventListener("click", (event) => {
+            event.preventDefault();
+            pending = null;
+            showPanel("login");
+        });
         el("recover-new2").addEventListener("keydown", (event) => {
             if (event.key === "Enter")
                 recoverWithCode();
@@ -800,6 +995,16 @@
                 else
                     login();
             }
+        });
+        el("setup-submit").addEventListener("click", () => confirmSetup());
+        el("setup-new2").addEventListener("keydown", (event) => {
+            if (event.key === "Enter")
+                confirmSetup();
+        });
+        el("setup-back").addEventListener("click", (event) => {
+            event.preventDefault();
+            setup = null;
+            showPanel("login");
         });
         const params = new URLSearchParams(window.location.search);
         const reason = params.get("reason");

@@ -14,6 +14,7 @@
 
 use super::auth::{require_user, session_hash};
 use super::{ApiError, ApiResult, json_ok, str_field};
+use crate::database::Db as SqlitePool;
 use crate::state::AppState;
 use axum::{
     Json, Router,
@@ -31,7 +32,6 @@ use p256::{
     pkcs8::DecodePrivateKey,
 };
 use serde_json::{Value, json};
-use sqlx::{Row, SqlitePool};
 use std::{
     sync::{Mutex, OnceLock},
     time::Duration,
@@ -246,14 +246,14 @@ async fn store(
     session: &str,
     subscription: &Subscription,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-    sqlx::query("DELETE FROM apns_tokens WHERE session_hash=? AND kind=? AND token!=?")
+    let mut tx = pool.begin_write().await?;
+    crate::database::query("DELETE FROM apns_tokens WHERE session_hash=? AND kind=? AND token!=?")
         .bind(session)
         .bind(subscription.kind)
         .bind(&subscription.token)
         .execute(&mut *tx)
         .await?;
-    sqlx::query(
+    crate::database::query(
         "INSERT INTO apns_tokens(token,user_id,session_hash,kind,environment,topic,created_at) VALUES(?,?,?,?,?,?,?)
          ON CONFLICT(token) DO UPDATE SET user_id=excluded.user_id, session_hash=excluded.session_hash,
          kind=excluded.kind, environment=excluded.environment, topic=excluded.topic, created_at=excluded.created_at",
@@ -268,9 +268,9 @@ async fn store(
     .execute(&mut *tx)
     .await?;
     // Only the newest devices of an account keep their tokens.
-    sqlx::query(
+    crate::database::query(
         "DELETE FROM apns_tokens WHERE user_id=? AND token NOT IN
-         (SELECT token FROM apns_tokens WHERE user_id=? ORDER BY created_at DESC LIMIT ?)",
+         (SELECT token FROM (SELECT token FROM apns_tokens WHERE user_id=? ORDER BY created_at DESC LIMIT ?) AS newest)",
     )
     .bind(user_id)
     .bind(user_id)
@@ -288,7 +288,7 @@ async fn unsubscribe(
     let me = require_user(&state, &headers).await?;
     let user_id: String = me.try_get("id").unwrap_or_default();
     let token = str_field(&body, "token", 200)?.to_ascii_lowercase();
-    let _ = sqlx::query("DELETE FROM apns_tokens WHERE token=? AND user_id=?")
+    let _ = crate::database::query("DELETE FROM apns_tokens WHERE token=? AND user_id=?")
         .bind(token)
         .bind(&user_id)
         .execute(&state.db)
@@ -427,7 +427,7 @@ async fn targets(
         // Later than any last_seen: no device counts as open.
         "9999".into()
     };
-    let rows = sqlx::query(
+    let rows = crate::database::query(
         "SELECT a.token,a.session_hash,a.environment,a.topic FROM apns_tokens a
          JOIN user_sessions s ON s.token_hash=a.session_hash AND s.expires_at>? AND s.approved=1
          WHERE a.user_id=? AND a.kind=? AND a.session_hash!=? AND (s.last_seen IS NULL OR s.last_seen<?)",
@@ -514,11 +514,12 @@ async fn deliver_with<F>(
             };
             let status = response.status();
             if status.is_success() {
-                let _ = sqlx::query("UPDATE apns_tokens SET last_used_at=? WHERE token=?")
-                    .bind(super::auth::now_iso())
-                    .bind(&target.token)
-                    .execute(pool)
-                    .await;
+                let _ =
+                    crate::database::query("UPDATE apns_tokens SET last_used_at=? WHERE token=?")
+                        .bind(super::auth::now_iso())
+                        .bind(&target.token)
+                        .execute(pool)
+                        .await;
                 break;
             }
             let reason = response
@@ -535,7 +536,7 @@ async fn deliver_with<F>(
                 (410, _)
                 | (_, "BadDeviceToken" | "Unregistered")
                 | (400, "DeviceTokenNotForTopic") => {
-                    let _ = sqlx::query("DELETE FROM apns_tokens WHERE token=?")
+                    let _ = crate::database::query("DELETE FROM apns_tokens WHERE token=?")
                         .bind(&target.token)
                         .execute(pool)
                         .await;
@@ -584,7 +585,7 @@ fn message_payload(chat_id: &str, title: &str, body: &str, badge: Option<i64>) -
 
 /// Unread messages of all chats that aren't archived (like the chat list).
 async fn unread_count(pool: &SqlitePool, user_id: &str) -> Option<i64> {
-    sqlx::query_scalar(
+    crate::database::query_scalar(
         "SELECT COUNT(*) FROM chat_members c JOIN messages m ON m.chat_id=c.chat_id
          AND m.seq>MAX(c.joined_seq,c.cleared_seq,c.last_read_seq)
          WHERE c.user_id=? AND c.archived=0 AND m.deleted=0 AND m.silent=0 AND m.kind!='system'
@@ -688,19 +689,23 @@ pub async fn call_started(pool: &SqlitePool, ringing: &[String], call: &Call<'_>
 pub fn calls_stopped_ringing(pool: SqlitePool, actor: Option<(String, String)>) {
     tokio::spawn(async move {
         // Most calls ring no iOS device: then there is nothing to write.
-        let pending = sqlx::query_scalar::<_, i64>("SELECT 1 FROM apns_call_ends LIMIT 1")
+        let pending = crate::database::query_scalar::<i64>("SELECT 1 FROM apns_call_ends LIMIT 1")
             .fetch_optional(&pool)
             .await;
         if !matches!(pending, Ok(Some(_))) {
             return;
         }
-        let rows = sqlx::query(
+        // MariaDB has no rowid, but allows LIMIT in DELETE (SQLite usually doesn't).
+        let sql = if pool.is_mysql() {
+            "DELETE FROM apns_call_ends LIMIT 200 RETURNING call_id,user_id,created_at"
+        } else {
             "DELETE FROM apns_call_ends WHERE rowid IN (SELECT rowid FROM apns_call_ends LIMIT 200)
-             RETURNING call_id,user_id,created_at",
-        )
-        .fetch_all(&pool)
-        .await
-        .unwrap_or_default();
+             RETURNING call_id,user_id,created_at"
+        };
+        let rows = crate::database::query(sql)
+            .fetch_all(&pool)
+            .await
+            .unwrap_or_default();
         if rows.is_empty() || config().is_none() {
             return;
         }
@@ -720,7 +725,7 @@ pub fn calls_stopped_ringing(pool: SqlitePool, actor: Option<(String, String)>) 
                 .as_ref()
                 .filter(|(actor_id, _)| *actor_id == user_id)
                 .map(|(_, session)| session.as_str());
-            let voip_sessions: Vec<String> = sqlx::query_scalar(
+            let voip_sessions: Vec<String> = crate::database::query_scalar(
                 "SELECT session_hash FROM apns_tokens WHERE user_id=? AND kind='voip'",
             )
             .bind(&user_id)
@@ -911,14 +916,14 @@ mod tests {
     async fn a_call_that_stops_ringing_is_noted_for_ios_devices() {
         let (pool, dir) = database().await;
         for user in ["alice", "bob", "carol"] {
-            sqlx::query("INSERT INTO users(id,username) VALUES(?,?)")
+            crate::database::query("INSERT INTO users(id,username) VALUES(?,?)")
                 .bind(user)
                 .bind(user)
                 .execute(&pool)
                 .await
                 .unwrap();
         }
-        sqlx::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at) VALUES('session-b','bob','2999-01-01T00:00:00Z','now')")
+        crate::database::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at) VALUES('session-b','bob','2999-01-01T00:00:00Z','now')")
             .execute(&pool).await.unwrap();
         store(
             &pool,
@@ -929,20 +934,23 @@ mod tests {
         .await
         .unwrap();
         for user in ["bob", "carol"] {
-            sqlx::query("INSERT INTO call_participants(call_id,user_id,state,updated_at,seen_at) VALUES('call-1',?,'ringing','now','now')")
+            crate::database::query("INSERT INTO call_participants(call_id,user_id,state,updated_at,seen_at) VALUES('call-1',?,'ringing','now','now')")
                 .bind(user).execute(&pool).await.unwrap();
         }
         // Like set_state in calls.rs.
         for (user, state) in [("bob", "joined"), ("carol", "declined"), ("bob", "left")] {
-            sqlx::query("INSERT INTO call_participants(call_id,user_id,state,updated_at,seen_at) VALUES('call-1',?,?,'now','now') ON CONFLICT(call_id,user_id) DO UPDATE SET state=excluded.state")
+            crate::database::query("INSERT INTO call_participants(call_id,user_id,state,updated_at,seen_at) VALUES('call-1',?,?,'now','now') ON CONFLICT(call_id,user_id) DO UPDATE SET state=excluded.state")
                 .bind(user).bind(state).execute(&pool).await.unwrap();
         }
         // Only bob has an iOS device, and only his answer stopped a ringing.
         let noted: Vec<(String, String)> =
-            sqlx::query_as("SELECT call_id,user_id FROM apns_call_ends")
+            crate::database::query("SELECT call_id,user_id FROM apns_call_ends")
                 .fetch_all(&pool)
                 .await
-                .unwrap();
+                .unwrap()
+                .iter()
+                .map(|r| (r.get("call_id"), r.get("user_id")))
+                .collect();
         assert_eq!(noted, vec![("call-1".into(), "bob".into())]);
         pool.close().await;
         let _ = std::fs::remove_dir_all(dir);
@@ -952,23 +960,25 @@ mod tests {
     async fn tokens_move_between_devices_and_go_with_the_session() {
         let (pool, dir) = database().await;
         for (session, user) in [("session-a", "alice"), ("session-b", "bob")] {
-            sqlx::query("INSERT INTO users(id,username) VALUES(?,?)")
+            crate::database::query("INSERT INTO users(id,username) VALUES(?,?)")
                 .bind(user)
                 .bind(user)
                 .execute(&pool)
                 .await
                 .unwrap();
-            sqlx::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at) VALUES(?,?,'2999-01-01T00:00:00Z','now')")
+            crate::database::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at) VALUES(?,?,'2999-01-01T00:00:00Z','now')")
                 .bind(session).bind(user).execute(&pool).await.unwrap();
         }
         let owner = |token: String| {
             let pool = pool.clone();
             async move {
-                sqlx::query_scalar::<_, String>("SELECT user_id FROM apns_tokens WHERE token=?")
-                    .bind(token)
-                    .fetch_optional(&pool)
-                    .await
-                    .unwrap()
+                crate::database::query_scalar::<String>(
+                    "SELECT user_id FROM apns_tokens WHERE token=?",
+                )
+                .bind(token)
+                .fetch_optional(&pool)
+                .await
+                .unwrap()
             }
         };
         let first = "ab".repeat(32);
@@ -992,7 +1002,7 @@ mod tests {
         assert_eq!(owner(first.clone()).await, None);
         assert_eq!(owner(third.clone()).await.as_deref(), Some("bob"));
         // Logging out the device removes its tokens.
-        sqlx::query("DELETE FROM user_sessions WHERE token_hash='session-a'")
+        crate::database::query("DELETE FROM user_sessions WHERE token_hash='session-a'")
             .execute(&pool)
             .await
             .unwrap();
@@ -1005,11 +1015,11 @@ mod tests {
     #[tokio::test]
     async fn subscribing_without_apns_settings_says_so() {
         let (pool, dir) = database().await;
-        sqlx::query("INSERT INTO users(id,username) VALUES('alice','alice')")
+        crate::database::query("INSERT INTO users(id,username) VALUES('alice','alice')")
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at) VALUES(?,'alice','2999-01-01T00:00:00Z','now')")
+        crate::database::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at) VALUES(?,'alice','2999-01-01T00:00:00Z','now')")
             .bind(super::super::auth::hash_token("cookie")).execute(&pool).await.unwrap();
         let state = AppState::new(pool.clone());
         let mut headers = HeaderMap::new();
@@ -1109,11 +1119,11 @@ mod tests {
         };
 
         let (pool, dir) = database().await;
-        sqlx::query("INSERT INTO users(id,username) VALUES('alice','alice')")
+        crate::database::query("INSERT INTO users(id,username) VALUES('alice','alice')")
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES('s1','alice','2999-01-01T00:00:00Z','now',1)",
         )
         .execute(&pool)
@@ -1207,19 +1217,21 @@ mod tests {
         server.abort();
 
         for removed in [&tok_not_topic, &tok_disallowed] {
-            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM apns_tokens WHERE token=?")
-                .bind(removed)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
+            let count: i64 =
+                crate::database::query_scalar("SELECT COUNT(*) FROM apns_tokens WHERE token=?")
+                    .bind(removed)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
             assert_eq!(count, 0, "token {removed} should be deleted");
         }
         // 403 target should still exist and be retried at most once (<= 2 total requests).
-        let kept: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM apns_tokens WHERE token=?")
-            .bind(&tok_403)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let kept: i64 =
+            crate::database::query_scalar("SELECT COUNT(*) FROM apns_tokens WHERE token=?")
+                .bind(&tok_403)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert_eq!(kept, 1);
         let attempts = hits_403.load(Ordering::SeqCst);
         assert!(

@@ -6,6 +6,7 @@ package.json
 users.db
 __pycache__/
 .env
+admin.env
 users.db-wal
 users.db-shm
 .pytest_cache/

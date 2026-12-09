@@ -35,11 +35,11 @@ the app; an unreachable server does not lock it either.
 
 Releasing a new version:
 
-1. Raise `version` in `src-tauri/tauri.conf.json` (and `Cargo.toml`, `package.json`), merge.
-2. Push a tag `desktop-v<version>` (for example `desktop-v1.6.1`).
-3. CI builds the installer, creates the GitHub release and opens a PR that writes the new
-   version, download link and SHA-256 into `version.json`.
-4. Merge that PR and update the server (`git pull && docker compose build && docker compose up -d`).
+1. Raise `version` in `src-tauri/tauri.conf.json` (and `Cargo.toml`, `package.json`) and merge.
+2. On that push to main, CI sees that there is no release `desktop-v<version>` yet: it builds the
+   installer, creates the tag and the GitHub release, and opens a PR that writes the new version,
+   download link and SHA-256 into `version.json`. (A tag or a release made by hand works too.)
+3. Merge that PR and update the server (`git pull && docker compose build && docker compose up -d`).
    From then on every Windows app must update.
 
 ## Microsoft Store
@@ -48,17 +48,10 @@ The CI job "Microsoft-Store-Paket (MSIX)" builds the Store version (`--features 
 `SereS_<version>.0_x64.msix` as the `SereS-Store` artifact. Upload that file in Partner Center.
 The Store signs it, so no own certificate is needed.
 
-Before the first upload, copy the values from Partner Center → Product management → Product
-identity into repository variables (Settings → Secrets and variables → Actions → Variables):
-
-| Variable | Partner Center field | Example |
-| --- | --- | --- |
-| `MSSTORE_IDENTITY_NAME` | Package/Identity/Name | `12345SereS.SereS` |
-| `MSSTORE_PUBLISHER` | Package/Identity/Publisher | `CN=1A2B3C4D-…` |
-| `MSSTORE_PUBLISHER_NAME` | Package/Properties/PublisherDisplayName | `SereS` |
-
-Then run the workflow again ("Run workflow"). Without them the package uses placeholders and the
-Store rejects it.
+The product identity from Partner Center (Product management → Product identity) is in
+[`msix/store-identity.json`](msix/store-identity.json). If it changes (for example a new publisher
+display name), update that file, or set the repository variables `MSSTORE_IDENTITY_NAME`,
+`MSSTORE_PUBLISHER` or `MSSTORE_PUBLISHER_NAME`, which take precedence.
 
 Differences of the Store version:
 

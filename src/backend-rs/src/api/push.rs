@@ -9,6 +9,7 @@
 
 use super::auth::{require_user, session_hash};
 use super::{ApiResult, json_ok, str_field};
+use crate::database::Db as SqlitePool;
 use crate::state::AppState;
 use axum::{
     Json, Router,
@@ -19,7 +20,6 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
-use sqlx::{Row, SqlitePool};
 use std::{sync::OnceLock, time::Duration};
 use url::Url;
 use web_push::{
@@ -51,7 +51,7 @@ pub fn router() -> Router<AppState> {
 /// private key in practice; the rare invalid one is just drawn again.
 pub async fn ensure_vapid_key(pool: &SqlitePool) -> anyhow::Result<()> {
     let existing =
-        sqlx::query_scalar::<_, String>("SELECT value FROM meta WHERE key='vapid_private'")
+        crate::database::query_scalar::<String>("SELECT value FROM meta WHERE key='vapid_private'")
             .fetch_optional(pool)
             .await?;
     if existing.is_some() {
@@ -63,7 +63,7 @@ pub async fn ensure_vapid_key(pool: &SqlitePool) -> anyhow::Result<()> {
             break candidate;
         }
     };
-    sqlx::query("INSERT OR IGNORE INTO meta(key,value) VALUES('vapid_private',?)")
+    crate::database::query("INSERT OR IGNORE INTO meta(key,value) VALUES('vapid_private',?)")
         .bind(private)
         .execute(pool)
         .await?;
@@ -72,7 +72,7 @@ pub async fn ensure_vapid_key(pool: &SqlitePool) -> anyhow::Result<()> {
 
 async fn vapid(pool: &SqlitePool) -> Option<PartialVapidSignatureBuilder> {
     let private =
-        sqlx::query_scalar::<_, String>("SELECT value FROM meta WHERE key='vapid_private'")
+        crate::database::query_scalar::<String>("SELECT value FROM meta WHERE key='vapid_private'")
             .fetch_optional(pool)
             .await
             .ok()??;
@@ -144,12 +144,8 @@ async fn subscribe(
         ));
     }
     let db = || super::ApiError::new("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR);
-    let mut tx = state
-        .db
-        .begin_with("BEGIN IMMEDIATE")
-        .await
-        .map_err(|_| db())?;
-    sqlx::query(
+    let mut tx = state.db.begin_write().await.map_err(|_| db())?;
+    crate::database::query(
         "INSERT INTO push_subscriptions(endpoint,user_id,session_hash,p256dh,auth,created_at) VALUES(?,?,?,?,?,?)
          ON CONFLICT(endpoint) DO UPDATE SET user_id=excluded.user_id, session_hash=excluded.session_hash,
          p256dh=excluded.p256dh, auth=excluded.auth, created_at=excluded.created_at",
@@ -164,9 +160,9 @@ async fn subscribe(
     .await
     .map_err(|_| db())?;
     // Only the newest devices of an account keep their subscription.
-    sqlx::query(
+    crate::database::query(
         "DELETE FROM push_subscriptions WHERE user_id=? AND endpoint NOT IN
-         (SELECT endpoint FROM push_subscriptions WHERE user_id=? ORDER BY created_at DESC LIMIT ?)",
+         (SELECT endpoint FROM (SELECT endpoint FROM push_subscriptions WHERE user_id=? ORDER BY created_at DESC LIMIT ?) AS newest)",
     )
     .bind(&user_id)
     .bind(&user_id)
@@ -186,7 +182,7 @@ async fn unsubscribe(
     let me = require_user(&state, &headers).await?;
     let user_id: String = me.try_get("id").unwrap_or_default();
     let endpoint = str_field(&body, "endpoint", 1000)?;
-    let _ = sqlx::query("DELETE FROM push_subscriptions WHERE endpoint=? AND user_id=?")
+    let _ = crate::database::query("DELETE FROM push_subscriptions WHERE endpoint=? AND user_id=?")
         .bind(endpoint)
         .bind(&user_id)
         .execute(&state.db)
@@ -224,7 +220,7 @@ struct Delivery {
 async fn eligible_subscriptions(
     pool: &SqlitePool,
     user_ids: &[String],
-) -> Result<Vec<sqlx::sqlite::SqliteRow>, sqlx::Error> {
+) -> Result<Vec<crate::database::Row>, sqlx::Error> {
     let placeholders = vec!["?"; user_ids.len()].join(",");
     let sql = format!(
         "SELECT p.endpoint,p.p256dh,p.auth FROM push_subscriptions p
@@ -235,7 +231,7 @@ async fn eligible_subscriptions(
     let open_since = (chrono::Utc::now() - chrono::Duration::seconds(OPEN_SECONDS))
         .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string();
-    let mut query = sqlx::query(&sql)
+    let mut query = crate::database::query(&sql)
         .bind(super::auth::now_iso())
         .bind(open_since);
     for id in user_ids {
@@ -262,7 +258,7 @@ async fn send(pool: &SqlitePool, user_ids: &[String], payload: &Value, delivery:
 async fn deliver(
     pool: &SqlitePool,
     key: &PartialVapidSignatureBuilder,
-    rows: Vec<sqlx::sqlite::SqliteRow>,
+    rows: Vec<crate::database::Row>,
     payload: &Value,
     delivery: &Delivery,
 ) {
@@ -311,7 +307,7 @@ async fn deliver(
         match request.send().await {
             // Gone: the browser removed the subscription.
             Ok(response) if matches!(response.status().as_u16(), 404 | 410) => {
-                let _ = sqlx::query("DELETE FROM push_subscriptions WHERE endpoint=?")
+                let _ = crate::database::query("DELETE FROM push_subscriptions WHERE endpoint=?")
                     .bind(&endpoint)
                     .execute(pool)
                     .await;
@@ -326,7 +322,7 @@ async fn deliver(
 }
 
 async fn display_name(pool: &SqlitePool, user_id: &str) -> String {
-    sqlx::query("SELECT username,display_name FROM users WHERE id=?")
+    crate::database::query("SELECT username,display_name FROM users WHERE id=?")
         .bind(user_id)
         .fetch_optional(pool)
         .await
@@ -344,7 +340,7 @@ async fn display_name(pool: &SqlitePool, user_id: &str) -> String {
 
 /// Name of a group (None for a direct chat).
 async fn group_name(pool: &SqlitePool, chat_id: &str) -> Option<String> {
-    sqlx::query("SELECT type,name FROM chats WHERE id=?")
+    crate::database::query("SELECT type,name FROM chats WHERE id=?")
         .bind(chat_id)
         .fetch_optional(pool)
         .await
@@ -355,7 +351,7 @@ async fn group_name(pool: &SqlitePool, chat_id: &str) -> Option<String> {
 }
 
 async fn is_group(pool: &SqlitePool, chat_id: &str) -> bool {
-    sqlx::query_scalar::<_, String>("SELECT type FROM chats WHERE id=?")
+    crate::database::query_scalar::<String>("SELECT type FROM chats WHERE id=?")
         .bind(chat_id)
         .fetch_optional(pool)
         .await
@@ -367,7 +363,7 @@ async fn is_group(pool: &SqlitePool, chat_id: &str) -> bool {
 /// After a new message: everyone else in the chat who hasn't muted the sender.
 pub fn message_sent(pool: SqlitePool, chat_id: String, sender_id: String) {
     tokio::spawn(async move {
-        let recipients: Vec<String> = sqlx::query_scalar(
+        let recipients: Vec<String> = crate::database::query_scalar(
             "SELECT m.user_id FROM chat_members m WHERE m.chat_id=? AND m.user_id!=?
              AND NOT EXISTS (SELECT 1 FROM muted_users u WHERE u.user_id=m.user_id AND u.muted_id=?)",
         )
@@ -403,16 +399,17 @@ pub fn message_sent(pool: SqlitePool, chat_id: String, sender_id: String) {
 /// After a call started: everyone whose phone should ring.
 pub fn call_started(pool: SqlitePool, call_id: String) {
     tokio::spawn(async move {
-        let Ok(Some(call)) = sqlx::query("SELECT chat_id,started_by FROM calls WHERE id=?")
-            .bind(&call_id)
-            .fetch_optional(&pool)
-            .await
+        let Ok(Some(call)) =
+            crate::database::query("SELECT chat_id,started_by FROM calls WHERE id=?")
+                .bind(&call_id)
+                .fetch_optional(&pool)
+                .await
         else {
             return;
         };
         let chat_id: String = call.try_get("chat_id").unwrap_or_default();
         let caller: String = call.try_get("started_by").unwrap_or_default();
-        let ringing: Vec<String> = sqlx::query_scalar(
+        let ringing: Vec<String> = crate::database::query_scalar(
             "SELECT user_id FROM call_participants WHERE call_id=? AND state='ringing'",
         )
         .bind(&call_id)
@@ -477,11 +474,11 @@ mod tests {
     async fn send_skips_unapproved_sessions() {
         let dir = std::env::temp_dir().join(format!("seres-push-{}", uuid::Uuid::new_v4()));
         let pool = crate::db::connect(&dir.join("users.db")).await.unwrap();
-        sqlx::query("INSERT INTO users(id,username) VALUES('u1','alice')")
+        crate::database::query("INSERT INTO users(id,username) VALUES('u1','alice')")
             .execute(&pool)
             .await
             .unwrap();
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES
              ('s-ok','u1','2999-01-01T00:00:00Z','now',1),
              ('s-wait','u1','2999-01-01T00:00:00Z','now',0)",
@@ -489,7 +486,7 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO push_subscriptions(endpoint,user_id,session_hash,p256dh,auth,created_at) VALUES
              ('https://fcm.googleapis.com/ok','u1','s-ok','k','a','now'),
              ('https://fcm.googleapis.com/wait','u1','s-wait','k','a','now')",
@@ -513,13 +510,13 @@ mod tests {
     async fn subscribe_refreshes_created_at_on_conflict_so_active_device_is_not_pruned() {
         let dir = std::env::temp_dir().join(format!("seres-push-upsert-{}", uuid::Uuid::new_v4()));
         let pool = crate::db::connect(&dir.join("users.db")).await.unwrap();
-        sqlx::query("INSERT INTO users(id,username) VALUES('u1','alice')")
+        crate::database::query("INSERT INTO users(id,username) VALUES('u1','alice')")
             .execute(&pool)
             .await
             .unwrap();
         let token = "tok-u1";
         let sess_hash = super::super::auth::hash_token(token);
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,'u1','2999-01-01T00:00:00Z','now',1)",
         )
         .bind(&sess_hash)
@@ -528,7 +525,7 @@ mod tests {
         .unwrap();
 
         let ep0 = "https://fcm.googleapis.com/fcm/send/ep0";
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO push_subscriptions(endpoint,user_id,session_hash,p256dh,auth,created_at) VALUES(?,'u1',?,'k','a','2020-01-01T00:00:00Z')",
         )
         .bind(ep0)
@@ -537,7 +534,7 @@ mod tests {
         .await
         .unwrap();
         for i in 1..=10 {
-            sqlx::query(
+            crate::database::query(
                 "INSERT INTO push_subscriptions(endpoint,user_id,session_hash,p256dh,auth,created_at) VALUES(?,'u1',?,'k','a','2025-01-01T00:00:00Z')",
             )
             .bind(format!("https://fcm.googleapis.com/fcm/send/ep{i}"))
@@ -565,12 +562,13 @@ mod tests {
         .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        let created_at: Option<String> =
-            sqlx::query_scalar("SELECT created_at FROM push_subscriptions WHERE endpoint=?")
-                .bind(ep0)
-                .fetch_optional(&pool)
-                .await
-                .unwrap();
+        let created_at: Option<String> = crate::database::query_scalar(
+            "SELECT created_at FROM push_subscriptions WHERE endpoint=?",
+        )
+        .bind(ep0)
+        .fetch_optional(&pool)
+        .await
+        .unwrap();
         assert!(
             created_at
                 .as_deref()
@@ -648,7 +646,7 @@ pub fn login_waiting(
             let open_since = (chrono::Utc::now() - chrono::Duration::seconds(OPEN_SECONDS))
                 .format("%Y-%m-%dT%H:%M:%SZ")
                 .to_string();
-            let rows = sqlx::query(
+            let rows = crate::database::query(
                 "SELECT p.endpoint,p.p256dh,p.auth FROM push_subscriptions p
                  JOIN user_sessions s ON s.token_hash=p.session_hash AND s.expires_at>?
                  WHERE p.session_hash=? AND (s.last_seen IS NULL OR s.last_seen<?)",

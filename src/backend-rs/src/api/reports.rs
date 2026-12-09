@@ -6,10 +6,9 @@
 //! that the text is real, only that the reporter is in the chat and the
 //! message was written by the reported user).
 //!
-//! Admins are the usernames listed in `SERES_ADMINS` (comma separated). They
-//! see the reports in the web app. With `REPORT_WEBHOOK_URL` set (for example
-//! a Discord webhook), each new report sends a short note there, without the
-//! reported text.
+//! Reports are handled in the admin panel (api/admin.rs). With
+//! `REPORT_WEBHOOK_URL` set (for example a Discord webhook), each new report
+//! sends a short note there, without the reported text.
 
 use super::{error, json_ok};
 use crate::{
@@ -18,40 +17,20 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::State,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::post,
 };
 use serde_json::{Value, json};
-use sqlx::{Row, SqlitePool};
-use std::{collections::HashMap, time::Duration};
+use std::time::Duration;
 
 pub const REASONS: &[&str] = &["spam", "harassment", "illegal", "impersonation", "other"];
 const MAX_DETAILS: usize = 1000;
 const MAX_MESSAGE_TEXT: usize = 4000;
-/// Handled reports are deleted after this many days.
-const KEEP_HANDLED_DAYS: i64 = 90;
 
 pub fn router() -> Router<AppState> {
-    Router::new()
-        .route("/api/reports", post(create_report))
-        .route("/api/admin/reports", get(list_reports))
-        .route("/api/admin/reports/{id}", post(update_report))
-}
-
-/// True when the username is listed in `SERES_ADMINS`.
-pub(crate) fn is_admin(username: &str) -> bool {
-    is_admin_with(username, std::env::var("SERES_ADMINS").ok().as_deref())
-}
-
-fn is_admin_with(username: &str, admins: Option<&str>) -> bool {
-    !username.is_empty()
-        && admins.is_some_and(|list| {
-            list.split(',')
-                .map(str::trim)
-                .any(|name| !name.is_empty() && name.eq_ignore_ascii_case(username))
-        })
+    Router::new().route("/api/reports", post(create_report))
 }
 
 fn db_error() -> Response {
@@ -110,16 +89,17 @@ async fn create_report(
             StatusCode::TOO_MANY_REQUESTS,
         );
     }
-    let reported =
-        match sqlx::query("SELECT id,username FROM users WHERE username=? COLLATE NOCASE")
-            .bind(username)
-            .fetch_optional(&state.db)
-            .await
-        {
-            Ok(Some(row)) => row,
-            Ok(None) => return error("User not found", StatusCode::NOT_FOUND),
-            Err(_) => return db_error(),
-        };
+    let reported = match crate::database::query(
+        "SELECT id,username FROM users WHERE username=? COLLATE NOCASE",
+    )
+    .bind(username)
+    .fetch_optional(&state.db)
+    .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return error("User not found", StatusCode::NOT_FOUND),
+        Err(_) => return db_error(),
+    };
     let reported_id: String = reported.try_get("id").unwrap_or_default();
     let reported_name: String = reported.try_get("username").unwrap_or_default();
     if reported_id == me_id {
@@ -142,7 +122,7 @@ async fn create_report(
             Ok(v) => v,
             Err(e) => return e,
         };
-        let row = match sqlx::query(
+        let row = match crate::database::query(
             "SELECT m.created_at FROM messages m
              JOIN chat_members cm ON cm.chat_id=m.chat_id AND cm.user_id=?
              WHERE m.id=? AND m.chat_id=? AND m.sender_id=?",
@@ -172,7 +152,7 @@ async fn create_report(
         Some((c, m, t, s)) => (Some(c), Some(m), t.as_ref(), Some(s)),
         None => (None, None, None, None),
     };
-    if sqlx::query(
+    if crate::database::query(
         "INSERT INTO reports(id,reporter_id,reported_id,reason,details,chat_id,message_id,message_text,message_sent_at,status,created_at)
          VALUES(?,?,?,?,?,?,?,?,?,'open',?)",
     )
@@ -192,28 +172,17 @@ async fn create_report(
     {
         return db_error();
     }
-    let _ = delete_old_reports(&state.db).await;
-
     if let Some(url) = webhook_url() {
-        let open = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM reports WHERE status='open'")
-            .fetch_one(&state.db)
-            .await
-            .unwrap_or(0);
+        let open = crate::database::query_scalar::<i64>(
+            "SELECT COUNT(*) FROM reports WHERE status='open'",
+        )
+        .fetch_one(&state.db)
+        .await
+        .unwrap_or(0);
         let note = webhook_text(reason, &reported_name, message.is_some(), open);
         tokio::spawn(send_webhook(url, note));
     }
     json_ok(json!({"id": id}))
-}
-
-async fn delete_old_reports(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    let cutoff = (chrono::Utc::now() - chrono::Duration::days(KEEP_HANDLED_DAYS))
-        .format("%Y-%m-%dT%H:%M:%SZ")
-        .to_string();
-    sqlx::query("DELETE FROM reports WHERE status='done' AND handled_at < ?")
-        .bind(cutoff)
-        .execute(pool)
-        .await?;
-    Ok(())
 }
 
 fn webhook_url() -> Option<String> {
@@ -226,7 +195,7 @@ fn webhook_url() -> Option<String> {
 /// Short note for the moderators: no reported text and no reporter name.
 fn webhook_text(reason: &str, reported: &str, with_message: bool, open: i64) -> String {
     format!(
-        "New SereS report: @{reported} – reason: {reason}{}. Open reports: {open}. Review them in SereS under Settings → Reports.",
+        "New SereS report: @{reported} – reason: {reason}{}. Open reports: {open}. Review them in the admin panel.",
         if with_message { ", with message" } else { "" }
     )
 }
@@ -256,134 +225,10 @@ async fn send_webhook(url: String, content: String) {
     }
 }
 
-async fn require_admin(state: &AppState, headers: &HeaderMap) -> Result<String, Response> {
-    let me = require_user(state, headers)
-        .await
-        .map_err(IntoResponse::into_response)?;
-    let username: String = me.try_get("username").unwrap_or_default();
-    if !is_admin(&username) {
-        return Err(error("Not allowed", StatusCode::FORBIDDEN));
-    }
-    Ok(me.try_get("id").unwrap_or_default())
-}
-
-async fn list_reports(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(query): Query<HashMap<String, String>>,
-) -> Response {
-    if let Err(response) = require_admin(&state, &headers).await {
-        return response;
-    }
-    let status = match query.get("status").map(String::as_str) {
-        None | Some("open") => "open",
-        Some("done") => "done",
-        Some(_) => return error("Invalid status", StatusCode::BAD_REQUEST),
-    };
-    let _ = delete_old_reports(&state.db).await;
-    let rows = match sqlx::query(
-        "SELECT r.*, a.username AS reporter_name, b.username AS reported_name,
-                b.display_name AS reported_display, h.username AS handler_name,
-                (SELECT COUNT(*) FROM reports x WHERE x.reported_id=r.reported_id) AS reported_count
-         FROM reports r
-         LEFT JOIN users a ON a.id=r.reporter_id
-         LEFT JOIN users b ON b.id=r.reported_id
-         LEFT JOIN users h ON h.id=r.handled_by
-         WHERE r.status=?
-         ORDER BY r.created_at DESC LIMIT 200",
-    )
-    .bind(status)
-    .fetch_all(&state.db)
-    .await
-    {
-        Ok(v) => v,
-        Err(_) => return db_error(),
-    };
-    let text = |row: &sqlx::sqlite::SqliteRow, name: &str| {
-        row.try_get::<Option<String>, _>(name).ok().flatten()
-    };
-    let reports: Vec<Value> = rows
-        .iter()
-        .map(|row| {
-            let message = text(row, "message_id").map(|message_id| {
-                json!({
-                    "chat_id": text(row, "chat_id"),
-                    "message_id": message_id,
-                    "text": text(row, "message_text"),
-                    "sent_at": text(row, "message_sent_at"),
-                })
-            });
-            json!({
-                "id": text(row, "id"),
-                "reason": text(row, "reason"),
-                "details": text(row, "details"),
-                "status": text(row, "status"),
-                "created_at": text(row, "created_at"),
-                "reporter": {"id": text(row, "reporter_id"), "username": text(row, "reporter_name")},
-                "reported": {
-                    "id": text(row, "reported_id"),
-                    "username": text(row, "reported_name"),
-                    "display_name": text(row, "reported_display"),
-                    "reports": row.try_get::<i64, _>("reported_count").unwrap_or(0),
-                },
-                "message": message,
-                "note": text(row, "note"),
-                "handled_by": text(row, "handler_name"),
-                "handled_at": text(row, "handled_at"),
-            })
-        })
-        .collect();
-    let open = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM reports WHERE status='open'")
-        .fetch_one(&state.db)
-        .await
-        .unwrap_or(0);
-    json_ok(json!({"reports": reports, "open": open}))
-}
-
-async fn update_report(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(body): Json<Value>,
-) -> Response {
-    let admin_id = match require_admin(&state, &headers).await {
-        Ok(v) => v,
-        Err(response) => return response,
-    };
-    let status = match body.get("status").and_then(Value::as_str) {
-        Some("open") => "open",
-        Some("done") => "done",
-        _ => return error("Invalid status", StatusCode::BAD_REQUEST),
-    };
-    let note = match optional_text(&body, "note", MAX_DETAILS) {
-        Ok(v) => v,
-        Err(e) => return e,
-    };
-    let (handled_by, handled_at) = if status == "done" {
-        (Some(admin_id), Some(now_iso()))
-    } else {
-        (None, None)
-    };
-    match sqlx::query(
-        "UPDATE reports SET status=?, handled_by=?, handled_at=?, note=COALESCE(?, note) WHERE id=?",
-    )
-    .bind(status)
-    .bind(handled_by)
-    .bind(handled_at)
-    .bind(note)
-    .bind(&id)
-    .execute(&state.db)
-    .await
-    {
-        Ok(done) if done.rows_affected() == 0 => error("Report not found", StatusCode::NOT_FOUND),
-        Ok(_) => json_ok(json!({})),
-        Err(_) => db_error(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::database::Db as SqlitePool;
     use axum::{
         body::to_bytes,
         http::{HeaderValue, header},
@@ -406,7 +251,7 @@ mod tests {
     async fn auth_headers(pool: &SqlitePool, user_id: &str) -> HeaderMap {
         let token = format!("tok-{user_id}");
         let hash = crate::api::auth::hash_token(&token);
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,?,'2999-01-01T00:00:00Z','now',1)",
         )
         .bind(hash)
@@ -430,38 +275,32 @@ mod tests {
 
     async fn setup(state: &AppState) {
         for id in ["alice", "bob", "carol"] {
-            sqlx::query("INSERT INTO users(id,username) VALUES(?,?)")
+            crate::database::query("INSERT INTO users(id,username) VALUES(?,?)")
                 .bind(id)
                 .bind(id)
                 .execute(&state.db)
                 .await
                 .unwrap();
         }
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO chats(id,type,created_at,last_activity) VALUES('c1','dm','now','now')",
         )
         .execute(&state.db)
         .await
         .unwrap();
         for id in ["alice", "bob"] {
-            sqlx::query("INSERT INTO chat_members(chat_id,user_id,joined_at) VALUES('c1',?,'now')")
-                .bind(id)
-                .execute(&state.db)
-                .await
-                .unwrap();
-        }
-        sqlx::query("INSERT INTO messages(id,chat_id,sender_id,kind,payload,created_at) VALUES('m1','c1','bob','e2e','x','2026-01-01T00:00:00Z')")
+            crate::database::query(
+                "INSERT INTO chat_members(chat_id,user_id,joined_at) VALUES('c1',?,'now')",
+            )
+            .bind(id)
             .execute(&state.db)
             .await
             .unwrap();
-    }
-
-    #[test]
-    fn admins_come_from_the_setting() {
-        assert!(is_admin_with("Noel", Some("max, noel")));
-        assert!(!is_admin_with("noe", Some("noel")));
-        assert!(!is_admin_with("noel", None));
-        assert!(!is_admin_with("", Some(",")));
+        }
+        crate::database::query("INSERT INTO messages(id,chat_id,sender_id,kind,payload,created_at) VALUES('m1','c1','bob','e2e','x','2026-01-01T00:00:00Z')")
+            .execute(&state.db)
+            .await
+            .unwrap();
     }
 
     #[test]
@@ -516,7 +355,7 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK);
 
-        let rows = sqlx::query("SELECT reporter_id,message_text,message_sent_at,details FROM reports ORDER BY reporter_id")
+        let rows = crate::database::query("SELECT reporter_id,message_text,message_sent_at,details FROM reports ORDER BY reporter_id")
             .fetch_all(&state.db)
             .await
             .unwrap();
@@ -536,56 +375,5 @@ mod tests {
             Some("ads")
         );
         assert_eq!(rows[1].get::<Option<String>, _>("message_text"), None);
-    }
-
-    #[tokio::test]
-    async fn only_admins_list_and_handle_reports() {
-        let (_fix, state) = Fixture::new().await;
-        setup(&state).await;
-        let alice = auth_headers(&state.db, "alice").await;
-        let res = create_report(
-            State(state.clone()),
-            alice.clone(),
-            Json(json!({"username":"bob","reason":"spam"})),
-        )
-        .await;
-        assert_eq!(res.status(), StatusCode::OK);
-
-        // SERES_ADMINS is not set in tests: nobody is admin.
-        let res = list_reports(State(state.clone()), alice.clone(), Query(HashMap::new())).await;
-        assert_eq!(res.status(), StatusCode::FORBIDDEN);
-        let res = update_report(
-            State(state.clone()),
-            alice,
-            Path("x".into()),
-            Json(json!({"status":"done"})),
-        )
-        .await;
-        assert_eq!(res.status(), StatusCode::FORBIDDEN);
-    }
-
-    #[tokio::test]
-    async fn handled_reports_are_deleted_after_90_days() {
-        let (_fix, state) = Fixture::new().await;
-        setup(&state).await;
-        for (id, status, handled) in [
-            ("old", "done", "2020-01-01T00:00:00Z"),
-            ("new", "done", "2999-01-01T00:00:00Z"),
-            ("open", "open", "2020-01-01T00:00:00Z"),
-        ] {
-            sqlx::query("INSERT INTO reports(id,reporter_id,reported_id,reason,status,created_at,handled_at) VALUES(?,'alice','bob','spam',?,'now',?)")
-                .bind(id)
-                .bind(status)
-                .bind(handled)
-                .execute(&state.db)
-                .await
-                .unwrap();
-        }
-        delete_old_reports(&state.db).await.unwrap();
-        let left: Vec<String> = sqlx::query_scalar("SELECT id FROM reports ORDER BY id")
-            .fetch_all(&state.db)
-            .await
-            .unwrap();
-        assert_eq!(left, ["new", "open"]);
     }
 }

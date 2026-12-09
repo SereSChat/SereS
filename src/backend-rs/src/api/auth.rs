@@ -1,4 +1,5 @@
 use super::{ApiError, ApiResult, b64_field, error, json_ok, json_response, str_field};
+use crate::database::Row as SqliteRow;
 use crate::state::AppState;
 use argon2::{
     Algorithm, Argon2, Params, Version,
@@ -14,7 +15,6 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sqlx::{Row, sqlite::SqliteRow};
 use std::{
     net::SocketAddr,
     sync::{
@@ -36,12 +36,14 @@ pub fn router() -> Router<AppState> {
         .route("/api/prelogin", post(prelogin))
         .route("/api/register", post(register))
         .route("/api/login", post(login))
+        .route("/api/login/setup", post(login_setup))
         .route("/api/logout", post(logout))
         .route("/api/cookie_consent", post(cookie_consent))
         .route("/api/auth_cookie", get(auth_cookie).post(auth_cookie))
         .route("/api/me", get(me))
         .route("/api/change_password", post(change_password))
         .merge(super::password_reset::router())
+        .merge(super::email_verify::router())
 }
 
 fn api_bad_request(message: impl Into<String>) -> Response {
@@ -51,8 +53,8 @@ fn api_bad_request(message: impl Into<String>) -> Response {
 pub(crate) async fn current_user(state: &AppState, headers: &HeaderMap) -> Option<SqliteRow> {
     let token = cookie_value(headers, SESSION_COOKIE)?;
     let token_hash = hash_token(&token);
-    let row = sqlx::query(
-        "SELECT u.*, s.last_seen AS session_seen FROM user_sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>? AND s.approved=1",
+    let row = crate::database::query(
+        "SELECT u.*, s.last_seen AS session_seen FROM user_sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>? AND s.approved=1 AND u.banned_at IS NULL",
     )
     .bind(&token_hash)
     .bind(now_iso())
@@ -71,7 +73,7 @@ pub(crate) async fn current_user(state: &AppState, headers: &HeaderMap) -> Optio
             .get(header::USER_AGENT)
             .and_then(|v| v.to_str().ok())
             .map(|v| v.chars().take(300).collect::<String>());
-        let _ = sqlx::query(
+        let _ = crate::database::query(
             "UPDATE user_sessions SET last_seen=?, user_agent=COALESCE(NULLIF(user_agent,''),?) WHERE token_hash=?",
         )
             .bind(now_iso())
@@ -87,7 +89,7 @@ pub(crate) async fn current_user(state: &AppState, headers: &HeaderMap) -> Optio
         .as_deref()
         .is_none_or(|old| seconds_between(old, &now) >= 20.0)
     {
-        let _ = sqlx::query("UPDATE users SET last_seen=? WHERE id=?")
+        let _ = crate::database::query("UPDATE users SET last_seen=? WHERE id=?")
             .bind(now)
             .bind(user_id)
             .execute(&state.db)
@@ -107,7 +109,7 @@ pub(crate) fn session_hash(headers: &HeaderMap) -> Option<String> {
     cookie_value(headers, SESSION_COOKIE).map(|token| hash_token(&token))
 }
 
-fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
+pub(crate) fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     headers.get_all(header::COOKIE).iter().find_map(|header| {
         header.to_str().ok()?.split(';').find_map(|part| {
             let (key, value) = part.trim().split_once('=')?;
@@ -291,7 +293,7 @@ pub(crate) fn verify_password(stored: Option<&str>, candidate: &str) -> bool {
     stored.is_some() && valid
 }
 
-fn username_valid(value: &str) -> bool {
+pub(crate) fn username_valid(value: &str) -> bool {
     (3..=20).contains(&value.len())
         && value
             .bytes()
@@ -314,7 +316,7 @@ pub(crate) fn parse_email_address(value: &str) -> Option<lettre::Address> {
     value.parse::<lettre::Address>().ok()
 }
 
-fn email_valid(value: &str) -> bool {
+pub(crate) fn email_valid(value: &str) -> bool {
     parse_email_address(value).is_some()
 }
 
@@ -353,11 +355,6 @@ fn own_user(row: &SqliteRow) -> Value {
             .map(Value::String)
             .unwrap_or(Value::Null),
     );
-    // Admins see the reports of users and messages (SERES_ADMINS).
-    let username: String = row.try_get("username").unwrap_or_default();
-    if crate::api::reports::is_admin(&username) {
-        user.insert("is_admin".into(), Value::Bool(true));
-    }
     user.insert(
         "show_last_seen".into(),
         Value::Bool(row.try_get::<i64, _>("show_last_seen").unwrap_or(1) != 0),
@@ -425,7 +422,7 @@ fn consent_cookie(response: &mut Response, accepted: bool, headers: &HeaderMap) 
 
 pub(crate) async fn fake_salt(state: &AppState, identifier: &str) -> ApiResult<String> {
     let secret =
-        sqlx::query_scalar::<_, String>("SELECT value FROM meta WHERE key='server_secret'")
+        crate::database::query_scalar::<String>("SELECT value FROM meta WHERE key='server_secret'")
             .fetch_one(&state.db)
             .await
             .map_err(|_| {
@@ -458,7 +455,7 @@ async fn prelogin(
             StatusCode::TOO_MANY_REQUESTS,
         );
     }
-    let user = sqlx::query(
+    let user = crate::database::query(
         "SELECT * FROM users WHERE username=? COLLATE NOCASE OR email=? COLLATE NOCASE LIMIT 1",
     )
     .bind(name)
@@ -482,7 +479,7 @@ async fn prelogin(
     let user_id: String = user.try_get("id").unwrap_or_default();
     if legacy && existing.is_none() {
         let salt = STANDARD.encode(rand::random::<[u8; 16]>());
-        let _ = sqlx::query("UPDATE users SET kdf_salt=?,kdf_iterations=? WHERE id=?")
+        let _ = crate::database::query("UPDATE users SET kdf_salt=?,kdf_iterations=? WHERE id=?")
             .bind(&salt)
             .bind(DEFAULT_KDF_ITERATIONS)
             .bind(&user_id)
@@ -539,7 +536,7 @@ async fn register(
     if !email_valid(email) {
         return api_bad_request("Email is invalid");
     }
-    let duplicate = sqlx::query(
+    let duplicate = crate::database::query(
         "SELECT 1 FROM users WHERE username=? COLLATE NOCASE OR email=? COLLATE NOCASE",
     )
     .bind(username)
@@ -550,6 +547,20 @@ async fn register(
         Ok(Some(_)) => return api_bad_request("Username already taken or email already in use"),
         Ok(None) => {}
         Err(_) => return error("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR),
+    }
+    // The e-mail address must be confirmed with the mailed code (when the
+    // server can send e-mail). Checked before the slow password hashing.
+    let email_verified = super::email_verify::verification_required();
+    if email_verified {
+        let check = super::email_verify::check_code(
+            &state,
+            email,
+            body.get("email_code").and_then(Value::as_str),
+        )
+        .await;
+        if let Some(response) = super::email_verify::code_response(check) {
+            return response;
+        }
     }
     // Backup codes may come with the registration, so the account, its codes and
     // the first session are created in one round trip.
@@ -574,12 +585,12 @@ async fn register(
     let hashed = hashes.next().unwrap_or_default();
     let user_id = Uuid::new_v4().to_string();
     let created = now_iso();
-    let mut tx = match state.db.begin_with("BEGIN IMMEDIATE").await {
+    let mut tx = match state.db.begin_write().await {
         Ok(v) => v,
         Err(_) => return error("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR),
     };
-    let result=sqlx::query("INSERT INTO users(id,email,username,passwd,auth_version,kdf_salt,kdf_iterations,pub_ecdh,pub_sign,enc_private,created_at) VALUES(?,?,?,?,1,?,?,?,?,?,?)")
-        .bind(&user_id).bind(email).bind(username).bind(hashed).bind(kdf_salt).bind(kdf_iterations).bind(pub_ecdh).bind(pub_sign).bind(enc_private).bind(&created).execute(&mut *tx).await;
+    let result=crate::database::query("INSERT INTO users(id,email,username,passwd,auth_version,kdf_salt,kdf_iterations,pub_ecdh,pub_sign,enc_private,created_at,email_verified_at) VALUES(?,?,?,?,1,?,?,?,?,?,?,?)")
+        .bind(&user_id).bind(email).bind(username).bind(hashed).bind(kdf_salt).bind(kdf_iterations).bind(pub_ecdh).bind(pub_sign).bind(enc_private).bind(&created).bind(email_verified.then(|| created.clone())).execute(&mut *tx).await;
     match result {
         Ok(_) => {}
         Err(sqlx::Error::Database(e))
@@ -593,9 +604,12 @@ async fn register(
         }
         Err(_) => return error("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR),
     }
+    if email_verified && super::email_verify::consume(&mut *tx, email).await.is_err() {
+        return error("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR);
+    }
     let codes_saved = !codes.is_empty();
     for ((slot, salt, _, enc), code_hash) in codes.into_iter().zip(hashes) {
-        if sqlx::query("INSERT INTO recovery_codes(user_id,slot,kdf_salt,auth_hash,enc_private,created_at) VALUES(?,?,?,?,?,?)")
+        if crate::database::query("INSERT INTO recovery_codes(user_id,slot,kdf_salt,auth_hash,enc_private,created_at) VALUES(?,?,?,?,?,?)")
             .bind(&user_id).bind(slot).bind(salt).bind(code_hash).bind(enc).bind(&created)
             .execute(&mut *tx).await.is_err()
         {
@@ -643,7 +657,7 @@ async fn login(
             StatusCode::TOO_MANY_REQUESTS,
         );
     }
-    let user = sqlx::query(
+    let user = crate::database::query(
         "SELECT * FROM users WHERE username=? COLLATE NOCASE OR email=? COLLATE NOCASE LIMIT 1",
     )
     .bind(name)
@@ -690,13 +704,23 @@ async fn login(
         }
         None
     };
+    // Account an administrator created with a temporary password: no session
+    // yet, the owner first chooses their own password (POST /api/login/setup).
+    if pending_upgrade.is_none()
+        && let Some(until) = user
+            .try_get::<Option<String>, _>("password_setup_until")
+            .ok()
+            .flatten()
+    {
+        return setup_required(&state, &user, &id, &until).await;
+    }
     let totp = user
         .try_get::<Option<String>, _>("totp_secret")
         .ok()
         .flatten()
         .is_some();
     let passkeys =
-        match sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM passkeys WHERE user_id=?")
+        match crate::database::query_scalar::<i64>("SELECT COUNT(*) FROM passkeys WHERE user_id=?")
             .bind(&id)
             .fetch_one(&state.db)
             .await
@@ -727,12 +751,12 @@ async fn login(
             Ok(v) => v,
             Err(_) => return error("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR),
         };
-        if sqlx::query("DELETE FROM twofa_challenges WHERE expires_at<?")
+        if crate::database::query("DELETE FROM twofa_challenges WHERE expires_at<?")
             .bind(&now)
             .execute(&mut *tx)
             .await
             .is_err()
-            || sqlx::query("INSERT INTO twofa_challenges(token_hash,user_id,purpose,challenge,attempts,expires_at) VALUES(?,?,'login',?,0,?)")
+            || crate::database::query("INSERT INTO twofa_challenges(token_hash,user_id,purpose,challenge,attempts,expires_at) VALUES(?,?,'login',?,0,?)")
                 .bind(token_hash)
                 .bind(&id)
                 .bind(challenge)
@@ -760,7 +784,7 @@ async fn login(
         }));
     }
     if let Some((hashed, ecdh, sign, enc)) = pending_upgrade {
-        match sqlx::query(
+        match crate::database::query(
             "UPDATE users SET passwd=?,auth_version=1,pub_ecdh=?,pub_sign=?,enc_private=? WHERE id=? AND auth_version=0",
         )
         .bind(hashed)
@@ -779,8 +803,201 @@ async fn login(
     login_response(&state, &id, &headers).await
 }
 
+/// Minutes the owner has to choose a password after signing in with the
+/// temporary one.
+const SETUP_SECONDS: i64 = 15 * 60;
+
+fn still_valid(until: &str) -> bool {
+    chrono::DateTime::parse_from_rfc3339(until)
+        .is_ok_and(|t| t.with_timezone(&chrono::Utc) > chrono::Utc::now())
+}
+
+async fn setup_required(state: &AppState, user: &SqliteRow, id: &str, until: &str) -> Response {
+    if !still_valid(until) {
+        return api_bad_request("Login not succesfull");
+    }
+    if user
+        .try_get::<Option<String>, _>("banned_at")
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return error("This account has been suspended", StatusCode::FORBIDDEN);
+    }
+    let token = Uuid::new_v4().simple().to_string() + &Uuid::new_v4().simple().to_string();
+    let now = now_iso();
+    let mut tx = match state.db.begin().await {
+        Ok(v) => v,
+        Err(_) => return error("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR),
+    };
+    if crate::database::query("DELETE FROM twofa_challenges WHERE expires_at<? OR (user_id=? AND purpose='setup')")
+        .bind(&now)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .is_err()
+        || crate::database::query("INSERT INTO twofa_challenges(token_hash,user_id,purpose,challenge,attempts,expires_at) VALUES(?,?,'setup',NULL,0,?)")
+            .bind(hash_token(&token))
+            .bind(id)
+            .bind(iso_after(SETUP_SECONDS))
+            .execute(&mut *tx)
+            .await
+            .is_err()
+        || tx.commit().await.is_err()
+    {
+        return error("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    // 403 with a message, so apps that don't know this step show the reason.
+    json_response(
+        StatusCode::FORBIDDEN,
+        json!({
+            "success": false,
+            "code": "password_setup",
+            "message": "Please choose your own password first. Sign in once on the website to do this.",
+            "setup_token": token,
+        }),
+    )
+}
+
+/// First sign-in of an account an administrator created: the owner's own
+/// password (only its hash, like at registration) and the keys made from it
+/// replace the temporary password. Starts the session.
+async fn login_setup(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let token = match str_field(&body, "token", 128) {
+        Ok(v) => v,
+        Err(e) => return axum::response::IntoResponse::into_response(e),
+    };
+    let auth_hash = match b64_field(&body, "auth_hash", 128) {
+        Ok(v) => v,
+        Err(e) => return axum::response::IntoResponse::into_response(e),
+    };
+    let (kdf_salt, kdf_iterations) = match validate_kdf(&body) {
+        Ok(v) => v,
+        Err(e) => return axum::response::IntoResponse::into_response(e),
+    };
+    let (pub_ecdh, pub_sign, enc_private) = match validate_keys(&body) {
+        Ok(v) => v,
+        Err(e) => return axum::response::IntoResponse::into_response(e),
+    };
+    if state.rate_limited(
+        format!("login-setup:{}", super::client_ip(&headers, peer)),
+        20,
+        600,
+    ) {
+        return error(
+            "Too many attempts, please wait a few minutes",
+            StatusCode::TOO_MANY_REQUESTS,
+        );
+    }
+    let hashed = match hash_password(auth_hash) {
+        Ok(v) => v,
+        Err(e) => return axum::response::IntoResponse::into_response(e),
+    };
+    let expired = || {
+        error(
+            "This step has expired, please sign in again",
+            StatusCode::UNAUTHORIZED,
+        )
+    };
+    let now = now_iso();
+    let mut tx = match state.db.begin_write().await {
+        Ok(v) => v,
+        Err(_) => return error("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR),
+    };
+    // One use only.
+    let user_id = match crate::database::query_scalar::<String>(
+        "DELETE FROM twofa_challenges WHERE token_hash=? AND purpose='setup' AND expires_at>? RETURNING user_id",
+    )
+    .bind(hash_token(token))
+    .bind(&now)
+    .fetch_optional(&mut *tx)
+    .await
+    {
+        Ok(Some(id)) => id,
+        Ok(None) => return expired(),
+        Err(_) => return error("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR),
+    };
+    let updated = crate::database::query(
+        "UPDATE users SET passwd=?1,auth_version=1,kdf_salt=?2,kdf_iterations=?3,pub_ecdh=?4,pub_sign=?5,enc_private=?6,password_setup_until=NULL
+         WHERE id=?7 AND password_setup_until IS NOT NULL AND password_setup_until>?8 AND banned_at IS NULL",
+    )
+    .bind(hashed)
+    .bind(kdf_salt)
+    .bind(kdf_iterations)
+    .bind(pub_ecdh)
+    .bind(pub_sign)
+    .bind(enc_private)
+    .bind(&user_id)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await;
+    match updated {
+        Ok(r) if r.rows_affected() == 1 => {}
+        Ok(_) => {
+            let _ = tx.rollback().await;
+            return expired();
+        }
+        Err(_) => return error("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR),
+    }
+    if tx.commit().await.is_err() {
+        return error("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    session_response(
+        &state,
+        &user_id,
+        &headers,
+        json!({"message":"Password set"}),
+    )
+    .await
+}
+
+/// The password check value the web app derives from a password (see
+/// deriveAccountKeys in crypto.ts): PBKDF2-SHA256, then HKDF "seres-auth-v1".
+/// Only used for accounts an administrator creates with a temporary password.
+pub(crate) fn client_auth_hash(password: &str, salt_b64: &str, iterations: u32) -> Option<String> {
+    let salt = STANDARD.decode(salt_b64).ok()?;
+    let iterations = std::num::NonZeroU32::new(iterations)?;
+    let mut master = [0u8; 32];
+    cpu_bound(|| {
+        let _permit = ARGON_SEMAPHORE.acquire();
+        ring::pbkdf2::derive(
+            ring::pbkdf2::PBKDF2_HMAC_SHA256,
+            iterations,
+            &salt,
+            password.as_bytes(),
+            &mut master,
+        );
+    });
+    struct Len32;
+    impl ring::hkdf::KeyType for Len32 {
+        fn len(&self) -> usize {
+            32
+        }
+    }
+    let prk = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, &[]).extract(&master);
+    let mut out = [0u8; 32];
+    prk.expand(&[b"seres-auth-v1"], Len32)
+        .ok()?
+        .fill(&mut out)
+        .ok()?;
+    Some(STANDARD.encode(out))
+}
+
+/// New random KDF salt and the default number of iterations.
+pub(crate) fn new_kdf_salt() -> (String, i64) {
+    (
+        STANDARD.encode(rand::random::<[u8; 16]>()),
+        DEFAULT_KDF_ITERATIONS,
+    )
+}
+
 async fn has_backup_codes(state: &AppState, user_id: &str) -> bool {
-    sqlx::query("SELECT 1 FROM recovery_codes WHERE user_id=? AND used_at IS NULL")
+    crate::database::query("SELECT 1 FROM recovery_codes WHERE user_id=? AND used_at IS NULL")
         .bind(user_id)
         .fetch_optional(&state.db)
         .await
@@ -824,7 +1041,7 @@ pub(crate) async fn create_session(
     extra: Value,
     trusted: bool,
 ) -> Response {
-    let user = match sqlx::query("SELECT * FROM users WHERE id=?")
+    let user = match crate::database::query("SELECT * FROM users WHERE id=?")
         .bind(user_id)
         .fetch_optional(&state.db)
         .await
@@ -832,6 +1049,15 @@ pub(crate) async fn create_session(
         Ok(Some(v)) => v,
         _ => return error("Account not found", StatusCode::INTERNAL_SERVER_ERROR),
     };
+    // An administrator suspended this account (admin panel).
+    if user
+        .try_get::<Option<String>, _>("banned_at")
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return error("This account has been suspended", StatusCode::FORBIDDEN);
+    }
     let token = format!("{}.{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let created = now_iso();
     let user_agent = headers
@@ -849,7 +1075,7 @@ pub(crate) async fn create_session(
     } else {
         iso_after(super::devices::PENDING_SECONDS)
     };
-    if sqlx::query(
+    if crate::database::query(
         "INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,last_seen,user_agent,approved) VALUES(?,?,?,?,?,?,?)",
     )
     .bind(hash_token(&token))
@@ -897,11 +1123,11 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Some(token) = cookie_value(&headers, SESSION_COOKIE) {
         let token_hash = hash_token(&token);
         let now = now_iso();
-        let mut tx = match state.db.begin_with("BEGIN IMMEDIATE").await {
+        let mut tx = match state.db.begin_write().await {
             Ok(v) => v,
             Err(_) => return error("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR),
         };
-        let active_user = sqlx::query_scalar::<_, String>(
+        let active_user = crate::database::query_scalar::<String>(
             "SELECT user_id FROM user_sessions WHERE token_hash=? AND expires_at>? AND approved=1",
         )
         .bind(&token_hash)
@@ -910,7 +1136,7 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
         .await;
         match active_user {
             Ok(Some(user_id)) => {
-                let main = sqlx::query_scalar::<_, Option<String>>(
+                let main = crate::database::query_scalar::<Option<String>>(
                     "SELECT main_session FROM users WHERE id=?",
                 )
                 .bind(&user_id)
@@ -920,7 +1146,7 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
                 .flatten()
                 .flatten();
                 if main.as_deref() == Some(token_hash.as_str()) {
-                    let has_other_approved = sqlx::query(
+                    let has_other_approved = crate::database::query(
                         "SELECT 1 FROM user_sessions WHERE user_id=? AND token_hash!=? AND approved=1 AND expires_at>? LIMIT 1",
                     )
                     .bind(&user_id)
@@ -944,7 +1170,7 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
                             );
                         }
                     }
-                    let _ = sqlx::query(
+                    let _ = crate::database::query(
                         "UPDATE users SET main_session=NULL WHERE id=? AND main_session=?",
                     )
                     .bind(&user_id)
@@ -956,7 +1182,7 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
             Ok(None) => {}
             Err(_) => return error("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR),
         }
-        if sqlx::query("DELETE FROM user_sessions WHERE token_hash=?")
+        if crate::database::query("DELETE FROM user_sessions WHERE token_hash=?")
             .bind(&token_hash)
             .execute(&mut *tx)
             .await
@@ -1071,11 +1297,11 @@ async fn change_password(
         Ok(v) => v,
         Err(e) => return axum::response::IntoResponse::into_response(e),
     };
-    let mut tx = match state.db.begin_with("BEGIN IMMEDIATE").await {
+    let mut tx = match state.db.begin_write().await {
         Ok(v) => v,
         Err(_) => return error("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR),
     };
-    let active_main = sqlx::query_scalar::<_, String>(
+    let active_main = crate::database::query_scalar::<String>(
         "SELECT u.main_session FROM users u JOIN user_sessions s ON s.token_hash=u.main_session
          WHERE u.id=? AND s.expires_at>? AND s.approved=1",
     )
@@ -1094,7 +1320,7 @@ async fn change_password(
         Ok(_) => {}
         Err(_) => return error("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR),
     }
-    if sqlx::query("UPDATE users SET passwd=?,kdf_salt=?,kdf_iterations=?,enc_private=? WHERE id=?")
+    if crate::database::query("UPDATE users SET passwd=?,kdf_salt=?,kdf_iterations=?,enc_private=? WHERE id=?")
         .bind(hashed)
         .bind(salt)
         .bind(iterations)
@@ -1104,24 +1330,24 @@ async fn change_password(
         .await
         .is_err()
         // Only the main device gets here (checked above): it logs out the others.
-        || sqlx::query("DELETE FROM user_sessions WHERE user_id=? AND token_hash!=?")
+        || crate::database::query("DELETE FROM user_sessions WHERE user_id=? AND token_hash!=?")
             .bind(&user_id)
             .bind(current_hash)
             .execute(&mut *tx)
             .await
             .is_err()
         // Device links approved before the change can't be collected any more.
-        || sqlx::query("DELETE FROM device_links WHERE user_id=?")
+        || crate::database::query("DELETE FROM device_links WHERE user_id=?")
             .bind(&user_id)
             .execute(&mut *tx)
             .await
             .is_err()
-        || sqlx::query("DELETE FROM password_resets WHERE user_id=?")
+        || crate::database::query("DELETE FROM password_resets WHERE user_id=?")
             .bind(&user_id)
             .execute(&mut *tx)
             .await
             .is_err()
-        || sqlx::query("DELETE FROM twofa_challenges WHERE user_id=?")
+        || crate::database::query("DELETE FROM twofa_challenges WHERE user_id=?")
             .bind(&user_id)
             .execute(&mut *tx)
             .await
@@ -1155,10 +1381,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn register_needs_the_mailed_email_code() {
+        use super::super::email_verify::tests::{REQUIRED, sent_code};
+        REQUIRED.with(|v| v.set(true));
+        let (state, path) = test_state().await;
+        let peer = ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 4000)));
+        let email = format!("{}@Example.com", Uuid::new_v4().simple());
+        let body = |code: Option<&str>| {
+            json!({
+                "username": "codeuser", "email": email, "auth_hash": "aGFzaA==",
+                "kdf_salt": "c2FsdHNhbHRzYWx0c2FsdA==", "kdf_iterations": 600000,
+                "keys": {"pub_ecdh": "ZWNkaA==", "pub_sign": "c2lnbg==", "enc_private": "secret"},
+                "email_code": code,
+            })
+        };
+        let register_with = |code: Option<String>| {
+            let state = state.clone();
+            let body = body(code.as_deref());
+            async move {
+                response_json(register(State(state), peer, HeaderMap::new(), Json(body)).await)
+                    .await
+            }
+        };
+
+        // No code asked for yet, or none sent along: no account.
+        let res = register_with(None).await;
+        assert_eq!(res["email_code_required"], true);
+        let res = register_with(Some("ABCDEFGHJK".into())).await;
+        assert_eq!(res["email_code_invalid"], true);
+
+        let asked = super::super::email_verify::tests::request_for_test(&state, &email).await;
+        assert_eq!(asked["required"], true);
+        let code = sent_code(&email).unwrap();
+        assert_eq!(code.len(), 10);
+
+        // A wrong code counts as an attempt; the right one (any case, with a dash) works.
+        let res = register_with(Some("ZZZZZZZZZZ".into())).await;
+        assert_eq!(res["email_code_invalid"], true);
+        let typed = format!("{}-{}", &code[..5], &code[5..]).to_lowercase();
+        let res = register_with(Some(typed.clone())).await;
+        assert_eq!(res["success"], true, "{res}");
+        let verified: Option<String> = crate::database::query_scalar(
+            "SELECT email_verified_at FROM users WHERE username='codeuser'",
+        )
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert!(verified.is_some());
+        // The code is used up.
+        let left: i64 = crate::database::query_scalar("SELECT COUNT(*) FROM email_codes")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
+        // Asking again for a taken address is refused before any mail.
+        let again = super::super::email_verify::tests::request_for_test(&state, &email).await;
+        assert_eq!(again["success"], false);
+
+        REQUIRED.with(|v| v.set(false));
+        state.db.close().await;
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn email_code_is_gone_after_five_wrong_tries() {
+        use super::super::email_verify::{
+            CodeCheck, check_code,
+            tests::{REQUIRED, request_for_test, sent_code},
+        };
+        REQUIRED.with(|v| v.set(true));
+        let (state, path) = test_state().await;
+        let email = format!("{}@example.com", Uuid::new_v4().simple());
+        request_for_test(&state, &email).await;
+        let code = sent_code(&email).unwrap();
+        for _ in 0..5 {
+            assert!(matches!(
+                check_code(&state, &email, Some("WRONGWRONG")).await,
+                CodeCheck::Wrong
+            ));
+        }
+        assert!(matches!(
+            check_code(&state, &email, Some(&code)).await,
+            CodeCheck::Wrong
+        ));
+        REQUIRED.with(|v| v.set(false));
+        state.db.close().await;
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
     async fn unapproved_session_omits_sensitive_fields_and_blocks_me() {
         let (state, path) = test_state().await;
         let user_id = Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO users(id,email,username,passwd,auth_version,pub_ecdh,pub_sign,enc_private,status_text) VALUES(?,?,?,?,1,?,?,?,?)")
+        crate::database::query("INSERT INTO users(id,email,username,passwd,auth_version,pub_ecdh,pub_sign,enc_private,status_text) VALUES(?,?,?,?,1,?,?,?,?)")
             .bind(&user_id)
             .bind("alice@example.com")
             .bind("alice")
@@ -1171,7 +1486,7 @@ mod tests {
             .await
             .unwrap();
         let main_hash = hash_token("main-token");
-        sqlx::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,?,?,?,1)")
+        crate::database::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,?,?,?,1)")
             .bind(&main_hash)
             .bind(&user_id)
             .bind(iso_after(3600))
@@ -1179,7 +1494,7 @@ mod tests {
             .execute(&state.db)
             .await
             .unwrap();
-        sqlx::query("UPDATE users SET main_session=? WHERE id=?")
+        crate::database::query("UPDATE users SET main_session=? WHERE id=?")
             .bind(&main_hash)
             .bind(&user_id)
             .execute(&state.db)
@@ -1237,7 +1552,7 @@ mod tests {
         let user_id = Uuid::new_v4().to_string();
         let auth_hash = STANDARD.encode([7u8; 32]);
         let pw_hash = hash_password(&auth_hash).unwrap();
-        sqlx::query("INSERT INTO users(id,email,username,passwd,auth_version,totp_secret) VALUES(?,?,?,?,1,?)")
+        crate::database::query("INSERT INTO users(id,email,username,passwd,auth_version,totp_secret) VALUES(?,?,?,?,1,?)")
             .bind(&user_id)
             .bind("bob@example.com")
             .bind("bob")
@@ -1246,7 +1561,7 @@ mod tests {
             .execute(&state.db)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO passkeys(id,user_id,public_key,sign_count,name,created_at) VALUES(?,?,?,0,?,?)")
+        crate::database::query("INSERT INTO passkeys(id,user_id,public_key,sign_count,name,created_at) VALUES(?,?,?,0,?,?)")
             .bind("pk-1")
             .bind(&user_id)
             .bind("{}")
@@ -1267,7 +1582,7 @@ mod tests {
         let body = response_json(resp).await;
         assert_eq!(body["two_factor"]["methods"], json!(["passkey", "totp"]));
 
-        sqlx::query("DELETE FROM passkeys WHERE user_id=?")
+        crate::database::query("DELETE FROM passkeys WHERE user_id=?")
             .bind(&user_id)
             .execute(&state.db)
             .await
@@ -1282,6 +1597,120 @@ mod tests {
         let body = response_json(resp).await;
         assert_eq!(body["two_factor"]["methods"], json!(["totp"]));
 
+        state.db.close().await;
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn server_auth_hash_matches_the_web_app() {
+        // Same input in the browser (WebCrypto PBKDF2 + HKDF, crypto.ts):
+        // the password "a".."p", built here so it is no hard-coded secret.
+        let input: String = (0u8..16).map(|i| char::from(b'a' + i)).collect();
+        let salt = "AAECAwQFBgcICQoLDA0ODw==";
+        assert_eq!(
+            client_auth_hash(&input, salt, 100_000).as_deref(),
+            Some("1ZM7+XR16CIFMMu1kxgJlZqsbQfhy6DkhDd5KuVPR/c=")
+        );
+    }
+
+    #[tokio::test]
+    async fn temporary_password_only_allows_choosing_a_new_one() {
+        let (state, path) = test_state().await;
+        let peer: SocketAddr = "127.0.0.1:9000".parse().unwrap();
+        let salt = "AAECAwQFBgcICQoLDA0ODw==";
+        let temp = client_auth_hash(&Uuid::new_v4().to_string(), salt, 100_000).unwrap();
+        crate::database::query("INSERT INTO users(id,email,username,passwd,auth_version,kdf_salt,kdf_iterations,password_setup_until) VALUES('u1','new@example.com','newbie',?,1,?,100000,?)")
+            .bind(hash_password(&temp).unwrap())
+            .bind(salt)
+            .bind(iso_after(3600))
+            .execute(&state.db)
+            .await
+            .unwrap();
+        let try_login = |hash: String| {
+            let state = state.clone();
+            async move {
+                login(
+                    State(state),
+                    ConnectInfo(peer),
+                    HeaderMap::new(),
+                    Json(json!({"nameomail": "newbie", "auth_hash": hash})),
+                )
+                .await
+            }
+        };
+        // Wrong password: the normal failure, nothing about the setup.
+        let resp = try_login(STANDARD.encode([1u8; 32])).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = response_json(resp).await;
+        assert!(body.get("setup_token").is_none());
+        // Right temporary password: no session, only the setup step.
+        let resp = try_login(temp.clone()).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(resp.headers().get(header::SET_COOKIE).is_none());
+        let body = response_json(resp).await;
+        assert_eq!(body["code"], "password_setup");
+        let token = body["setup_token"].as_str().unwrap().to_owned();
+        let new_hash = STANDARD.encode([9u8; 32]);
+        let setup = |token: String| {
+            let state = state.clone();
+            let new_hash = new_hash.clone();
+            async move {
+                login_setup(
+                    State(state),
+                    ConnectInfo(peer),
+                    HeaderMap::new(),
+                    Json(json!({
+                        "token": token,
+                        "auth_hash": new_hash,
+                        "kdf_salt": STANDARD.encode([3u8; 16]),
+                        "kdf_iterations": 600_000,
+                        "keys": {"pub_ecdh": "AAAA", "pub_sign": "BBBB", "enc_private": "secret"}
+                    })),
+                )
+                .await
+            }
+        };
+        // A made-up token does nothing.
+        assert_eq!(
+            setup("x".repeat(64)).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let resp = setup(token.clone()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get(header::SET_COOKIE).is_some());
+        // One use only, and the temporary password is gone.
+        assert_eq!(setup(token).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            try_login(temp.clone()).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        let resp = try_login(new_hash.clone()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let flag = crate::database::query_scalar::<Option<String>>(
+            "SELECT password_setup_until FROM users WHERE id='u1'",
+        )
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert!(flag.is_none());
+
+        // An expired temporary password does not work at all.
+        crate::database::query("INSERT INTO users(id,email,username,passwd,auth_version,kdf_salt,kdf_iterations,password_setup_until) VALUES('u2','old@example.com','late',?,1,?,100000,?)")
+            .bind(hash_password(&temp).unwrap())
+            .bind(salt)
+            .bind(iso_after(-60))
+            .execute(&state.db)
+            .await
+            .unwrap();
+        let resp = login(
+            State(state.clone()),
+            ConnectInfo(peer),
+            HeaderMap::new(),
+            Json(json!({"nameomail": "late", "auth_hash": temp})),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(response_json(resp).await.get("setup_token").is_none());
         state.db.close().await;
         let _ = std::fs::remove_file(path);
     }
@@ -1345,16 +1774,18 @@ mod tests {
         let old_auth = STANDARD.encode([1u8; 32]);
         let new_auth = STANDARD.encode([2u8; 32]);
         let pw_hash = hash_password(&old_auth).unwrap();
-        sqlx::query("INSERT INTO users(id,email,username,passwd,auth_version) VALUES(?,?,?,?,1)")
-            .bind(&user_id)
-            .bind("carol@example.com")
-            .bind("carol")
-            .bind(pw_hash)
-            .execute(&state.db)
-            .await
-            .unwrap();
+        crate::database::query(
+            "INSERT INTO users(id,email,username,passwd,auth_version) VALUES(?,?,?,?,1)",
+        )
+        .bind(&user_id)
+        .bind("carol@example.com")
+        .bind("carol")
+        .bind(pw_hash)
+        .execute(&state.db)
+        .await
+        .unwrap();
         let session_token = "sess-token-1";
-        sqlx::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,?,?,?,1)")
+        crate::database::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,?,?,?,1)")
             .bind(hash_token(session_token))
             .bind(&user_id)
             .bind(iso_after(3600))
@@ -1362,7 +1793,7 @@ mod tests {
             .execute(&state.db)
             .await
             .unwrap();
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO password_resets(token_hash,user_id,created_at,expires_at) VALUES(?,?,?,?)",
         )
         .bind("reset-1")
@@ -1372,7 +1803,7 @@ mod tests {
         .execute(&state.db)
         .await
         .unwrap();
-        sqlx::query("INSERT INTO twofa_challenges(token_hash,user_id,purpose,challenge,attempts,expires_at) VALUES(?,?,'login','c',0,?)")
+        crate::database::query("INSERT INTO twofa_challenges(token_hash,user_id,purpose,challenge,attempts,expires_at) VALUES(?,?,'login','c',0,?)")
             .bind("chal-1")
             .bind(&user_id)
             .bind(iso_after(300))
@@ -1399,13 +1830,13 @@ mod tests {
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
         let resets: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM password_resets WHERE user_id=?")
+            crate::database::query_scalar("SELECT COUNT(*) FROM password_resets WHERE user_id=?")
                 .bind(&user_id)
                 .fetch_one(&state.db)
                 .await
                 .unwrap();
         let challenges: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM twofa_challenges WHERE user_id=?")
+            crate::database::query_scalar("SELECT COUNT(*) FROM twofa_challenges WHERE user_id=?")
                 .bind(&user_id)
                 .fetch_one(&state.db)
                 .await
@@ -1445,16 +1876,18 @@ mod tests {
     async fn create_session_gives_pending_15_min_expiry() {
         let (state, path) = test_state().await;
         let user_id = Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO users(id,email,username,passwd,auth_version) VALUES(?,?,?,?,1)")
-            .bind(&user_id)
-            .bind("pend@example.com")
-            .bind("penduser")
-            .bind("hash")
-            .execute(&state.db)
-            .await
-            .unwrap();
+        crate::database::query(
+            "INSERT INTO users(id,email,username,passwd,auth_version) VALUES(?,?,?,?,1)",
+        )
+        .bind(&user_id)
+        .bind("pend@example.com")
+        .bind("penduser")
+        .bind("hash")
+        .execute(&state.db)
+        .await
+        .unwrap();
         let main_hash = hash_token("main-tok");
-        sqlx::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,?,?,?,1)")
+        crate::database::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,?,?,?,1)")
             .bind(&main_hash)
             .bind(&user_id)
             .bind(iso_after(3600))
@@ -1462,7 +1895,7 @@ mod tests {
             .execute(&state.db)
             .await
             .unwrap();
-        sqlx::query("UPDATE users SET main_session=? WHERE id=?")
+        crate::database::query("UPDATE users SET main_session=? WHERE id=?")
             .bind(&main_hash)
             .bind(&user_id)
             .execute(&state.db)
@@ -1471,7 +1904,7 @@ mod tests {
 
         let resp = create_session(&state, &user_id, &HeaderMap::new(), json!({}), false).await;
         assert_eq!(resp.status(), StatusCode::OK);
-        let expires_at: String = sqlx::query_scalar(
+        let expires_at: String = crate::database::query_scalar(
             "SELECT expires_at FROM user_sessions WHERE user_id=? AND approved=0",
         )
         .bind(&user_id)
@@ -1496,7 +1929,7 @@ mod tests {
         let legacy_hash = hash_password(&legacy_pw).unwrap();
         let new_auth = STANDARD.encode([8u8; 32]);
         let secret = "JBSWY3DPEHPK3PXP";
-        sqlx::query("INSERT INTO users(id,email,username,passwd,auth_version,kdf_salt,kdf_iterations,totp_secret) VALUES(?,?,?,?,0,?,?,?)")
+        crate::database::query("INSERT INTO users(id,email,username,passwd,auth_version,kdf_salt,kdf_iterations,totp_secret) VALUES(?,?,?,?,0,?,?,?)")
             .bind(&user_id)
             .bind("leg@example.com")
             .bind("leguser")
@@ -1507,7 +1940,7 @@ mod tests {
             .execute(&state.db)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO twofa_challenges(token_hash,user_id,purpose,challenge,attempts,expires_at) VALUES(?,'other','login','c',0,'2000-01-01T00:00:00Z')")
+        crate::database::query("INSERT INTO twofa_challenges(token_hash,user_id,purpose,challenge,attempts,expires_at) VALUES(?,'other','login','c',0,'2000-01-01T00:00:00Z')")
             .bind("expired-login-chal")
             .execute(&state.db)
             .await
@@ -1534,11 +1967,13 @@ mod tests {
         let body = response_json(resp).await;
         assert!(body.get("two_factor").is_some());
 
-        let row = sqlx::query("SELECT auth_version, passwd, enc_private FROM users WHERE id=?")
-            .bind(&user_id)
-            .fetch_one(&state.db)
-            .await
-            .unwrap();
+        let row = crate::database::query(
+            "SELECT auth_version, passwd, enc_private FROM users WHERE id=?",
+        )
+        .bind(&user_id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
         assert_eq!(row.try_get::<i64, _>("auth_version").unwrap(), 0);
         assert_eq!(row.try_get::<String, _>("passwd").unwrap(), legacy_hash);
         assert!(
@@ -1547,7 +1982,7 @@ mod tests {
                 .is_none()
         );
 
-        let expired_left: i64 = sqlx::query_scalar(
+        let expired_left: i64 = crate::database::query_scalar(
             "SELECT COUNT(*) FROM twofa_challenges WHERE token_hash='expired-login-chal'",
         )
         .fetch_one(&state.db)
@@ -1604,11 +2039,12 @@ mod tests {
         assert_eq!(res.status(), reqwest::StatusCode::OK);
         server.abort();
 
-        let upgraded = sqlx::query("SELECT auth_version, enc_private FROM users WHERE id=?")
-            .bind(&user_id)
-            .fetch_one(&state.db)
-            .await
-            .unwrap();
+        let upgraded =
+            crate::database::query("SELECT auth_version, enc_private FROM users WHERE id=?")
+                .bind(&user_id)
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
         assert_eq!(upgraded.try_get::<i64, _>("auth_version").unwrap(), 1);
         assert_eq!(
             upgraded
@@ -1629,18 +2065,20 @@ mod tests {
         let old_auth = STANDARD.encode([1u8; 32]);
         let new_auth = STANDARD.encode([2u8; 32]);
         let pw_hash = hash_password(&old_auth).unwrap();
-        sqlx::query("INSERT INTO users(id,email,username,passwd,auth_version) VALUES(?,?,?,?,1)")
-            .bind(&user_id)
-            .bind("maincheck@example.com")
-            .bind("maincheck")
-            .bind(pw_hash)
-            .execute(&state.db)
-            .await
-            .unwrap();
+        crate::database::query(
+            "INSERT INTO users(id,email,username,passwd,auth_version) VALUES(?,?,?,?,1)",
+        )
+        .bind(&user_id)
+        .bind("maincheck@example.com")
+        .bind("maincheck")
+        .bind(pw_hash)
+        .execute(&state.db)
+        .await
+        .unwrap();
         let main_tok = "main-tok-1";
         let other_tok = "other-tok-2";
         for tok in [main_tok, other_tok] {
-            sqlx::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,?,?,?,1)")
+            crate::database::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,?,?,?,1)")
                 .bind(hash_token(tok))
                 .bind(&user_id)
                 .bind(iso_after(3600))
@@ -1649,19 +2087,19 @@ mod tests {
                 .await
                 .unwrap();
         }
-        sqlx::query("UPDATE users SET main_session=? WHERE id=?")
+        crate::database::query("UPDATE users SET main_session=? WHERE id=?")
             .bind(hash_token(main_tok))
             .bind(&user_id)
             .execute(&state.db)
             .await
             .unwrap();
-        sqlx::query("INSERT INTO device_links(token_hash,code,pub,created_at,expires_at,user_id,state) VALUES('dl1','CODE1234','pub',?,?,'u','approved')")
+        crate::database::query("INSERT INTO device_links(token_hash,code,pub,created_at,expires_at,user_id,state) VALUES('dl1','CODE1234','pub',?,?,'u','approved')")
             .bind(now_iso())
             .bind(iso_after(600))
             .execute(&state.db)
             .await
             .unwrap();
-        sqlx::query("UPDATE device_links SET user_id=? WHERE token_hash='dl1'")
+        crate::database::query("UPDATE device_links SET user_id=? WHERE token_hash='dl1'")
             .bind(&user_id)
             .execute(&state.db)
             .await
@@ -1684,7 +2122,7 @@ mod tests {
             change_password(State(state.clone()), other_headers, Json(payload.clone())).await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
         let main_exists: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM user_sessions WHERE token_hash=?")
+            crate::database::query_scalar("SELECT COUNT(*) FROM user_sessions WHERE token_hash=?")
                 .bind(hash_token(main_tok))
                 .fetch_one(&state.db)
                 .await
@@ -1699,7 +2137,7 @@ mod tests {
         let ok_resp = change_password(State(state.clone()), main_headers, Json(payload)).await;
         assert_eq!(ok_resp.status(), StatusCode::OK);
         let links_left: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM device_links WHERE user_id=?")
+            crate::database::query_scalar("SELECT COUNT(*) FROM device_links WHERE user_id=?")
                 .bind(&user_id)
                 .fetch_one(&state.db)
                 .await
@@ -1714,18 +2152,20 @@ mod tests {
     async fn logout_returns_conflict_for_main_while_other_approved_sessions_exist() {
         let (state, path) = test_state().await;
         let user_id = Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO users(id,email,username,passwd,auth_version) VALUES(?,?,?,?,1)")
-            .bind(&user_id)
-            .bind("logout@example.com")
-            .bind("logoutuser")
-            .bind("hash")
-            .execute(&state.db)
-            .await
-            .unwrap();
+        crate::database::query(
+            "INSERT INTO users(id,email,username,passwd,auth_version) VALUES(?,?,?,?,1)",
+        )
+        .bind(&user_id)
+        .bind("logout@example.com")
+        .bind("logoutuser")
+        .bind("hash")
+        .execute(&state.db)
+        .await
+        .unwrap();
         let main_tok = "main-logout-1";
         let other_tok = "other-logout-2";
         for tok in [main_tok, other_tok] {
-            sqlx::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,?,?,?,1)")
+            crate::database::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,?,?,?,1)")
                 .bind(hash_token(tok))
                 .bind(&user_id)
                 .bind(iso_after(3600))
@@ -1734,7 +2174,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        sqlx::query("UPDATE users SET main_session=? WHERE id=?")
+        crate::database::query("UPDATE users SET main_session=? WHERE id=?")
             .bind(hash_token(main_tok))
             .bind(&user_id)
             .execute(&state.db)
@@ -1749,7 +2189,7 @@ mod tests {
         let conflict = logout(State(state.clone()), main_headers.clone()).await;
         assert_eq!(conflict.status(), StatusCode::CONFLICT);
         let main_exists: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM user_sessions WHERE token_hash=?")
+            crate::database::query_scalar("SELECT COUNT(*) FROM user_sessions WHERE token_hash=?")
                 .bind(hash_token(main_tok))
                 .fetch_one(&state.db)
                 .await

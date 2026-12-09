@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "seres-server",
-  "description": "The SereS website may only show notifications. Other websites get no access at all.",
+  "description": "The SereS website may only show notifications and report the required app version. Other websites get no access at all.",
   "windows": [
     "main"
   ],
@@ -17,6 +17,7 @@
     "notification:allow-is-permission-granted",
     "notification:allow-request-permission",
     "notification:allow-notify",
-    "allow-store-notify"
+    "allow-store-notify",
+    "allow-report-version"
   ]
 }
