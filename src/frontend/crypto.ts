@@ -12,10 +12,30 @@
 // is wrapped for every chat member (including the sender) with a pairwise key
 // derived from ECDH(sender, member). The whole envelope is signed with ECDSA.
 //
+// Post-quantum ("hybrid"): accounts also own an ML-KEM-768 key (FIPS 203).
+// When every device of a member understands it, the server hands out its
+// public key and the sender wraps the message key for that member with
+// HKDF(ECDH secret || ML-KEM secret). Breaking the wrap then needs both
+// P-256 and ML-KEM broken, so recorded messages stay safe against a future
+// quantum computer ("harvest now, decrypt later"). The ML-KEM seed travels
+// inside enc_private, so password logins, password changes, backup codes and
+// linking web devices carry it along. Members without it (old apps) keep
+// getting the classic wrap.
+//
 // After a password reset by e-mail an account has new keys and can't unwrap
 // its old message keys any more. Another member who still can unwraps them
 // and wraps each one again for the new keys ("shared key"); the content and
 // the sender's signature stay the same, the server never sees a message key.
+
+/** The account's ML-KEM-768 key: its seed stays encrypted under a non-extractable key. */
+interface SeresKemKey {
+  pub: string;
+  // ECDSA signature (account signing key) over the ECDH and ML-KEM public keys.
+  sig: string;
+  seedKey: CryptoKey;
+  iv: string;
+  ct: string;
+}
 
 interface SeresIdentity {
   userId: string;
@@ -23,7 +43,17 @@ interface SeresIdentity {
   signPriv: CryptoKey;
   pubEcdh: string;
   pubSign: string;
+  kem?: SeresKemKey;
 }
+
+/** ML-KEM-768 from pqc.js (bundled @noble/post-quantum). */
+declare const SeresPQ:
+  | {
+      keygen(seed: Uint8Array): { publicKey: Uint8Array; secretKey: Uint8Array };
+      encapsulate(publicKey: Uint8Array): { cipherText: Uint8Array; sharedSecret: Uint8Array };
+      decapsulate(cipherText: Uint8Array, secretKey: Uint8Array): Uint8Array;
+    }
+  | undefined;
 
 /** The account keys sealed for a new device by the main device. */
 interface SeresSealedIdentity {
@@ -39,6 +69,9 @@ interface SeresPublicKeys {
   id: string;
   pub_ecdh: string;
   pub_sign: string;
+  // Only when every device of the member can use it (see the server).
+  pub_kem?: string | null;
+  kem_sig?: string | null;
 }
 
 interface SeresEnvelope {
@@ -47,6 +80,9 @@ interface SeresEnvelope {
   ct: string;
   sig: string;
   keys: Record<string, { iv: string; k: string }>;
+  // ML-KEM ciphertext per member whose key is wrapped post-quantum. Not part
+  // of the signature (old clients check that); it is bound by the wrap key.
+  kem?: Record<string, string>;
 }
 
 /** A message key another member wrapped again for this account. */
@@ -55,6 +91,8 @@ interface SeresSharedKey {
   k: string;
   // ECDH public key of the member who shared it.
   from_pub: string;
+  // ML-KEM ciphertext when it was wrapped post-quantum.
+  kem?: string;
 }
 
 interface SeresKeyBundle {
@@ -80,6 +118,9 @@ const SeresCrypto = (() => {
   /** Set once the old browser-wide state has been moved to an account. */
   const E2EE_SCOPED_KEY = "seres-e2ee-scoped";
   const DB_NAME = "seres-keys";
+  const KEM_SEED_BYTES = 64;
+  const KEM_PUBLIC_BYTES = 1184;
+  const KEM_CIPHERTEXT_BYTES = 1088;
   const STORE = "identity";
 
   function toB64(data: ArrayBuffer | Uint8Array): string {
@@ -205,6 +246,28 @@ const SeresCrypto = (() => {
     return { pubEcdh, pubSign };
   }
 
+  interface RawPrivateKeys {
+    ecdh: Uint8Array<ArrayBuffer>;
+    sign: Uint8Array<ArrayBuffer>;
+    kem?: Uint8Array<ArrayBuffer>;
+  }
+
+  function parseKemSeed(value: unknown): Uint8Array<ArrayBuffer> | undefined {
+    if (typeof value !== "string" || !value) return undefined;
+    try {
+      const seed = fromB64(value);
+      return seed.length === KEM_SEED_BYTES ? seed : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  function wipeRaw(raw: RawPrivateKeys) {
+    raw.ecdh.fill(0);
+    raw.sign.fill(0);
+    raw.kem?.fill(0);
+  }
+
   function identityAad(userId: string | undefined, pubEcdh: string, pubSign: string, unbound: boolean) {
     return encoder.encode(
       ["seres-identity-v2", unbound ? "unbound" : userId || "", pubEcdh, pubSign].join("|"),
@@ -223,6 +286,8 @@ const SeresCrypto = (() => {
     wrapKey: CryptoKey,
     context?: IdentityBindContext,
     version: 1 | 2 = STORED_IDENTITY_VERSION,
+    // ML-KEM seed (64 bytes). Older apps read the blob and ignore it.
+    kemSeed?: Uint8Array | null,
   ): Promise<string> {
     const derived = await derivePublicSpki(ecdhPkcs8, signPkcs8);
     if (context?.pubEcdh && context.pubEcdh !== derived.pubEcdh) {
@@ -234,7 +299,11 @@ const SeresCrypto = (() => {
     const unbound = !context?.userId;
     const iv = randomBytes(12);
     const plain = encoder.encode(
-      JSON.stringify({ ecdh: toB64(ecdhPkcs8), sign: toB64(signPkcs8) }),
+      JSON.stringify(
+        kemSeed && kemSeed.length === KEM_SEED_BYTES
+          ? { ecdh: toB64(ecdhPkcs8), sign: toB64(signPkcs8), kem: toB64(kemSeed) }
+          : { ecdh: toB64(ecdhPkcs8), sign: toB64(signPkcs8) },
+      ),
     );
     if (version === 1) {
       try {
@@ -272,7 +341,7 @@ const SeresCrypto = (() => {
     encPrivate: string,
     wrapKey: CryptoKey,
     context?: IdentityBindContext,
-  ): Promise<{ ecdh: Uint8Array<ArrayBuffer>; sign: Uint8Array<ArrayBuffer> }> {
+  ): Promise<RawPrivateKeys> {
     const blob = JSON.parse(encPrivate);
     let additionalData: Uint8Array<ArrayBuffer>;
     if (blob?.v === 2) {
@@ -301,7 +370,7 @@ const SeresCrypto = (() => {
     const plainBytes = new Uint8Array(plain);
     try {
       const keys = JSON.parse(decoder.decode(plainBytes));
-      return { ecdh: fromB64(keys.ecdh), sign: fromB64(keys.sign) };
+      return { ecdh: fromB64(keys.ecdh), sign: fromB64(keys.sign), kem: parseKemSeed(keys.kem) };
     } finally {
       plainBytes.fill(0);
     }
@@ -319,15 +388,23 @@ const SeresCrypto = (() => {
     ]);
     const pub_ecdh = toB64(ecdhPub);
     const pub_sign = toB64(signPub);
-    return {
-      pub_ecdh,
-      pub_sign,
-      enc_private: await encryptPrivateKeys(ecdhPriv, signPriv, wrapKey, {
-        userId,
-        pubEcdh: pub_ecdh,
-        pubSign: pub_sign,
-      }),
-    };
+    const kemSeed = pqAvailable() ? randomBytes(KEM_SEED_BYTES) : null;
+    try {
+      return {
+        pub_ecdh,
+        pub_sign,
+        enc_private: await encryptPrivateKeys(
+          ecdhPriv,
+          signPriv,
+          wrapKey,
+          { userId, pubEcdh: pub_ecdh, pubSign: pub_sign },
+          STORED_IDENTITY_VERSION,
+          kemSeed,
+        ),
+      };
+    } finally {
+      kemSeed?.fill(0);
+    }
   }
 
   /** Decrypts the private keys and imports them as non-extractable keys. */
@@ -345,7 +422,7 @@ const SeresCrypto = (() => {
   /** Imports the private keys as non-extractable keys without persisting raw key material. */
   async function identityFromRaw(
     userId: string,
-    raw: { ecdh: Uint8Array<ArrayBuffer>; sign: Uint8Array<ArrayBuffer> },
+    raw: RawPrivateKeys,
     pubEcdh: string,
     pubSign: string,
   ): Promise<SeresIdentity> {
@@ -356,10 +433,162 @@ const SeresCrypto = (() => {
       }
       const ecdhPriv = await subtle.importKey("pkcs8", raw.ecdh, ECDH, false, ["deriveBits"]);
       const signPriv = await subtle.importKey("pkcs8", raw.sign, ECDSA, false, ["sign"]);
-      return { userId, ecdhPriv, signPriv, pubEcdh: derived.pubEcdh, pubSign: derived.pubSign };
+      const identity: SeresIdentity = { userId, ecdhPriv, signPriv, pubEcdh: derived.pubEcdh, pubSign: derived.pubSign };
+      if (raw.kem) {
+        const kem = await kemKeyFromSeed(raw.kem, signPriv, derived.pubEcdh);
+        if (kem) identity.kem = kem;
+      }
+      return identity;
     } finally {
-      raw.ecdh.fill(0);
-      raw.sign.fill(0);
+      wipeRaw(raw);
+    }
+  }
+
+  // ------------------------------------------------------- post-quantum key
+
+  function pqAvailable(): boolean {
+    return typeof SeresPQ !== "undefined" && !!SeresPQ && typeof SeresPQ.encapsulate === "function";
+  }
+
+  function kemSigningInput(pubEcdh: string, pubKem: string) {
+    return encoder.encode(["seres-kem-v1", pubEcdh, pubKem].join("\n"));
+  }
+
+  /** Turns an ML-KEM seed into the key kept on this device (seed encrypted, public key signed). */
+  async function kemKeyFromSeed(
+    seed: Uint8Array<ArrayBuffer>,
+    signPriv: CryptoKey,
+    pubEcdh: string,
+  ): Promise<SeresKemKey | undefined> {
+    if (!pqAvailable() || seed.length !== KEM_SEED_BYTES) return undefined;
+    const pair = SeresPQ!.keygen(seed);
+    pair.secretKey.fill(0);
+    const pub = toB64(pair.publicKey);
+    const sig = await subtle.sign({ name: "ECDSA", hash: "SHA-256" }, signPriv, kemSigningInput(pubEcdh, pub));
+    const seedKey = await subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+    const iv = randomBytes(12);
+    const ct = await subtle.encrypt({ name: "AES-GCM", iv, additionalData: encoder.encode("seres-kem-seed-v1|" + pub) }, seedKey, seed);
+    return { pub, sig: toB64(sig), seedKey, iv: toB64(iv), ct: toB64(ct) };
+  }
+
+  async function kemSeed(kem: SeresKemKey): Promise<Uint8Array<ArrayBuffer>> {
+    return new Uint8Array(
+      await subtle.decrypt(
+        { name: "AES-GCM", iv: fromB64(kem.iv), additionalData: encoder.encode("seres-kem-seed-v1|" + kem.pub) },
+        kem.seedKey,
+        fromB64(kem.ct),
+      ),
+    );
+  }
+
+  const kemSecretCache = new Map<string, Promise<Uint8Array>>();
+
+  function kemSecretKey(kem: SeresKemKey): Promise<Uint8Array> {
+    let secret = kemSecretCache.get(kem.pub);
+    if (!secret) {
+      secret = (async () => {
+        if (!pqAvailable()) throw new Error("Post-quantum encryption is not available");
+        const seed = await kemSeed(kem);
+        try {
+          const pair = SeresPQ!.keygen(seed);
+          if (toB64(pair.publicKey) !== kem.pub) throw new Error("ML-KEM key does not match");
+          return pair.secretKey;
+        } finally {
+          seed.fill(0);
+        }
+      })();
+      kemSecretCache.set(kem.pub, secret);
+      secret.catch(() => kemSecretCache.delete(kem.pub));
+    }
+    return secret;
+  }
+
+  const kemSigCache = new Map<string, Promise<boolean>>();
+
+  /** The member's ML-KEM public key, if it is there and signed by the member's own signing key. */
+  async function verifiedKemPub(member: {
+    pub_ecdh: string;
+    pub_sign?: string | null;
+    pub_kem?: string | null;
+    kem_sig?: string | null;
+  }): Promise<string | null> {
+    if (!pqAvailable() || !member.pub_kem || !member.kem_sig || !member.pub_sign) return null;
+    const cacheKey = [member.pub_sign, member.pub_ecdh, member.pub_kem, member.kem_sig].join("|");
+    let ok = kemSigCache.get(cacheKey);
+    if (!ok) {
+      ok = (async () => {
+        try {
+          if (fromB64(member.pub_kem!).length !== KEM_PUBLIC_BYTES) return false;
+          return await subtle.verify(
+            { name: "ECDSA", hash: "SHA-256" },
+            await importSignPublic(member.pub_sign!),
+            fromB64(member.kem_sig!),
+            kemSigningInput(member.pub_ecdh, member.pub_kem!),
+          );
+        } catch {
+          return false;
+        }
+      })();
+      kemSigCache.set(cacheKey, ok);
+    }
+    return (await ok) ? member.pub_kem : null;
+  }
+
+  /** What the server publishes for this device's ML-KEM key, or null without one. */
+  function kemPublic(identity: SeresIdentity | null | undefined): { pub_kem: string; kem_sig: string } | null {
+    return identity?.kem ? { pub_kem: identity.kem.pub, kem_sig: identity.kem.sig } : null;
+  }
+
+  /** Format of a stored enc_private blob (2 or 1). */
+  function storedIdentityVersion(encPrivate: string): 1 | 2 {
+    try {
+      return JSON.parse(encPrivate)?.v === 2 ? 2 : 1;
+    } catch {
+      return 1;
+    }
+  }
+
+  /**
+   * Password login: unlocks the keys and makes sure the account has an ML-KEM
+   * key. When enc_private has none yet, it takes the one this browser still
+   * has for the published public key (an older app may have stored the
+   * password change without it), or makes a new one, and returns the new
+   * enc_private to store.
+   */
+  async function unlockIdentityWithKem(
+    userId: string,
+    encPrivate: string,
+    wrapKey: CryptoKey,
+    pubEcdh: string,
+    pubSign: string,
+    publishedKem?: string | null,
+    previous?: SeresIdentity | null,
+  ): Promise<{ identity: SeresIdentity; encPrivate?: string }> {
+    const context = { userId, pubEcdh, pubSign };
+    const raw = await decryptPrivateKeys(encPrivate, wrapKey, context);
+    if (raw.kem || !pqAvailable()) {
+      return { identity: await identityFromRaw(userId, raw, pubEcdh, pubSign) };
+    }
+    let seed: Uint8Array<ArrayBuffer> | null = null;
+    try {
+      if (
+        previous?.kem &&
+        publishedKem &&
+        previous.kem.pub === publishedKem &&
+        previous.userId === userId &&
+        previous.pubEcdh === pubEcdh
+      ) {
+        seed = await kemSeed(previous.kem).catch(() => null);
+      }
+      if (!seed) seed = randomBytes(KEM_SEED_BYTES);
+      const version = storedIdentityVersion(encPrivate);
+      const updated = await encryptPrivateKeys(raw.ecdh, raw.sign, wrapKey, context, version, seed);
+      raw.kem = seed;
+      seed = null;
+      return { identity: await identityFromRaw(userId, raw, pubEcdh, pubSign), encPrivate: updated };
+    } finally {
+      seed?.fill(0);
+      wipeRaw(raw);
     }
   }
 
@@ -434,6 +663,10 @@ const SeresCrypto = (() => {
     return encoder.encode(["seres-link-seal-v2", userId, devicePub, epub, ecdhB64, signB64].join("\n"));
   }
 
+  function linkKemSigningInput(userId: string, devicePub: string, epub: string, kem: string) {
+    return encoder.encode(["seres-link-kem-v1", userId, devicePub, epub, kem].join("\n"));
+  }
+
   function linkTrustAad(userId: string, devicePub: string, epub: string) {
     return encoder.encode(["seres-link-trust-v1", userId, devicePub, epub].join("|"));
   }
@@ -469,6 +702,7 @@ const SeresCrypto = (() => {
       const iv = randomBytes(12);
       const ecdhB64 = toB64(raw.ecdh);
       const signB64 = toB64(raw.sign);
+      const kemB64 = raw.kem ? toB64(raw.kem) : "";
       if (legacy) {
         const plainV1 = encoder.encode(JSON.stringify({ ecdh: ecdhB64, sign: signB64 }));
         try {
@@ -483,9 +717,18 @@ const SeresCrypto = (() => {
         identity.signPriv,
         linkSigningInput(identity.userId, devicePub, epub, ecdhB64, signB64),
       );
-      const plain = encoder.encode(
-        JSON.stringify({ v: 2, ecdh: ecdhB64, sign: signB64, sig: toB64(sigBytes) }),
-      );
+      const sealedKeys: Record<string, unknown> = { v: 2, ecdh: ecdhB64, sign: signB64, sig: toB64(sigBytes) };
+      if (kemB64) {
+        // Separate signature: older web versions check "sig" over ecdh/sign only.
+        const kemSig = await subtle.sign(
+          { name: "ECDSA", hash: "SHA-256" },
+          identity.signPriv,
+          linkKemSigningInput(identity.userId, devicePub, epub, kemB64),
+        );
+        sealedKeys.kem = kemB64;
+        sealedKeys.kem_sig = toB64(kemSig);
+      }
+      const plain = encoder.encode(JSON.stringify(sealedKeys));
       let sealed: SeresSealedIdentity;
       try {
         const ct = await subtle.encrypt(
@@ -514,8 +757,7 @@ const SeresCrypto = (() => {
       }
       return sealed;
     } finally {
-      raw.ecdh.fill(0);
-      raw.sign.fill(0);
+      wipeRaw(raw);
     }
   }
 
@@ -562,7 +804,7 @@ const SeresCrypto = (() => {
         throw error;
       }
     }
-    let keys: { v?: number; ecdh: string; sign: string; sig?: string };
+    let keys: { v?: number; ecdh: string; sign: string; sig?: string; kem?: string; kem_sig?: string };
     try {
       keys = JSON.parse(decoder.decode(plain));
     } finally {
@@ -581,9 +823,22 @@ const SeresCrypto = (() => {
       linkSigningInput(userId, devicePub, sealed.epub, keys.ecdh, keys.sign),
     );
     if (!verified) throw new Error("Invalid sealed identity signature");
+    let kem: Uint8Array<ArrayBuffer> | undefined;
+    if (typeof keys.kem === "string" && typeof keys.kem_sig === "string") {
+      const kemOk = await subtle
+        .verify(
+          { name: "ECDSA", hash: "SHA-256" },
+          await importSignPublic(signerPub),
+          fromB64(keys.kem_sig),
+          linkKemSigningInput(userId, devicePub, sealed.epub, keys.kem),
+        )
+        .catch(() => false);
+      // Without a valid signature the keys still work, just without ML-KEM.
+      if (kemOk) kem = parseKemSeed(keys.kem);
+    }
     return identityFromRaw(
       userId,
-      { ecdh: fromB64(keys.ecdh), sign: fromB64(keys.sign) },
+      { ecdh: fromB64(keys.ecdh), sign: fromB64(keys.sign), kem },
       pubEcdh,
       pubSign,
     );
@@ -635,10 +890,9 @@ const SeresCrypto = (() => {
   ): Promise<string> {
     const raw = await decryptPrivateKeys(encPrivate, oldWrapKey, context);
     try {
-      return await encryptPrivateKeys(raw.ecdh, raw.sign, newWrapKey, context);
+      return await encryptPrivateKeys(raw.ecdh, raw.sign, newWrapKey, context, STORED_IDENTITY_VERSION, raw.kem);
     } finally {
-      raw.ecdh.fill(0);
-      raw.sign.fill(0);
+      wipeRaw(raw);
     }
   }
 
@@ -682,6 +936,7 @@ const SeresCrypto = (() => {
       signPriv: identity.signPriv,
       pubEcdh: identity.pubEcdh,
       pubSign: identity.pubSign,
+      ...(identity.kem ? { kem: identity.kem } : {}),
     };
   }
 
@@ -774,6 +1029,11 @@ const SeresCrypto = (() => {
   }
 
   async function clearIdentities(): Promise<void> {
+    // Expanded ML-KEM secret keys kept in memory for this page.
+    for (const secret of kemSecretCache.values()) {
+      secret.then((key) => key.fill(0)).catch(() => {});
+    }
+    kemSecretCache.clear();
     try {
       await withStore("readwrite", (store) => store.clear());
     } catch {
@@ -834,6 +1094,97 @@ const SeresCrypto = (() => {
       key.catch(() => pairKeyCache.delete(cacheKey));
     }
     return key;
+  }
+
+  /**
+   * Hybrid wrap key: HKDF over the ECDH secret and the ML-KEM secret, salted
+   * with the ML-KEM public key and ciphertext, so an attacker needs both.
+   */
+  async function hybridWrapKey(
+    identity: SeresIdentity,
+    otherPubEcdh: string,
+    kemSecret: Uint8Array,
+    kemCipherText: Uint8Array,
+    kemPub: string,
+    label: "key" | "share",
+    messageId: string,
+    recipientId: string,
+  ): Promise<CryptoKey> {
+    const pub = await importEcdhPublic(otherPubEcdh);
+    const shared = new Uint8Array(await subtle.deriveBits({ name: "ECDH", public: pub }, identity.ecdhPriv, 256));
+    const ikm = new Uint8Array(shared.length + kemSecret.length);
+    ikm.set(shared, 0);
+    ikm.set(kemSecret, shared.length);
+    shared.fill(0);
+    try {
+      const prefix = encoder.encode("seres-pq-v1\n");
+      const pubBytes = fromB64(kemPub);
+      const saltInput = new Uint8Array(prefix.length + pubBytes.length + kemCipherText.length);
+      saltInput.set(prefix, 0);
+      saltInput.set(pubBytes, prefix.length);
+      saltInput.set(kemCipherText, prefix.length + pubBytes.length);
+      const salt = await subtle.digest("SHA-256", saltInput);
+      const hkdf = await subtle.importKey("raw", ikm, "HKDF", false, ["deriveKey"]);
+      return await subtle.deriveKey(
+        {
+          name: "HKDF",
+          hash: "SHA-256",
+          salt,
+          info: encoder.encode(["seres-pq-wrap-v1", label, messageId, recipientId].join("|")),
+        },
+        hkdf,
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["encrypt", "decrypt"],
+      );
+    } finally {
+      ikm.fill(0);
+    }
+  }
+
+  /** Sender side: a fresh ML-KEM encapsulation to the recipient, and the hybrid key from it. */
+  async function hybridWrapKeyFor(
+    identity: SeresIdentity,
+    recipient: { id: string; pub_ecdh: string },
+    recipientKemPub: string,
+    label: "key" | "share",
+    messageId: string,
+  ): Promise<{ key: CryptoKey; kem: string }> {
+    const { cipherText, sharedSecret } = SeresPQ!.encapsulate(fromB64(recipientKemPub));
+    try {
+      const key = await hybridWrapKey(
+        identity,
+        recipient.pub_ecdh,
+        sharedSecret,
+        cipherText,
+        recipientKemPub,
+        label,
+        messageId,
+        recipient.id,
+      );
+      return { key, kem: toB64(cipherText) };
+    } finally {
+      sharedSecret.fill(0);
+    }
+  }
+
+  /** Recipient side: opens the ML-KEM ciphertext with this account's key. */
+  async function hybridUnwrapKey(
+    identity: SeresIdentity,
+    otherPubEcdh: string,
+    kemB64: string,
+    label: "key" | "share",
+    messageId: string,
+  ): Promise<CryptoKey> {
+    if (!identity.kem) throw new Error("This device has no post-quantum key");
+    const cipherText = fromB64(kemB64);
+    if (cipherText.length !== KEM_CIPHERTEXT_BYTES) throw new Error("Invalid ML-KEM ciphertext");
+    const secret = SeresPQ!.decapsulate(cipherText, await kemSecretKey(identity.kem));
+    try {
+      return await hybridWrapKey(identity, otherPubEcdh, secret, cipherText, identity.kem.pub, label, messageId, identity.userId);
+    } finally {
+      secret.fill(0);
+    }
   }
 
   /** Hex fingerprint of a user's identity keys. */
@@ -915,16 +1266,29 @@ const SeresCrypto = (() => {
       encoder.encode(JSON.stringify(content)),
     );
     const keys: Record<string, { iv: string; k: string }> = {};
-    for (const member of members) {
-      const wrapIv = randomBytes(12);
-      const wrapped = await subtle.encrypt(
-        { name: "AES-GCM", iv: wrapIv, additionalData: keyAad(messageId, member.id) },
-        await pairKey(identity, member.pub_ecdh),
-        rawKey,
-      );
-      keys[member.id] = { iv: toB64(wrapIv), k: toB64(wrapped) };
+    const kem: Record<string, string> = {};
+    try {
+      for (const member of members) {
+        const wrapIv = randomBytes(12);
+        const kemPub = await verifiedKemPub(member);
+        let wrapKey: CryptoKey;
+        if (kemPub) {
+          const hybrid = await hybridWrapKeyFor(identity, member, kemPub, "key", messageId);
+          wrapKey = hybrid.key;
+          kem[member.id] = hybrid.kem;
+        } else {
+          wrapKey = await pairKey(identity, member.pub_ecdh);
+        }
+        const wrapped = await subtle.encrypt(
+          { name: "AES-GCM", iv: wrapIv, additionalData: keyAad(messageId, member.id) },
+          wrapKey,
+          rawKey,
+        );
+        keys[member.id] = { iv: toB64(wrapIv), k: toB64(wrapped) };
+      }
+    } finally {
+      rawKey.fill(0);
     }
-    rawKey.fill(0);
     const ivB64 = toB64(iv);
     const ctB64 = toB64(ct);
     const sig = await subtle.sign(
@@ -932,7 +1296,15 @@ const SeresCrypto = (() => {
       identity.signPriv,
       signingInput(chatId, messageId, identity.userId, ivB64, ctB64, keys),
     );
-    return { v: 1, iv: ivB64, ct: ctB64, sig: toB64(sig), keys };
+    const envelope: SeresEnvelope = { v: 1, iv: ivB64, ct: ctB64, sig: toB64(sig), keys };
+    if (Object.keys(kem).length) envelope.kem = kem;
+    return envelope;
+  }
+
+  /** True when the key of this message for this account was wrapped post-quantum. */
+  function isPostQuantum(envelope: SeresEnvelope | null | undefined, userId: string): boolean {
+    const kem = envelope?.kem;
+    return !!kem && typeof kem === "object" && Object.prototype.hasOwnProperty.call(kem, userId) && typeof kem[userId] === "string";
   }
 
   async function verifyEnvelope(chatId: string, messageId: string, sender: SeresPublicKeys, envelope: SeresEnvelope) {
@@ -957,9 +1329,13 @@ const SeresCrypto = (() => {
     for (const entry of shares) {
       if (!entry || !entry.from_pub || !entry.iv || !entry.k) continue;
       try {
+        const key =
+          typeof entry.kem === "string" && entry.kem
+            ? await hybridUnwrapKey(identity, entry.from_pub, entry.kem, "share", messageId)
+            : await pairKey(identity, entry.from_pub);
         return await subtle.decrypt(
           { name: "AES-GCM", iv: fromB64(entry.iv), additionalData: shareAad(messageId, identity.userId) },
-          await pairKey(identity, entry.from_pub),
+          key,
           fromB64(entry.k),
         );
       } catch {
@@ -969,9 +1345,12 @@ const SeresCrypto = (() => {
     if (envelope.keys && Object.prototype.hasOwnProperty.call(envelope.keys, identity.userId)) {
       const mine = envelope.keys[identity.userId];
       if (mine) {
+        const key = isPostQuantum(envelope, identity.userId)
+          ? await hybridUnwrapKey(identity, sender.pub_ecdh, envelope.kem![identity.userId], "key", messageId)
+          : await pairKey(identity, sender.pub_ecdh);
         return subtle.decrypt(
           { name: "AES-GCM", iv: fromB64(mine.iv), additionalData: keyAad(messageId, identity.userId) },
-          await pairKey(identity, sender.pub_ecdh),
+          key,
           fromB64(mine.k),
         );
       }
@@ -1009,23 +1388,28 @@ const SeresCrypto = (() => {
     messageId: string,
     sender: SeresPublicKeys,
     envelope: SeresEnvelope,
-    recipient: { id: string; pub_ecdh: string },
+    recipient: { id: string; pub_ecdh: string; pub_sign?: string | null; pub_kem?: string | null; kem_sig?: string | null },
     ownShare?: SeresSharedKey | SeresSharedKey[] | null,
-  ): Promise<{ iv: string; k: string }> {
+  ): Promise<{ iv: string; k: string; kem?: string }> {
     if (!envelope.keys || !Object.prototype.hasOwnProperty.call(envelope.keys, recipient.id)) {
       throw new Error("Recipient is not in message envelope");
     }
     // Never pass on a message whose signature doesn't hold.
     await verifyEnvelope(chatId, messageId, sender, envelope);
     const rawKey = new Uint8Array(await messageKeyBytes(identity, messageId, sender, envelope, ownShare));
-    const iv = randomBytes(12);
-    const wrapped = await subtle.encrypt(
-      { name: "AES-GCM", iv, additionalData: shareAad(messageId, recipient.id) },
-      await pairKey(identity, recipient.pub_ecdh),
-      rawKey,
-    );
-    rawKey.fill(0);
-    return { iv: toB64(iv), k: toB64(wrapped) };
+    try {
+      const iv = randomBytes(12);
+      const kemPub = await verifiedKemPub(recipient);
+      const hybrid = kemPub ? await hybridWrapKeyFor(identity, recipient, kemPub, "share", messageId) : null;
+      const wrapped = await subtle.encrypt(
+        { name: "AES-GCM", iv, additionalData: shareAad(messageId, recipient.id) },
+        hybrid ? hybrid.key : await pairKey(identity, recipient.pub_ecdh),
+        rawKey,
+      );
+      return hybrid ? { iv: toB64(iv), k: toB64(wrapped), kem: hybrid.kem } : { iv: toB64(iv), k: toB64(wrapped) };
+    } finally {
+      rawKey.fill(0);
+    }
   }
 
   // ------------------------------------------------------------------ calls
@@ -1118,17 +1502,20 @@ const SeresCrypto = (() => {
             slot: code.slice(0, 4),
             kdf_salt: salt,
             auth_hash: keys.authHash,
-            enc_private: await encryptPrivateKeys(raw.ecdh, raw.sign, keys.wrapKey, {
-              pubEcdh: context?.pubEcdh,
-              pubSign: context?.pubSign,
-            }),
+            enc_private: await encryptPrivateKeys(
+              raw.ecdh,
+              raw.sign,
+              keys.wrapKey,
+              { pubEcdh: context?.pubEcdh, pubSign: context?.pubSign },
+              STORED_IDENTITY_VERSION,
+              raw.kem,
+            ),
           };
         }),
       );
       return { codes, stored };
     } finally {
-      raw.ecdh.fill(0);
-      raw.sign.fill(0);
+      wipeRaw(raw);
     }
   }
 
@@ -1165,6 +1552,8 @@ const SeresCrypto = (() => {
     identityFromRaw,
     createKeyBundle,
     unlockIdentity,
+    unlockIdentityWithKem,
+    kemPublic,
     newLinkKeyPair,
     linkPubHash,
     linkCheckCode,
@@ -1182,6 +1571,7 @@ const SeresCrypto = (() => {
     safetyNumber,
     encryptMessage,
     decryptMessage,
+    isPostQuantum,
     shareMessageKey,
     signCall,
     verifyCall,

@@ -59,11 +59,11 @@
         }
         if (res.data.two_factor) {
             // Password is right; the session starts after the second factor.
-            twofa = { ...res.data.two_factor, nameomail, wrapKey };
+            twofa = { ...res.data.two_factor, nameomail, wrapKey, authHash };
             showTwofa();
             return;
         }
-        await finishLogin(res.data.user, wrapKey, {}, !!res.data.approval_required);
+        await finishLogin(res.data.user, wrapKey, {}, !!res.data.approval_required, authHash);
     }
     // ------------------------------------------------------------------ 2FA
     let twofa = null;
@@ -99,8 +99,9 @@
                 throw new Error(res.status === 429 ? res.data.message : t("twofa.wrong"));
             }
             const wrapKey = current.wrapKey;
+            const authHash = current.authHash;
             twofa = null;
-            await finishLogin(res.data.user, wrapKey, {}, !!res.data.approval_required);
+            await finishLogin(res.data.user, wrapKey, {}, !!res.data.approval_required, authHash);
         }
         catch (error) {
             const message = error instanceof Error ? error.message : t("common.unreachable");
@@ -146,7 +147,9 @@
      * Unlocks the private keys after a successful login and opens the chats.
      * With a main device on the account, the login first waits until it is allowed there.
      */
-    async function finishLogin(user, wrapKey, extraParams = {}, waitForMain = false) {
+    async function finishLogin(user, wrapKey, extraParams = {}, waitForMain = false, 
+    // Proves the password to the server when the post-quantum key is stored.
+    authHash) {
         let pendingWrapKey = wrapKey;
         try {
             let resolvedUser = user;
@@ -164,14 +167,24 @@
                 resolvedUser = meData.user;
             }
             let identity;
+            let upgradedEncPrivate;
+            // The ML-KEM key this browser had for the account, in case an older app
+            // changed the password and stored the keys without it.
+            const previous = await SeresCrypto.loadIdentity(resolvedUser.id).catch(() => null);
             try {
-                identity = await SeresCrypto.unlockIdentity(resolvedUser.id, resolvedUser.enc_private, pendingWrapKey, resolvedUser.pub_ecdh, resolvedUser.pub_sign);
+                const unlocked = await SeresCrypto.unlockIdentityWithKem(resolvedUser.id, resolvedUser.enc_private, pendingWrapKey, resolvedUser.pub_ecdh, resolvedUser.pub_sign, resolvedUser.pub_kem, previous);
+                identity = unlocked.identity;
+                upgradedEncPrivate = unlocked.encPrivate;
             }
             catch {
                 if (waitForMain)
                     showPanel("login");
                 await fetch("/api/logout", { method: "POST", credentials: "include" }).catch(() => { });
                 throw new Error(t("login.unlockFailed"));
+            }
+            if (!(await publishKemKey(identity, resolvedUser, upgradedEncPrivate, authHash))) {
+                // Not stored on the server: leave it out so this device stays classic.
+                delete identity.kem;
             }
             await SeresCrypto.clearIdentities();
             await SeresCrypto.saveIdentity(identity);
@@ -181,6 +194,27 @@
         finally {
             pendingWrapKey = null;
         }
+    }
+    /**
+     * Publishes the account's ML-KEM public key and marks this device as able to
+     * read post-quantum messages. A new key (or one that differs from the
+     * published one) needs the password proof; a new enc_private goes with it.
+     * Returns false when the key could not be stored.
+     */
+    async function publishKemKey(identity, user, encPrivate, authHash) {
+        const pub = SeresCrypto.kemPublic(identity);
+        if (!pub)
+            return false;
+        const changed = pub.pub_kem !== user.pub_kem;
+        if ((changed || encPrivate) && !authHash)
+            return false;
+        const body = { ...pub };
+        if (changed || encPrivate)
+            body.auth_hash = authHash;
+        if (encPrivate)
+            body.enc_private = encPrivate;
+        const res = await postJson("/api/keys/kem", body).catch(() => null);
+        return !!res?.ok;
     }
     function openChats(extraParams = {}) {
         const params = new URLSearchParams({ login: "true", ...extraParams });
@@ -333,7 +367,7 @@
                 // Without codes they can still be created later in the settings.
                 await new Promise((resolve) => SeresCodes.show(created.codes, username, resolve));
             }
-            await finishLogin(res.data.user, wrapKey);
+            await finishLogin(res.data.user, wrapKey, {}, false, authHash);
             return "ok";
         }
         catch (error) {
@@ -415,7 +449,7 @@
                     /* codes can still be created later in the settings */
                 }
             }
-            await finishLogin(user, wrapKey, {}, !!res.data.approval_required);
+            await finishLogin(user, wrapKey, {}, !!res.data.approval_required, authHash);
         }
         catch (error) {
             warning.textContent = error instanceof Error ? error.message : t("common.unreachable");
@@ -761,7 +795,7 @@
             catch {
                 /* codes can still be created later in the settings */
             }
-            await finishLogin(user, wrapKey, { recovered: "mail" });
+            await finishLogin(user, wrapKey, { recovered: "mail" }, false, authHash);
         }
         catch (error) {
             warning.textContent = error instanceof Error ? error.message : t("common.unreachable");
@@ -833,7 +867,7 @@
             });
             if (!reset.ok)
                 throw new Error(reset.status === 429 ? reset.data.message : t("recover.failed"));
-            await finishLogin(reset.data.user, newKeys.wrapKey, { recovered: "code" });
+            await finishLogin(reset.data.user, newKeys.wrapKey, { recovered: "code" }, false, newKeys.authHash);
         }
         catch (error) {
             warning.textContent = error instanceof Error ? error.message : t("common.unreachable");

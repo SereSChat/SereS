@@ -810,6 +810,102 @@ test("#65: linkPubHash returns full SHA-256 base64url digest and login embeds #k
   assert.match(qrPayload, /[&#]k=[A-Za-z0-9_-]{43}/, `Expected k=<pubHash> in QR, got ${qrPayload}`);
 });
 
+// =========================================================================
+// Post-quantum (hybrid P-256 + ML-KEM-768) message keys
+// =========================================================================
+
+function pqMember(account) {
+  const kem = account.SeresCrypto.kemPublic(account.identity);
+  return {
+    id: account.userId,
+    pub_ecdh: account.bundle.pub_ecdh,
+    pub_sign: account.bundle.pub_sign,
+    pub_kem: kem ? kem.pub_kem : null,
+    kem_sig: kem ? kem.kem_sig : null,
+  };
+}
+
+test("post-quantum: hybrid wrap for members with a signed ML-KEM key, classic for the rest", async () => {
+  const env = createDomEnv();
+  env.loadScripts(["pqc.js", "crypto.js"]);
+  const C = env.window.SeresCrypto;
+  const alice = { ...(await makeUserAccount(C, "u-alice", "strongpassword1")), SeresCrypto: C };
+  const bob = { ...(await makeUserAccount(C, "u-bob", "strongpassword2")), SeresCrypto: C };
+  const carol = { ...(await makeUserAccount(C, "u-carol", "strongpassword3")), SeresCrypto: C };
+  assert.ok(C.kemPublic(bob.identity), "new accounts get an ML-KEM key");
+  // Carol's devices can't read post-quantum messages: the server sends no key for her.
+  const members = [pqMember(alice), pqMember(bob), { ...pqMember(carol), pub_kem: null, kem_sig: null }];
+  const envelope = await C.encryptMessage(alice.identity, "c1", "m1", { text: "hi" }, members);
+  assert.ok(C.isPostQuantum(envelope, "u-bob"));
+  assert.ok(!C.isPostQuantum(envelope, "u-carol"));
+  assert.equal(envelope.kem["u-bob"].length, 1452);
+  for (const reader of [alice, bob, carol]) {
+    const content = await C.decryptMessage(reader.identity, "c1", "m1", members[0], envelope);
+    assert.equal(content.text, "hi");
+  }
+  // An old client (no pqc.js) still verifies and reads its own classic entry.
+  const oldEnv = createDomEnv();
+  oldEnv.loadScripts(["crypto.js"]);
+  const O = oldEnv.window.SeresCrypto;
+  const carolOld = await O.unlockIdentity("u-carol", carol.bundle.enc_private, carol.wrapKey, carol.bundle.pub_ecdh, carol.bundle.pub_sign);
+  const fromOld = await O.decryptMessage(carolOld, "c1", "m1", members[0], JSON.parse(JSON.stringify(envelope)));
+  assert.equal(fromOld.text, "hi");
+  // Without the ML-KEM part the hybrid entry can't be opened.
+  const stripped = JSON.parse(JSON.stringify(envelope));
+  delete stripped.kem;
+  await assert.rejects(C.decryptMessage(bob.identity, "c1", "m1", members[0], stripped));
+  // A key whose signature doesn't belong to the member is ignored (classic wrap).
+  const forged = { ...pqMember(bob), kem_sig: pqMember(carol).kem_sig };
+  const classic = await C.encryptMessage(alice.identity, "c1", "m2", { text: "x" }, [forged]);
+  assert.ok(!C.isPostQuantum(classic, "u-bob"));
+  assert.equal(classic.kem, undefined);
+  // Key shares (after a reset) are hybrid too when the recipient has a key.
+  const share = await C.shareMessageKey(alice.identity, "c1", "m1", members[0], envelope, pqMember(bob));
+  assert.equal(typeof share.kem, "string");
+  const viaShare = await C.decryptMessage(bob.identity, "c1", "m1", members[0], stripped, [{ ...share, from_pub: alice.bundle.pub_ecdh }]);
+  assert.equal(viaShare.text, "hi");
+});
+
+test("post-quantum: the ML-KEM seed travels in enc_private, password changes, codes and web links", async () => {
+  const env = createDomEnv();
+  env.loadScripts(["pqc.js", "crypto.js"]);
+  const C = env.window.SeresCrypto;
+  const alice = await makeUserAccount(C, "u-alice", "strongpassword1");
+  const pub = C.kemPublic(alice.identity).pub_kem;
+  const ctx = { userId: "u-alice", pubEcdh: alice.bundle.pub_ecdh, pubSign: alice.bundle.pub_sign };
+  const other = await C.deriveAccountKeys("newpassword123", C.newSalt(), 100000);
+  const rewrapped = await C.rewrapPrivateKeys(alice.bundle.enc_private, alice.wrapKey, other.wrapKey, ctx);
+  const again = await C.unlockIdentity("u-alice", rewrapped, other.wrapKey, ctx.pubEcdh, ctx.pubSign);
+  assert.equal(C.kemPublic(again).pub_kem, pub);
+  const codes = await C.createRecoveryCodes(alice.bundle.enc_private, alice.wrapKey, ctx);
+  const parsed = C.normalizeCode(codes.codes[0]);
+  const codeKeys = await C.deriveCodeKeys(parsed.code, codes.stored[0].kdf_salt);
+  const fromCode = await C.unlockIdentity("u-alice", codes.stored[0].enc_private, codeKeys.wrapKey, ctx.pubEcdh, ctx.pubSign);
+  assert.equal(C.kemPublic(fromCode).pub_kem, pub);
+  const link = await C.newLinkKeyPair();
+  const sealed = await C.sealPrivateKeys(alice.bundle.enc_private, alice.wrapKey, link.pub, alice.identity);
+  const linked = await C.openSealedIdentity("u-alice", link.privateKey, sealed, ctx.pubEcdh, ctx.pubSign);
+  assert.equal(C.kemPublic(linked).pub_kem, pub);
+  const legacy = await C.sealPrivateKeys(alice.bundle.enc_private, alice.wrapKey, link.pub, alice.identity, true);
+  const linkedApp = await C.openSealedIdentity("u-alice", link.privateKey, legacy, ctx.pubEcdh, ctx.pubSign);
+  assert.equal(C.kemPublic(linkedApp), null, "format 1 for the apps carries no ML-KEM key");
+
+  // Keys stored without the seed (an older app changed the password): the
+  // login reuses this browser's key for the published one, or makes a new one.
+  const raw = await C.decryptPrivateKeys(alice.bundle.enc_private, alice.wrapKey, ctx);
+  assert.equal(raw.kem.length, 64);
+  const noKem = await C.encryptPrivateKeys(raw.ecdh, raw.sign, alice.wrapKey, ctx);
+  const reused = await C.unlockIdentityWithKem("u-alice", noKem, alice.wrapKey, ctx.pubEcdh, ctx.pubSign, pub, alice.identity);
+  assert.equal(C.kemPublic(reused.identity).pub_kem, pub);
+  assert.equal(typeof reused.encPrivate, "string");
+  const check = await C.unlockIdentity("u-alice", reused.encPrivate, alice.wrapKey, ctx.pubEcdh, ctx.pubSign);
+  assert.equal(C.kemPublic(check).pub_kem, pub);
+  const fresh = await C.unlockIdentityWithKem("u-alice", noKem, alice.wrapKey, ctx.pubEcdh, ctx.pubSign, null, null);
+  assert.notEqual(C.kemPublic(fresh.identity).pub_kem, pub);
+  const unchanged = await C.unlockIdentityWithKem("u-alice", alice.bundle.enc_private, alice.wrapKey, ctx.pubEcdh, ctx.pubSign, pub, null);
+  assert.equal(unchanged.encPrivate, undefined);
+});
+
 test("#65: sealPrivateKeys signs SeresSealedIdentity + binds userId/devicePub AAD, openSealedIdentity verifies", async () => {
   const env = loadCryptoEnv();
   const SeresCrypto = env.window.SeresCrypto;

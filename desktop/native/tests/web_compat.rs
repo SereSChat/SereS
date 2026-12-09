@@ -41,6 +41,7 @@ fn public(f: &Value, name: &str) -> PublicKeys {
         id: s(a, &["id"]).into(),
         pub_ecdh: s(a, &["pub_ecdh"]).into(),
         pub_sign: s(a, &["pub_sign"]).into(),
+        ..Default::default()
     }
 }
 
@@ -155,11 +156,13 @@ fn shares_a_key_only_with_members_of_the_message() {
         iv: wrapped.iv.clone(),
         k: to_b64(b"0123456789abcdef0123456789abcdef"),
         from_pub: alice.pub_ecdh.clone(),
+        kem: None,
     };
     let good = SharedKey {
         iv: wrapped.iv,
         k: wrapped.k,
         from_pub: alice.pub_ecdh.clone(),
+        kem: None,
     };
     let plain = decrypt_message(
         &bob_after_reset,
@@ -265,4 +268,67 @@ fn messages_written_here_open_with_web_keys() {
     .unwrap();
     let plain = decrypt_message(&alice, "chat-x", "msg-x", &members[1], &env, &[]).unwrap();
     assert_eq!(&plain[..], br#"{"text":"from windows"}"#);
+}
+
+// ------------------------------------------------------------ post-quantum
+
+fn pq_fixture() -> Value {
+    serde_json::from_str(include_str!("fixtures/web-pq.json")).unwrap()
+}
+
+fn pq_public(f: &Value, name: &str) -> PublicKeys {
+    let a = &f["accounts"][name];
+    PublicKeys {
+        id: s(a, &["id"]).into(),
+        pub_ecdh: s(a, &["pub_ecdh"]).into(),
+        pub_sign: s(a, &["pub_sign"]).into(),
+        pub_kem: Some(s(a, &["pub_kem"]).into()),
+        kem_sig: Some(s(a, &["kem_sig"]).into()),
+    }
+}
+
+#[test]
+fn web_post_quantum_messages_and_shares_open_here() {
+    let f = pq_fixture();
+    let bob = unlock(&f, "bob");
+    // The ML-KEM seed came inside enc_private and gives the same public key.
+    assert_eq!(
+        bob.kem().unwrap().public,
+        s(&f, &["accounts", "bob", "pub_kem"])
+    );
+    let envelope: Envelope = serde_json::from_value(f["message"]["envelope"].clone()).unwrap();
+    assert!(is_post_quantum(&envelope, "u-bob"));
+    let chat = s(&f, &["message", "chat"]);
+    let id = s(&f, &["message", "id"]);
+    let alice_keys = pq_public(&f, "alice");
+    let plain = decrypt_message(&bob, chat, id, &alice_keys, &envelope, &[]).unwrap();
+    let content: Value = serde_json::from_slice(&plain).unwrap();
+    assert_eq!(content, f["message"]["content"]);
+    // The hybrid key share made by the web client opens too.
+    let share: SharedKey = serde_json::from_value(f["message"]["share"].clone()).unwrap();
+    assert!(share.kem.is_some());
+    let mut without_envelope_key = envelope.clone();
+    without_envelope_key.kem.remove("u-bob");
+    // Envelope entry now looks classic and fails; the share must carry it.
+    assert!(decrypt_message(&bob, chat, id, &alice_keys, &without_envelope_key, &[]).is_err());
+    let plain =
+        decrypt_message(&bob, chat, id, &alice_keys, &without_envelope_key, &[share]).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&plain).unwrap(),
+        f["message"]["content"]
+    );
+}
+
+#[test]
+fn post_quantum_messages_from_here_use_the_web_key_and_signature() {
+    let f = pq_fixture();
+    let alice = unlock(&f, "alice");
+    let bob = unlock(&f, "bob");
+    let members = [pq_public(&f, "alice"), pq_public(&f, "bob")];
+    let envelope = encrypt_message(&alice, "c", "m", b"{\"text\":\"hi\"}", &members).unwrap();
+    // The web client's signature over the ML-KEM key checks out here.
+    assert!(is_post_quantum(&envelope, "u-bob"));
+    assert!(is_post_quantum(&envelope, "u-alice"));
+    let plain = decrypt_message(&bob, "c", "m", &members[0], &envelope, &[]).unwrap();
+    assert_eq!(&plain[..], b"{\"text\":\"hi\"}");
 }

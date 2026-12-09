@@ -12,7 +12,7 @@ use lettre::{
     Message, SmtpTransport, Transport, message::Mailbox,
     transport::smtp::authentication::Credentials,
 };
-use rand::{RngCore, rngs::OsRng};
+use rand::{Rng, rand_core::UnwrapErr, rngs::SysRng};
 use serde_json::{Value, json};
 
 use std::net::SocketAddr;
@@ -283,7 +283,7 @@ async fn complete_reset(
         .execute(&mut *tx)
         .await?;
     }
-    crate::database::query("UPDATE users SET passwd=?,auth_version=1,kdf_salt=?,kdf_iterations=?,pub_ecdh=?,pub_sign=?,enc_private=?,password_setup_until=NULL WHERE id=?")
+    crate::database::query("UPDATE users SET passwd=?,auth_version=1,kdf_salt=?,kdf_iterations=?,pub_ecdh=?,pub_sign=?,enc_private=?,pub_kem=NULL,kem_sig=NULL,password_setup_until=NULL WHERE id=?")
         .bind(password_hash)
         .bind(kdf_salt)
         .bind(kdf_iterations)
@@ -489,7 +489,7 @@ fn db_error() -> Response {
 fn random_token() -> String {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     let mut bytes = [0_u8; 32];
-    OsRng.fill_bytes(&mut bytes);
+    UnwrapErr(SysRng).fill_bytes(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)
 }
 

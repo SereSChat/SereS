@@ -7,7 +7,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
-use rand::{Rng, distributions::Alphanumeric};
+use rand::{RngExt, distr::Alphanumeric};
 use serde_json::{Value, json};
 
 pub fn router() -> Router<AppState> {
@@ -205,7 +205,7 @@ async fn invite_response(
     {
         return json_ok(json!({"token":token})).into_response();
     }
-    let token: String = rand::thread_rng()
+    let token: String = rand::rng()
         .sample_iter(&Alphanumeric)
         .take(22)
         .map(char::from)
