@@ -402,6 +402,11 @@ window.SeresLang.fr = {
   "recover.mailDisabled": "La réinitialisation par e-mail n'est pas configurée sur ce serveur. Utilise un code de secours.",
   "reset.account": "Nouveau mot de passe pour {name} (@{username})",
   "reset.warning": "Après cette réinitialisation, tu ne pourras lire tes anciens messages chiffrés que quand un ami te les partagera à nouveau. Tes amis, groupes et discussions restent, et tu reçois de nouveaux codes de secours.",
+  "setup.title": "Choisis ton mot de passe",
+  "setup.hint": "Ton compte a été créé avec un mot de passe temporaire. Choisis maintenant ton propre mot de passe. Toi seul le connais.",
+  "setup.submit": "Enregistrer le mot de passe",
+  "setup.same": "Choisis un mot de passe différent du mot de passe temporaire.",
+  "setup.expired": "Cela a pris trop de temps. Reconnecte-toi avec le mot de passe temporaire.",
   "reset.invalid": "Ce lien est invalide ou expiré. Demandes-en un nouveau.",
   "reset.confirm": "Réinitialiser le mot de passe ? Tes anciens messages chiffrés ne seront plus lisibles sur ton compte jusqu'à ce qu'un ami te les partage à nouveau.",
 

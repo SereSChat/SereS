@@ -12,8 +12,8 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-title" content="SereS" />
-    <link rel="stylesheet" href="style.css?v=2026120802" />
-    <link rel="stylesheet" href="mobile.css?v=2026120802" />
+    <link rel="stylesheet" href="style.css?v=2026120901" />
+    <link rel="stylesheet" href="mobile.css?v=2026120901" />
   </head>
   <body>
     <div class="login-brand" aria-hidden="true">
@@ -132,6 +132,16 @@
       </div>
 
       <!-- Opened the link from the reset e-mail -->
+      <div class="login-f modal-hidden" id="setup-panel">
+        <p class="recover-hint" data-i18n="setup.hint">Your account was created with a temporary password. Choose your own password now. Only you know it.</p>
+        <div class="input">
+          <input type="password" id="setup-new" placeholder="New password (minimum 8 characters)" data-i18n-placeholder="login.passwordNew" autocomplete="new-password" />
+          <input type="password" id="setup-new2" placeholder="Repeat new password" data-i18n-placeholder="recover.repeat" autocomplete="new-password" />
+        </div>
+        <button type="button" class="action-button" id="setup-submit" data-i18n="setup.submit">Save password</button>
+        <p class="login-warning" id="setup-warning" role="status"></p>
+        <a href="login.html" class="forgot-link" id="setup-back" data-i18n="recover.back">← Back to login</a>
+      </div>
       <div class="login-f modal-hidden" id="reset-panel">
         <p class="recover-hint" id="reset-account"></p>
         <p class="recover-hint warn" data-i18n="reset.warning">After this reset you can't read your old encrypted messages anymore. Your friends and chats stay.</p>
@@ -145,17 +155,17 @@
       </div>
     </div>
 
-    <script src="language/en.js?v=2026120802"></script>
-    <script src="language/de.js?v=2026120802"></script>
-    <script src="language/fr.js?v=2026120802"></script>
-    <script src="i18n.js?v=2026120802"></script>
-    <script src="tooltip.js?v=2026120802"></script>
-    <script src="consent.js?v=2026120802"></script>
-    <script src="qr.js?v=2026120802"></script>
-    <script src="devices.js?v=2026120802"></script>
-    <script src="crypto.js?v=2026120802"></script>
-    <script src="codes.js?v=2026120802"></script>
-    <script src="passkeys.js?v=2026120802"></script>
-    <script src="login.js?v=2026120802"></script>
+    <script src="language/en.js?v=2026120901"></script>
+    <script src="language/de.js?v=2026120901"></script>
+    <script src="language/fr.js?v=2026120901"></script>
+    <script src="i18n.js?v=2026120901"></script>
+    <script src="tooltip.js?v=2026120901"></script>
+    <script src="consent.js?v=2026120901"></script>
+    <script src="qr.js?v=2026120901"></script>
+    <script src="devices.js?v=2026120901"></script>
+    <script src="crypto.js?v=2026120901"></script>
+    <script src="codes.js?v=2026120901"></script>
+    <script src="passkeys.js?v=2026120901"></script>
+    <script src="login.js?v=2026120901"></script>
   </body>
 </html>

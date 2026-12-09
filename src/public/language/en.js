@@ -402,6 +402,11 @@ window.SeresLang.en = {
   "recover.mailDisabled": "Resetting by e-mail is not set up on this server. Please use a backup code.",
   "reset.account": "New password for {name} (@{username})",
   "reset.warning": "After this reset you can't read your old encrypted messages until a friend shares them with you again. Your friends, groups and chats stay, and you get new backup codes.",
+  "setup.title": "Choose your password",
+  "setup.hint": "Your account was created with a temporary password. Choose your own password now. Only you know it.",
+  "setup.submit": "Save password",
+  "setup.same": "Please choose a password that is different from the temporary one.",
+  "setup.expired": "This took too long. Please sign in again with the temporary password.",
   "reset.invalid": "This link is invalid or expired. Request a new one.",
   "reset.confirm": "Reset the password? Your old encrypted messages can't be read on your account until a friend shares them with you again.",
 

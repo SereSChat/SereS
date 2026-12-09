@@ -46,6 +46,12 @@
             body.keys = await SeresCrypto.createKeyBundle(wrapKey);
         }
         const res = await postJson("/api/login", body);
+        if (!res.ok && res.data.code === "password_setup" && typeof res.data.setup_token === "string") {
+            // Account an administrator created: choose your own password first.
+            setup = { token: res.data.setup_token, nameomail, temp: password };
+            showSetup();
+            return;
+        }
         if (!res.ok) {
             throw new Error(res.status === 429
                 ? res.data.message
@@ -254,6 +260,87 @@
             setBusy(false, error instanceof Error ? error.message : t("login.registerFailed"));
         }
     }
+    // ----------------------------------------- first sign-in (temporary password)
+    let setup = null;
+    function showSetup() {
+        busy = false;
+        el("login").disabled = false;
+        showPanel("setup");
+        el("setup-new").value = "";
+        el("setup-new2").value = "";
+        el("setup-warning").textContent = "";
+        el("setup-submit").disabled = false;
+        el("setup-new").focus();
+    }
+    /** Own password and the account's keys, made here in the browser. */
+    async function confirmSetup() {
+        if (!setup || busy)
+            return;
+        const current = setup;
+        const warning = el("setup-warning");
+        const password = el("setup-new").value;
+        if (password.length < 8) {
+            warning.textContent = t("login.passwordTooShort");
+            return;
+        }
+        if (password !== el("setup-new2").value) {
+            warning.textContent = t("recover.mismatch");
+            return;
+        }
+        if (password === current.temp) {
+            warning.textContent = t("setup.same");
+            return;
+        }
+        busy = true;
+        el("setup-submit").disabled = true;
+        warning.textContent = t("login.creating");
+        try {
+            const salt = SeresCrypto.newSalt();
+            const iterations = SeresCrypto.DEFAULT_ITERATIONS;
+            const { authHash, wrapKey } = await SeresCrypto.deriveAccountKeys(password, salt, iterations);
+            const keys = await SeresCrypto.createKeyBundle(wrapKey);
+            const res = await postJson("/api/login/setup", {
+                token: current.token,
+                auth_hash: authHash,
+                kdf_salt: salt,
+                kdf_iterations: iterations,
+                keys,
+            });
+            if (!res.ok) {
+                if (res.status === 401) {
+                    setup = null;
+                    showPanel("login");
+                    setWarning(t("setup.expired"));
+                    busy = false;
+                    return;
+                }
+                throw new Error(res.status === 429 ? res.data.message : res.data.message || t("common.requestFailed"));
+            }
+            setup = null;
+            const user = res.data.user;
+            // Backup codes right away, like after registering.
+            if (user && user.enc_private) {
+                try {
+                    const created = await SeresCrypto.createRecoveryCodes(user.enc_private, wrapKey, {
+                        pubEcdh: user.pub_ecdh,
+                        pubSign: user.pub_sign,
+                    });
+                    const saved = await postJson("/api/recovery/codes", { old_auth_hash: authHash, codes: created.stored });
+                    if (saved.ok)
+                        await new Promise((resolve) => SeresCodes.show(created.codes, user.username, resolve));
+                }
+                catch {
+                    /* codes can still be created later in the settings */
+                }
+            }
+            await finishLogin(user, wrapKey, {}, !!res.data.approval_required);
+        }
+        catch (error) {
+            warning.textContent = error instanceof Error ? error.message : t("common.unreachable");
+            busy = false;
+            el("setup-submit").disabled = false;
+        }
+    }
     // ------------------------------------------------------ forgot password
     function showPanel(panel) {
         el("twofa-panel").classList.toggle("modal-hidden", panel !== "twofa");
@@ -262,6 +349,7 @@
         el("reset-panel").classList.toggle("modal-hidden", panel !== "reset");
         el("approval-panel").classList.toggle("modal-hidden", panel !== "approval");
         el("link-panel").classList.toggle("modal-hidden", panel !== "link");
+        el("setup-panel").classList.toggle("modal-hidden", panel !== "setup");
         if (panel !== "link")
             stopLinking();
         el("landr").textContent = t(panel === "twofa"
@@ -270,11 +358,13 @@
                 ? "approval.title"
                 : panel === "link"
                     ? "link.title"
-                    : panel !== "login"
-                        ? "recover.title"
-                        : mode === "register"
-                            ? "login.registerTitle"
-                            : "login.title");
+                    : panel === "setup"
+                        ? "setup.title"
+                        : panel !== "login"
+                            ? "recover.title"
+                            : mode === "register"
+                                ? "login.registerTitle"
+                                : "login.title");
         el("recover-warning").textContent = "";
         if (panel === "recover") {
             const typed = el("email").value.trim();
@@ -806,6 +896,16 @@
                 else
                     login();
             }
+        });
+        el("setup-submit").addEventListener("click", () => confirmSetup());
+        el("setup-new2").addEventListener("keydown", (event) => {
+            if (event.key === "Enter")
+                confirmSetup();
+        });
+        el("setup-back").addEventListener("click", (event) => {
+            event.preventDefault();
+            setup = null;
+            showPanel("login");
         });
         const params = new URLSearchParams(window.location.search);
         const reason = params.get("reason");
