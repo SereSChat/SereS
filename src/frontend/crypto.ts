@@ -539,6 +539,15 @@ const SeresCrypto = (() => {
     return identity?.kem ? { pub_kem: identity.kem.pub, kem_sig: identity.kem.sig } : null;
   }
 
+  /** Format of a stored enc_private blob (2 or 1). */
+  function storedIdentityVersion(encPrivate: string): 1 | 2 {
+    try {
+      return JSON.parse(encPrivate)?.v === 2 ? 2 : 1;
+    } catch {
+      return 1;
+    }
+  }
+
   /**
    * Password login: unlocks the keys and makes sure the account has an ML-KEM
    * key. When enc_private has none yet, it takes the one this browser still
@@ -572,12 +581,7 @@ const SeresCrypto = (() => {
         seed = await kemSeed(previous.kem).catch(() => null);
       }
       if (!seed) seed = randomBytes(KEM_SEED_BYTES);
-      let version: 1 | 2 = 1;
-      try {
-        version = JSON.parse(encPrivate)?.v === 2 ? 2 : 1;
-      } catch {
-        version = 1;
-      }
+      const version = storedIdentityVersion(encPrivate);
       const updated = await encryptPrivateKeys(raw.ecdh, raw.sign, wrapKey, context, version, seed);
       raw.kem = seed;
       seed = null;
