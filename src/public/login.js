@@ -209,6 +209,8 @@
             setBusy(false, error instanceof Error ? error.message : t("common.unreachable"));
         }
     }
+    // Registration waiting for the e-mail code (kept only in this page's memory).
+    let pending = null;
     async function register() {
         if (busy)
             return;
@@ -219,11 +221,83 @@
             setWarning(t("login.invalidUsername"));
             return;
         }
+        if (!email) {
+            setWarning(t("login.missingFields"));
+            return;
+        }
         if (password.length < 8) {
             setWarning(t("login.passwordTooShort"));
             return;
         }
-        setBusy(true, t("login.creating"));
+        setBusy(true, t("verify.sending"));
+        try {
+            // First the e-mail address is confirmed with a code (if the server can send e-mail).
+            const res = await postJson("/api/register/email_code", {
+                email,
+                username,
+                lang: SeresI18n.getLanguage(),
+            });
+            if (!res.ok) {
+                setBusy(false, res.data.message || t("login.registerFailed"));
+                return;
+            }
+            if (res.data.required === false) {
+                await createAccount(username, email, password, null, setWarning);
+                return;
+            }
+            pending = { username, email, password };
+            setBusy(false, "");
+            showPanel("verify");
+            el("verify-hint").textContent = t("verify.hint", { email });
+            el("verify-warning").textContent = "";
+            const input = el("verify-code");
+            input.value = "";
+            input.focus();
+        }
+        catch (error) {
+            setBusy(false, error instanceof Error ? error.message : t("common.unreachable"));
+        }
+    }
+    async function submitEmailCode() {
+        if (busy || !pending)
+            return;
+        const warning = el("verify-warning");
+        const code = el("verify-code").value.replace(/[\s-]/g, "").toUpperCase();
+        if (!/^[A-Z0-9]{8,12}$/.test(code)) {
+            warning.textContent = t("verify.invalid");
+            return;
+        }
+        el("verify-submit").disabled = true;
+        const show = (message) => (warning.textContent = message);
+        const result = await createAccount(pending.username, pending.email, pending.password, code, show);
+        el("verify-submit").disabled = false;
+        if (result === "code")
+            show(t("verify.wrong"));
+    }
+    async function resendEmailCode() {
+        if (busy || !pending)
+            return;
+        const warning = el("verify-warning");
+        busy = true;
+        try {
+            const res = await postJson("/api/register/email_code", {
+                email: pending.email,
+                username: pending.username,
+                lang: SeresI18n.getLanguage(),
+            });
+            warning.textContent = res.ok ? t("verify.resent") : res.data.message || t("common.requestFailed");
+        }
+        catch {
+            warning.textContent = t("common.unreachable");
+        }
+        finally {
+            busy = false;
+        }
+    }
+    /** Creates the account; "code" means the e-mail code was wrong or missing. */
+    async function createAccount(username, email, password, emailCode, show) {
+        setBusy(true);
+        show(t("login.creating"));
         try {
             const kdfSalt = SeresCrypto.newSalt();
             const iterations = SeresCrypto.DEFAULT_ITERATIONS;
@@ -244,20 +318,28 @@
                 kdf_iterations: iterations,
                 keys,
                 recovery_codes: created ? created.stored : null,
+                email_code: emailCode,
             });
             if (!res.ok) {
-                setBusy(false, res.data.message || t("login.registerFailed"));
-                return;
+                setBusy(false);
+                if (res.data.email_code_invalid || res.data.email_code_required)
+                    return "code";
+                show(res.data.message || t("login.registerFailed"));
+                return "error";
             }
-            setWarning(t("login.created"));
+            pending = null;
+            show(t("login.created"));
             if (created && res.data.recovery_codes_saved) {
                 // Without codes they can still be created later in the settings.
                 await new Promise((resolve) => SeresCodes.show(created.codes, username, resolve));
             }
             await finishLogin(res.data.user, wrapKey);
+            return "ok";
         }
         catch (error) {
-            setBusy(false, error instanceof Error ? error.message : t("login.registerFailed"));
+            setBusy(false);
+            show(error instanceof Error ? error.message : t("login.registerFailed"));
+            return "error";
         }
     }
     // ----------------------------------------- first sign-in (temporary password)
@@ -343,6 +425,7 @@
     }
     // ------------------------------------------------------ forgot password
     function showPanel(panel) {
+        el("verify-panel").classList.toggle("modal-hidden", panel !== "verify");
         el("twofa-panel").classList.toggle("modal-hidden", panel !== "twofa");
         el("login-panel").classList.toggle("modal-hidden", panel !== "login");
         el("recover-panel").classList.toggle("modal-hidden", panel !== "recover");
@@ -352,19 +435,21 @@
         el("setup-panel").classList.toggle("modal-hidden", panel !== "setup");
         if (panel !== "link")
             stopLinking();
-        el("landr").textContent = t(panel === "twofa"
-            ? "twofa.loginTitle"
-            : panel === "approval"
-                ? "approval.title"
-                : panel === "link"
-                    ? "link.title"
-                    : panel === "setup"
-                        ? "setup.title"
-                        : panel !== "login"
-                            ? "recover.title"
-                            : mode === "register"
-                                ? "login.registerTitle"
-                                : "login.title");
+        el("landr").textContent = t(panel === "verify"
+            ? "verify.title"
+            : panel === "twofa"
+                ? "twofa.loginTitle"
+                : panel === "approval"
+                    ? "approval.title"
+                    : panel === "link"
+                        ? "link.title"
+                        : panel === "setup"
+                            ? "setup.title"
+                            : panel !== "login"
+                                ? "recover.title"
+                                : mode === "register"
+                                    ? "login.registerTitle"
+                                    : "login.title");
         el("recover-warning").textContent = "";
         if (panel === "recover") {
             const typed = el("email").value.trim();
@@ -885,6 +970,20 @@
         });
         el("twofa-backup-submit").addEventListener("click", useBackupCode);
         el("reset-mail-submit").addEventListener("click", requestResetMail);
+        el("verify-submit").addEventListener("click", submitEmailCode);
+        el("verify-code").addEventListener("keydown", (event) => {
+            if (event.key === "Enter")
+                submitEmailCode();
+        });
+        el("verify-resend").addEventListener("click", (event) => {
+            event.preventDefault();
+            resendEmailCode();
+        });
+        el("verify-back").addEventListener("click", (event) => {
+            event.preventDefault();
+            pending = null;
+            showPanel("login");
+        });
         el("recover-new2").addEventListener("keydown", (event) => {
             if (event.key === "Enter")
                 recoverWithCode();

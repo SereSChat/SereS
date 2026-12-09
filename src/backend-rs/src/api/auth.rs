@@ -43,6 +43,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/me", get(me))
         .route("/api/change_password", post(change_password))
         .merge(super::password_reset::router())
+        .merge(super::email_verify::router())
 }
 
 fn api_bad_request(message: impl Into<String>) -> Response {
@@ -547,6 +548,20 @@ async fn register(
         Ok(None) => {}
         Err(_) => return error("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR),
     }
+    // The e-mail address must be confirmed with the mailed code (when the
+    // server can send e-mail). Checked before the slow password hashing.
+    let email_verified = super::email_verify::verification_required();
+    if email_verified {
+        let check = super::email_verify::check_code(
+            &state,
+            email,
+            body.get("email_code").and_then(Value::as_str),
+        )
+        .await;
+        if let Some(response) = super::email_verify::code_response(check) {
+            return response;
+        }
+    }
     // Backup codes may come with the registration, so the account, its codes and
     // the first session are created in one round trip.
     let codes = match body.get("recovery_codes") {
@@ -574,8 +589,8 @@ async fn register(
         Ok(v) => v,
         Err(_) => return error("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR),
     };
-    let result=crate::database::query("INSERT INTO users(id,email,username,passwd,auth_version,kdf_salt,kdf_iterations,pub_ecdh,pub_sign,enc_private,created_at) VALUES(?,?,?,?,1,?,?,?,?,?,?)")
-        .bind(&user_id).bind(email).bind(username).bind(hashed).bind(kdf_salt).bind(kdf_iterations).bind(pub_ecdh).bind(pub_sign).bind(enc_private).bind(&created).execute(&mut *tx).await;
+    let result=crate::database::query("INSERT INTO users(id,email,username,passwd,auth_version,kdf_salt,kdf_iterations,pub_ecdh,pub_sign,enc_private,created_at,email_verified_at) VALUES(?,?,?,?,1,?,?,?,?,?,?,?)")
+        .bind(&user_id).bind(email).bind(username).bind(hashed).bind(kdf_salt).bind(kdf_iterations).bind(pub_ecdh).bind(pub_sign).bind(enc_private).bind(&created).bind(email_verified.then(|| created.clone())).execute(&mut *tx).await;
     match result {
         Ok(_) => {}
         Err(sqlx::Error::Database(e))
@@ -588,6 +603,9 @@ async fn register(
             return api_bad_request("Username already taken or email already in use");
         }
         Err(_) => return error("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR),
+    }
+    if email_verified && super::email_verify::consume(&mut *tx, email).await.is_err() {
+        return error("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR);
     }
     let codes_saved = !codes.is_empty();
     for ((slot, salt, _, enc), code_hash) in codes.into_iter().zip(hashes) {
@@ -1360,6 +1378,95 @@ mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn register_needs_the_mailed_email_code() {
+        use super::super::email_verify::tests::{REQUIRED, sent_code};
+        REQUIRED.with(|v| v.set(true));
+        let (state, path) = test_state().await;
+        let peer = ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 4000)));
+        let email = format!("{}@Example.com", Uuid::new_v4().simple());
+        let body = |code: Option<&str>| {
+            json!({
+                "username": "codeuser", "email": email, "auth_hash": "aGFzaA==",
+                "kdf_salt": "c2FsdHNhbHRzYWx0c2FsdA==", "kdf_iterations": 600000,
+                "keys": {"pub_ecdh": "ZWNkaA==", "pub_sign": "c2lnbg==", "enc_private": "secret"},
+                "email_code": code,
+            })
+        };
+        let register_with = |code: Option<String>| {
+            let state = state.clone();
+            let body = body(code.as_deref());
+            async move {
+                response_json(register(State(state), peer, HeaderMap::new(), Json(body)).await)
+                    .await
+            }
+        };
+
+        // No code asked for yet, or none sent along: no account.
+        let res = register_with(None).await;
+        assert_eq!(res["email_code_required"], true);
+        let res = register_with(Some("ABCDEFGHJK".into())).await;
+        assert_eq!(res["email_code_invalid"], true);
+
+        let asked = super::super::email_verify::tests::request_for_test(&state, &email).await;
+        assert_eq!(asked["required"], true);
+        let code = sent_code(&email).unwrap();
+        assert_eq!(code.len(), 10);
+
+        // A wrong code counts as an attempt; the right one (any case, with a dash) works.
+        let res = register_with(Some("ZZZZZZZZZZ".into())).await;
+        assert_eq!(res["email_code_invalid"], true);
+        let typed = format!("{}-{}", &code[..5], &code[5..]).to_lowercase();
+        let res = register_with(Some(typed.clone())).await;
+        assert_eq!(res["success"], true, "{res}");
+        let verified: Option<String> = crate::database::query_scalar(
+            "SELECT email_verified_at FROM users WHERE username='codeuser'",
+        )
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert!(verified.is_some());
+        // The code is used up.
+        let left: i64 = crate::database::query_scalar("SELECT COUNT(*) FROM email_codes")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
+        // Asking again for a taken address is refused before any mail.
+        let again = super::super::email_verify::tests::request_for_test(&state, &email).await;
+        assert_eq!(again["success"], false);
+
+        REQUIRED.with(|v| v.set(false));
+        state.db.close().await;
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn email_code_is_gone_after_five_wrong_tries() {
+        use super::super::email_verify::{
+            CodeCheck, check_code,
+            tests::{REQUIRED, request_for_test, sent_code},
+        };
+        REQUIRED.with(|v| v.set(true));
+        let (state, path) = test_state().await;
+        let email = format!("{}@example.com", Uuid::new_v4().simple());
+        request_for_test(&state, &email).await;
+        let code = sent_code(&email).unwrap();
+        for _ in 0..5 {
+            assert!(matches!(
+                check_code(&state, &email, Some("WRONGWRONG")).await,
+                CodeCheck::Wrong
+            ));
+        }
+        assert!(matches!(
+            check_code(&state, &email, Some(&code)).await,
+            CodeCheck::Wrong
+        ));
+        REQUIRED.with(|v| v.set(false));
+        state.db.close().await;
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]
