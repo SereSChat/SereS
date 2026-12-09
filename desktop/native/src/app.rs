@@ -64,6 +64,9 @@ struct LoginForm {
     email: String,
     password: String,
     code: String,
+    /// Registration: waiting for the code from the e-mail.
+    awaiting_email_code: bool,
+    email_code: String,
     use_backup: bool,
     error: String,
     busy: bool,
@@ -402,6 +405,18 @@ impl SeresApp {
                         self.screen = Screen::Login;
                     }
                 }
+                Event::EmailCodeSent { resent } => {
+                    self.form.busy = false;
+                    self.form.awaiting_email_code = true;
+                    if !resent {
+                        self.form.email_code.clear();
+                    }
+                    self.form.error = if resent {
+                        t("verify.resent")
+                    } else {
+                        String::new()
+                    };
+                }
                 Event::BackupCodes(codes) => self.backup_codes = Some(codes),
                 Event::Approval { main } => {
                     self.form.busy = false;
@@ -566,6 +581,75 @@ impl SeresApp {
         ui.add_space(12.0);
     }
 
+    /// Registration, second step: the code that was mailed to the address.
+    fn email_code_step(ui: &mut egui::Ui, form: &mut LoginForm, enter: bool) -> Option<Cmd> {
+        let mut action = None;
+        ui.heading(t("verify.title"));
+        ui.add_space(4.0);
+        ui.label(tf("verify.hint", &[("email", form.email.trim())]));
+        ui.add_space(6.0);
+        ui.add(
+            TextEdit::singleline(&mut form.email_code)
+                .hint_text(t("verify.placeholder"))
+                .char_limit(13)
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(4.0);
+        let clicked = ui
+            .add_enabled(
+                !form.busy,
+                egui::Button::new(RichText::new(t("verify.submit")).strong())
+                    .fill(ACCENT)
+                    .min_size(Vec2::new(ui.available_width(), 34.0)),
+            )
+            .clicked();
+        if (clicked || enter) && !form.busy {
+            let code: String = form
+                .email_code
+                .chars()
+                .filter(|c| !c.is_whitespace() && *c != '-')
+                .collect::<String>()
+                .to_ascii_uppercase();
+            if !(8..=12).contains(&code.len()) || !code.chars().all(|c| c.is_ascii_alphanumeric()) {
+                form.error = t("verify.invalid");
+            } else {
+                form.busy = true;
+                form.error = t("login.creating");
+                action = Some(Cmd::Register {
+                    username: form.name.trim().to_string(),
+                    email: form.email.trim().to_string(),
+                    password: form.password.clone(),
+                    email_code: Some(code),
+                });
+            }
+        }
+        if !form.error.is_empty() {
+            ui.add_space(4.0);
+            ui.colored_label(Color32::from_rgb(0xf0, 0x8a, 0x5d), &form.error);
+        }
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!form.busy, egui::Link::new(t("verify.resend")))
+                .clicked()
+            {
+                form.busy = true;
+                action = Some(Cmd::ResendEmailCode {
+                    username: form.name.trim().to_string(),
+                    email: form.email.trim().to_string(),
+                });
+            }
+            if ui
+                .add_enabled(!form.busy, egui::Link::new(t("verify.back")))
+                .clicked()
+            {
+                form.awaiting_email_code = false;
+                form.error.clear();
+            }
+        });
+        action
+    }
+
     fn login_screen(&mut self, ui: &mut egui::Ui) {
         let mut action: Option<Cmd> = None;
         let mut start_link = false;
@@ -581,6 +665,10 @@ impl SeresApp {
             }));
             ui.add_space(6.0);
             let enter = ui.input(|i| i.key_pressed(Key::Enter));
+            if form.register && form.awaiting_email_code {
+                action = Self::email_code_step(ui, form, enter);
+                return;
+            }
             if form.register {
                 ui.add(
                     TextEdit::singleline(&mut form.name)
@@ -641,11 +729,12 @@ impl SeresApp {
                         form.error = t("login.missingFields");
                     } else {
                         form.busy = true;
-                        form.error = t("login.creating");
+                        form.error = t("verify.sending");
                         action = Some(Cmd::Register {
                             username: name,
                             email: form.email.trim().to_string(),
                             password: form.password.clone(),
+                            email_code: None,
                         });
                     }
                 } else if name.is_empty() || form.password.is_empty() {
@@ -683,6 +772,7 @@ impl SeresApp {
                 };
                 if ui.link(switch).clicked() {
                     form.register = !form.register;
+                    form.awaiting_email_code = false;
                     form.error.clear();
                 }
                 if !form.register && ui.link(t("native.forgot")).clicked() {

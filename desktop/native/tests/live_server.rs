@@ -65,13 +65,28 @@ fn two_accounts_devices_and_linking() {
     let password = password_owned.as_str();
 
     let (mut alice, alice_dir) = new_client(&server);
+    // The test server sends no e-mail, so no confirmation code is needed.
+    assert_eq!(
+        alice.request_email_code(&alice_name, &format!("{alice_name}@example.com")),
+        Ok(false)
+    );
     let codes = alice
-        .register(&alice_name, &format!("{alice_name}@example.com"), password)
+        .register(
+            &alice_name,
+            &format!("{alice_name}@example.com"),
+            password,
+            None,
+        )
         .unwrap();
     assert_eq!(codes.len(), 10, "backup codes saved with the account");
     let (mut bob, _bob_dir) = new_client(&server);
-    bob.register(&bob_name, &format!("{bob_name}@example.com"), password)
-        .unwrap();
+    bob.register(
+        &bob_name,
+        &format!("{bob_name}@example.com"),
+        password,
+        None,
+    )
+    .unwrap();
 
     alice
         .api

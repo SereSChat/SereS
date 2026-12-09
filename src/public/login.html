@@ -12,8 +12,8 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-title" content="SereS" />
-    <link rel="stylesheet" href="style.css?v=2026120802" />
-    <link rel="stylesheet" href="mobile.css?v=2026120802" />
+    <link rel="stylesheet" href="style.css?v=2026120901" />
+    <link rel="stylesheet" href="mobile.css?v=2026120901" />
   </head>
   <body>
     <div class="login-brand" aria-hidden="true">
@@ -83,6 +83,18 @@
         <a href="#" class="forgot-link" id="link-back" data-i18n="recover.back">← Back to login</a>
       </div>
 
+      <!-- Registration: confirm the e-mail address with the mailed code -->
+      <div class="login-f modal-hidden" id="verify-panel">
+        <p class="recover-hint" id="verify-hint"></p>
+        <div class="input">
+          <input type="text" id="verify-code" maxlength="13" placeholder="Code from the e-mail" data-i18n-placeholder="verify.placeholder" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" />
+        </div>
+        <button type="button" class="action-button" id="verify-submit" data-i18n="verify.submit">Confirm and create account</button>
+        <a href="#" class="forgot-link" id="verify-resend" data-i18n="verify.resend">Send a new code</a>
+        <p class="login-warning" id="verify-warning" role="status"></p>
+        <a href="#" class="forgot-link" id="verify-back" data-i18n="verify.back">← Change e-mail address</a>
+      </div>
+
       <!-- Second factor after the password (2FA is on) -->
       <div class="login-f modal-hidden" id="twofa-panel">
         <p class="recover-hint" data-i18n="twofa.loginHint">Your account is protected with two-factor authentication.</p>
@@ -145,17 +157,17 @@
       </div>
     </div>
 
-    <script src="language/en.js?v=2026120802"></script>
-    <script src="language/de.js?v=2026120802"></script>
-    <script src="language/fr.js?v=2026120802"></script>
-    <script src="i18n.js?v=2026120802"></script>
-    <script src="tooltip.js?v=2026120802"></script>
-    <script src="consent.js?v=2026120802"></script>
-    <script src="qr.js?v=2026120802"></script>
-    <script src="devices.js?v=2026120802"></script>
-    <script src="crypto.js?v=2026120802"></script>
-    <script src="codes.js?v=2026120802"></script>
-    <script src="passkeys.js?v=2026120802"></script>
-    <script src="login.js?v=2026120802"></script>
+    <script src="language/en.js?v=2026120901"></script>
+    <script src="language/de.js?v=2026120901"></script>
+    <script src="language/fr.js?v=2026120901"></script>
+    <script src="i18n.js?v=2026120901"></script>
+    <script src="tooltip.js?v=2026120901"></script>
+    <script src="consent.js?v=2026120901"></script>
+    <script src="qr.js?v=2026120901"></script>
+    <script src="devices.js?v=2026120901"></script>
+    <script src="crypto.js?v=2026120901"></script>
+    <script src="codes.js?v=2026120901"></script>
+    <script src="passkeys.js?v=2026120901"></script>
+    <script src="login.js?v=2026120901"></script>
   </body>
 </html>
