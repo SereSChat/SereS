@@ -78,56 +78,10 @@ async fn request_reset(
         Ok(v) => v,
         Err(_) => return db_error(),
     };
-    if let Some(user) = user {
-        let email = user.try_get::<Option<String>, _>("email").ok().flatten();
-        if let Some(email) = email.filter(|v| valid_email(v)) {
-            let user_id: String = user.try_get("id").unwrap_or_default();
-            let token = random_token();
-            let created = auth::now_iso();
-            let expires = (chrono::Utc::now() + chrono::Duration::minutes(RESET_MINUTES))
-                .format("%Y-%m-%dT%H:%M:%SZ")
-                .to_string();
-            let mut tx = match state.db.begin_write().await {
-                Ok(v) => v,
-                Err(_) => return db_error(),
-            };
-            if crate::database::query("DELETE FROM password_resets WHERE user_id=?")
-                .bind(&user_id)
-                .execute(&mut *tx)
-                .await
-                .is_err()
-                || crate::database::query("INSERT INTO password_resets(token_hash,user_id,created_at,expires_at) VALUES(?,?,?,?)")
-                    .bind(auth::hash_token(&token))
-                    .bind(&user_id)
-                    .bind(created)
-                    .bind(expires)
-                    .execute(&mut *tx)
-                    .await
-                    .is_err()
-                || tx.commit().await.is_err()
-            {
-                return db_error();
-            }
-
-            let name = user
-                .try_get::<Option<String>, _>("display_name")
-                .ok()
-                .flatten()
-                .filter(|v| !v.is_empty())
-                .or_else(|| user.try_get("username").ok())
-                .unwrap_or_default();
-            let (subject, template) = mail_copy(lang);
-            let link = format!("{url}/login.html?reset={token}");
-            let content = template
-                .replace("{name}", &name)
-                .replace("{minutes}", &RESET_MINUTES.to_string())
-                .replace("{link}", &link);
-            tokio::task::spawn_blocking(move || {
-                if let Err(err) = send_mail(&email, subject, &content) {
-                    tracing::error!(error = %err, "password reset email could not be sent");
-                }
-            });
-        }
+    if let Some(user) = user
+        && send_reset_link(&state, &user, lang, &url).await.is_err()
+    {
+        return db_error();
     }
     json_ok(json!({"message":"If the account exists, an e-mail with a link is on its way."}))
 }
@@ -413,6 +367,77 @@ async fn find_reset_user(
         .bind(auth::now_iso())
         .fetch_optional(&state.db)
         .await
+}
+
+/// Creates a reset link for `user` and e-mails it (in the background).
+/// Ok(false): the account has no usable e-mail address.
+pub(crate) async fn send_reset_link(
+    state: &AppState,
+    user: &crate::database::Row,
+    lang: &str,
+    url: &str,
+) -> Result<bool, sqlx::Error> {
+    let Some(email) = user
+        .try_get::<Option<String>, _>("email")
+        .ok()
+        .flatten()
+        .filter(|v| valid_email(v))
+    else {
+        return Ok(false);
+    };
+    let user_id: String = user.try_get("id").unwrap_or_default();
+    let token = random_token();
+    let created = auth::now_iso();
+    let expires = (chrono::Utc::now() + chrono::Duration::minutes(RESET_MINUTES))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let mut tx = state.db.begin_write().await?;
+    crate::database::query("DELETE FROM password_resets WHERE user_id=?")
+        .bind(&user_id)
+        .execute(&mut *tx)
+        .await?;
+    crate::database::query(
+        "INSERT INTO password_resets(token_hash,user_id,created_at,expires_at) VALUES(?,?,?,?)",
+    )
+    .bind(auth::hash_token(&token))
+    .bind(&user_id)
+    .bind(created)
+    .bind(expires)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let name = user
+        .try_get::<Option<String>, _>("display_name")
+        .ok()
+        .flatten()
+        .filter(|v| !v.is_empty())
+        .or_else(|| user.try_get("username").ok())
+        .unwrap_or_default();
+    let (subject, template) = mail_copy(lang);
+    let link = format!("{url}/login.html?reset={token}");
+    let content = template
+        .replace("{name}", &name)
+        .replace("{minutes}", &RESET_MINUTES.to_string())
+        .replace("{link}", &link);
+    tokio::task::spawn_blocking(move || {
+        if let Err(err) = send_mail(&email, subject, &content) {
+            tracing::error!(error = %err, "password reset email could not be sent");
+        }
+    });
+    Ok(true)
+}
+
+/// For the admin panel: is e-mail set up, and the chat address for links.
+pub(crate) fn admin_reset_settings() -> Result<String, &'static str> {
+    if !mail_configured() {
+        return Err("E-mail (SMTP) is not set up");
+    }
+    std::env::var("PUBLIC_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .and_then(|v| public_base_url_with(&HeaderMap::new(), Some(&v), None))
+        .ok_or("PUBLIC_URL of the chat server is not set")
 }
 
 async fn has_two_factor(

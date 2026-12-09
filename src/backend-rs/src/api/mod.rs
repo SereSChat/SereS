@@ -291,6 +291,16 @@ fn origin_allowed_with(
 }
 
 fn origin_allowed(headers: &HeaderMap, origin: &str) -> bool {
+    // The admin container also loads the chat server's .env (database, mail);
+    // its own requests come from the admin address, not the chat address.
+    if std::env::var("SERES_MODE").is_ok_and(|mode| mode.trim() == "admin") {
+        return origin_allowed_with(
+            headers,
+            origin,
+            std::env::var("ADMIN_PUBLIC_URL").ok().as_deref(),
+            None,
+        );
+    }
     origin_allowed_with(
         headers,
         origin,

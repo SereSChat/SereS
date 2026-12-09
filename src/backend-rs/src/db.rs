@@ -338,7 +338,9 @@ pub async fn connect(path: &Path) -> Result<Db> {
         "CREATE TABLE IF NOT EXISTS admin_login_states (state_hash TEXT PRIMARY KEY, nonce TEXT NOT NULL, verifier TEXT NOT NULL, created_at TEXT NOT NULL, expires_at TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS admin_sessions (token_hash TEXT PRIMARY KEY, csrf TEXT NOT NULL, oid TEXT NOT NULL, name TEXT, upn TEXT, ip TEXT, user_agent TEXT, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, last_seen TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS admin_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, admin_oid TEXT, admin_name TEXT, action TEXT NOT NULL, target TEXT, detail TEXT, ip TEXT);
-         CREATE INDEX IF NOT EXISTS idx_admin_audit_at ON admin_audit(at);",
+         CREATE INDEX IF NOT EXISTS idx_admin_audit_at ON admin_audit(at);
+         CREATE TABLE IF NOT EXISTS reports (id TEXT PRIMARY KEY, reporter_id TEXT NOT NULL, reported_id TEXT NOT NULL, reason TEXT NOT NULL, details TEXT, chat_id TEXT, message_id TEXT, message_text TEXT, message_sent_at TEXT, status TEXT NOT NULL DEFAULT 'open', note TEXT, handled_by TEXT, handled_at TEXT, created_at TEXT NOT NULL);
+         CREATE INDEX IF NOT EXISTS idx_reports_status ON reports(status, created_at);",
     )
     .execute(&pool)
     .await

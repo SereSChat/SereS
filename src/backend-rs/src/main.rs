@@ -119,6 +119,7 @@ async fn main() -> Result<()> {
             .merge(api::admin_router())
             .fallback_service(ServeDir::new(admin_ui).append_index_html_on_directories(true))
             .with_state(state::AppState::new(pool))
+            .layer(middleware::from_fn(api::admin::admin_headers))
             .layer(middleware::from_fn(api::security_middleware))
             .layer(CompressionLayer::new().compress_when(compressible))
             .layer(TraceLayer::new_for_http());

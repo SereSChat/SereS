@@ -4,19 +4,12 @@
 type Json = Record<string, any>;
 
 let csrf = "";
+let sessionEnd = 0;
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
-const ERRORS: Record<string, string> = {
-  not_configured: "Das Admin-Panel ist noch nicht eingerichtet (setup-admin.sh).",
-  ip: "Zugriff von dieser IP-Adresse ist nicht erlaubt.",
-  rate: "Zu viele Anmeldeversuche. Bitte ein paar Minuten warten.",
-  denied: "Die Anmeldung bei Microsoft wurde abgebrochen.",
-  invalid: "Ungültige Anmeldung. Bitte erneut versuchen.",
-  expired: "Die Anmeldung hat zu lange gedauert. Bitte erneut versuchen.",
-  token: "Microsoft hat die Anmeldung nicht bestätigt (falsche Organisation, Gastkonto oder ungültiges Token).",
-  not_admin: "Dieses Konto ist kein Admin. Gib ihm in Microsoft Entra die App-Rolle (Unternehmensanwendungen → SereS Admin → Benutzer und Gruppen).",
-  server: "Serverfehler bei der Anmeldung.",
-};
+/// Every failed sign-in shows only this, whatever went wrong.
+const NOT_AUTHORIZED = "You're not authorized.";
+const NOT_CONFIGURED = "Das Admin-Panel ist noch nicht eingerichtet (setup-admin.sh).";
 
 const ACTIONS: Record<string, string> = {
   login: "Angemeldet",
@@ -24,15 +17,45 @@ const ACTIONS: Record<string, string> = {
   login_failed: "Anmeldung fehlgeschlagen",
   login_denied: "Anmeldung abgelehnt (kein Admin)",
   revoke_admin_sessions: "Alle Admin-Sitzungen beendet",
+  admin_session_revoked: "Admin-Sitzung beendet",
   user_logout_all: "Nutzer überall abgemeldet",
   user_logout_device: "Gerät abgemeldet",
   user_ban: "Nutzer gesperrt",
   user_unban: "Sperre aufgehoben",
   user_reset_2fa: "2FA zurückgesetzt",
   user_reset_profile: "Profil zurückgesetzt",
+  user_send_reset: "Passwort-Link gesendet",
+  user_set_email: "E-Mail geändert",
+  user_set_display_name: "Anzeigename geändert",
+  user_export: "Daten exportiert",
   user_delete: "Nutzer gelöscht",
   group_delete: "Gruppe gelöscht",
+  system_cleanup: "Aufgeräumt",
+  report_update: "Meldung bearbeitet",
+  report_delete: "Meldung gelöscht",
 };
+
+const REASONS: Record<string, [string, string]> = {
+  spam: ["Spam", "campaign"],
+  harassment: ["Belästigung", "front_hand"],
+  illegal: ["Illegale Inhalte", "gavel"],
+  impersonation: ["Identitätsdiebstahl", "theater_comedy"],
+  other: ["Sonstiges", "flag"],
+};
+
+const TABS: Record<string, [string, string]> = {
+  overview: ["Übersicht", "space_dashboard"],
+  users: ["Nutzer", "group"],
+  reports: ["Meldungen", "flag"],
+  groups: ["Gruppen", "forum"],
+  system: ["System", "dns"],
+  admins: ["Admins", "shield_person"],
+  audit: ["Protokoll", "receipt_long"],
+};
+/// On phones the bottom bar shows these, the rest is under "Mehr".
+const MOBILE_TABS = ["overview", "users", "reports", "groups"];
+
+// ------------------------------------------------------------- helpers
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, text?: string | null, className?: string): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag);
@@ -41,10 +64,34 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, text?: string | null,
   return node;
 }
 
+function icon(name: string, className = ""): HTMLSpanElement {
+  const span = el("span", name, `icon ${className}`.trim());
+  span.setAttribute("aria-hidden", "true");
+  return span;
+}
+
 function when(value?: string | null): string {
   if (!value) return "–";
   const date = new Date(value);
-  return isNaN(date.getTime()) ? value : date.toLocaleString("de-DE");
+  return isNaN(date.getTime()) ? value : date.toLocaleString("de-DE", { dateStyle: "medium", timeStyle: "short" });
+}
+
+function ago(value?: string | null): string {
+  if (!value) return "nie";
+  const date = new Date(value);
+  if (isNaN(date.getTime())) return value;
+  const s = Math.round((Date.now() - date.getTime()) / 1000);
+  if (s < 60) return "gerade eben";
+  if (s < 3600) return `vor ${Math.floor(s / 60)} Min.`;
+  if (s < 86400) return `vor ${Math.floor(s / 3600)} Std.`;
+  if (s < 30 * 86400) return `vor ${Math.floor(s / 86400)} Tag${Math.floor(s / 86400) === 1 ? "" : "en"}`;
+  return date.toLocaleDateString("de-DE");
+}
+
+function isOnline(value?: string | null): boolean {
+  if (!value) return false;
+  const t = new Date(value).getTime();
+  return !isNaN(t) && Date.now() - t < 120_000;
 }
 
 function bytes(n: number): string {
@@ -54,11 +101,42 @@ function bytes(n: number): string {
   return `${n.toFixed(i ? 1 : 0)} ${units[i]}`;
 }
 
+function num(n: number): string {
+  return Number(n || 0).toLocaleString("de-DE");
+}
+
+function duration(seconds: number): string {
+  const d = Math.floor(seconds / 86400);
+  const h = Math.floor((seconds % 86400) / 3600);
+  const m = Math.floor((seconds % 3600) / 60);
+  if (d) return `${d} T. ${h} Std.`;
+  if (h) return `${h} Std. ${m} Min.`;
+  return `${m} Min.`;
+}
+
+const AVATAR_COLORS = ["#2f7f73", "#3d6fa8", "#7a5aa6", "#a3566a", "#a8743a", "#4f7d3a", "#386f86"];
+
+function avatar(name: string, size = "", online = false): HTMLDivElement {
+  const box = el("div", (name || "?").replace(/^@/, "").slice(0, 2).toUpperCase(), `avatar ${size}`.trim());
+  let hash = 0;
+  for (const ch of name || "") hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+  box.style.background = AVATAR_COLORS[hash % AVATAR_COLORS.length];
+  box.setAttribute("aria-hidden", "true");
+  if (online) box.append(el("span", null, "online"));
+  return box;
+}
+
+function badge(text: string, color = ""): HTMLSpanElement {
+  return el("span", text, `badge ${color}`.trim());
+}
+
+let toastTimer = 0;
 function toast(text: string): void {
   const box = $("toast");
   box.textContent = text;
   box.hidden = false;
-  window.setTimeout(() => { box.hidden = true; }, 3500);
+  window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => { box.hidden = true; }, 3500);
 }
 
 class ApiFailure extends Error {
@@ -77,7 +155,7 @@ async function api(path: string, body?: Json): Promise<Json> {
   try { data = await response.json(); } catch { /* empty */ }
   if (!response.ok || data.success === false) {
     const code = String(data.code || "");
-    if (code === "login") { showLogin(); }
+    if (code === "login") showLogin();
     throw new ApiFailure(String(data.message || `Fehler ${response.status}`), code);
   }
   return data;
@@ -88,7 +166,7 @@ async function run(action: () => Promise<void>): Promise<void> {
     await action();
   } catch (err) {
     if (err instanceof ApiFailure && err.code === "reauth") {
-      const again = await ask("Erneut anmelden", "Für diese Aktion musst du dich neu bei Microsoft anmelden (höchstens 15 Minuten alt).", null, "Neu anmelden");
+      const again = await ask("Erneut anmelden", "Für diese Aktion musst du dich neu bei Microsoft anmelden (höchstens 15 Minuten alt).", null, "Neu anmelden", false);
       if (again !== null) window.location.href = "/api/admin/auth/login";
       return;
     }
@@ -97,14 +175,16 @@ async function run(action: () => Promise<void>): Promise<void> {
 }
 
 /// Dialog: returns the typed text (or "" without input), null on cancel.
-function ask(title: string, text: string, input: { placeholder: string } | null, ok = "OK"): Promise<string | null> {
+function ask(title: string, text: string, input: { placeholder: string; value?: string } | null, ok = "OK", danger = true): Promise<string | null> {
   const dialog = $<HTMLDialogElement>("dialog");
   const field = $<HTMLInputElement>("dialog-input");
   $("dialog-title").textContent = title;
   $("dialog-text").textContent = text;
-  $("dialog-ok").textContent = ok;
+  const okButton = $("dialog-ok");
+  okButton.textContent = ok;
+  okButton.className = danger ? "btn danger" : "btn primary";
   field.hidden = !input;
-  field.value = "";
+  field.value = input?.value || "";
   field.placeholder = input ? input.placeholder : "";
   return new Promise((resolve) => {
     let result: string | null = null;
@@ -131,142 +211,577 @@ function showLogin(): void {
 function pager(container: HTMLElement, total: number, pageSize: number, page: number, go: (page: number) => void): void {
   container.replaceChildren();
   const pages = Math.max(1, Math.ceil(total / pageSize));
-  const back = el("button", "‹ Zurück");
+  const back = button("Zurück", "", () => go(page - 1), "chevron_left");
   back.disabled = page <= 0;
-  back.addEventListener("click", () => go(page - 1));
-  const next = el("button", "Weiter ›");
+  const next = button("Weiter", "", () => go(page + 1), "chevron_right");
   next.disabled = page >= pages - 1;
-  next.addEventListener("click", () => go(page + 1));
-  container.append(back, el("span", `Seite ${page + 1} von ${pages} · ${total} Einträge`, "muted"), next);
+  container.append(back, el("span", `Seite ${page + 1} von ${pages} · ${num(total)}`, "muted tiny"), next);
 }
 
-function row(cells: (string | HTMLElement)[], onClick?: () => void): HTMLTableRowElement {
-  const tr = el("tr");
-  for (const cell of cells) {
-    const td = el("td");
-    if (typeof cell === "string") { td.textContent = cell; td.title = cell; } else td.append(cell);
-    tr.append(td);
-  }
-  if (onClick) tr.addEventListener("click", () => {
-    tr.parentElement?.querySelectorAll("tr.selected").forEach((r) => r.classList.remove("selected"));
-    tr.classList.add("selected");
-    onClick();
-  });
-  return tr;
-}
-
-function facts(pairs: [string, string][]): HTMLDListElement {
-  const dl = el("dl");
-  for (const [k, v] of pairs) dl.append(el("dt", k), el("dd", v));
-  return dl;
-}
-
-function button(text: string, className: string, onClick: () => void): HTMLButtonElement {
-  const b = el("button", text, className);
+function button(text: string, className: string, onClick: () => void, iconName?: string): HTMLButtonElement {
+  const b = el("button", null, `btn ${className}`.trim());
   b.type = "button";
+  if (iconName) b.append(icon(iconName));
+  b.append(document.createTextNode(text));
   b.addEventListener("click", onClick);
   return b;
 }
 
+function empty(iconName: string, text: string): HTMLDivElement {
+  const box = el("div", null, "empty");
+  box.append(icon(iconName), el("p", text));
+  return box;
+}
+
+function info(pairs: [string, string][]): HTMLDListElement {
+  const dl = el("dl", null, "info");
+  for (const [k, v] of pairs) {
+    const div = el("div");
+    div.append(el("dt", k), el("dd", v));
+    dl.append(div);
+  }
+  return dl;
+}
+
+function section(title: string, ...children: HTMLElement[]): HTMLDivElement {
+  const box = el("div", null, "section");
+  box.append(el("h3", title), ...children);
+  return box;
+}
+
+function listItem(title: string, sub: string, lead?: HTMLElement, trail?: HTMLElement, onClick?: () => void): HTMLDivElement {
+  const item = el("div", null, "list-item");
+  if (lead) item.append(lead);
+  const grow = el("div", null, "grow");
+  grow.append(el("div", title, "title"), el("div", sub, "sub"));
+  item.append(grow);
+  if (trail) item.append(trail);
+  if (onClick) {
+    item.classList.add("clickable");
+    item.tabIndex = 0;
+    item.addEventListener("click", onClick);
+    item.addEventListener("keydown", (e) => { if (e.key === "Enter") onClick(); });
+  }
+  return item;
+}
+
+function selectRow(row: HTMLElement): void {
+  row.parentElement?.querySelectorAll(".row.selected").forEach((r) => r.classList.remove("selected"));
+  row.classList.add("selected");
+}
+
+function makeRow(className: string, onClick?: () => void): HTMLDivElement {
+  const row = el("div", null, `row ${className}`.trim());
+  if (onClick) {
+    row.tabIndex = 0;
+    row.setAttribute("role", "button");
+    const go = () => { selectRow(row); onClick(); };
+    row.addEventListener("click", go);
+    row.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
+  }
+  return row;
+}
+
+function cellText(title: string, sub?: string): HTMLDivElement {
+  const box = el("div");
+  box.style.minWidth = "0";
+  box.append(el("div", title, "title"));
+  if (sub != null) box.append(el("div", sub, "sub"));
+  return box;
+}
+
+/// Fills a detail panel; on phones it opens as a full-screen sheet.
+function openDetail(id: string, ...children: HTMLElement[]): void {
+  const box = $(id);
+  const inner = el("div", null, "detail-inner");
+  inner.append(...children);
+  box.replaceChildren(inner);
+  box.classList.add("open");
+  box.scrollTop = 0;
+}
+
+function closeDetail(id: string, iconName: string, text: string): void {
+  const box = $(id);
+  box.classList.remove("open");
+  box.replaceChildren(empty(iconName, text));
+  document.querySelectorAll(`#${id.replace("-detail", "-list")} .row.selected`).forEach((r) => r.classList.remove("selected"));
+}
+
+function backButton(id: string, iconName: string, text: string): HTMLButtonElement {
+  const b = el("button", null, "icon-btn detail-back");
+  b.type = "button";
+  b.title = "Zurück";
+  b.setAttribute("aria-label", "Zurück");
+  b.append(icon("arrow_back"));
+  b.addEventListener("click", () => closeDetail(id, iconName, text));
+  return b;
+}
+
+function detailHead(back: HTMLElement, lead: HTMLElement, title: string, sub: string, badges: HTMLElement[] = []): HTMLDivElement {
+  const head = el("div", null, "detail-head");
+  const text = el("div");
+  text.style.minWidth = "0";
+  text.style.flex = "1";
+  text.append(el("h2", title), el("div", sub, "muted tiny"));
+  if (badges.length) {
+    const b = el("div", null, "badges");
+    b.style.justifyContent = "flex-start";
+    b.style.marginTop = "6px";
+    b.append(...badges);
+    text.append(b);
+  }
+  head.append(back, lead, text);
+  return head;
+}
+
+// ------------------------------------------------------------- chart
+
+/// Bar chart with hover tooltip and a table view for screen readers.
+function barChart(container: HTMLElement, days: { day: string; value: number }[], label: string): void {
+  const ns = "http://www.w3.org/2000/svg";
+  const width = 560;
+  const height = 170;
+  const bottom = 22;
+  const top = 10;
+  const max = Math.max(1, ...days.map((d) => d.value));
+  const step = width / days.length;
+  const barWidth = Math.min(26, step * 0.62);
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  svg.setAttribute("preserveAspectRatio", "none");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", `${label}, letzte ${days.length} Tage`);
+  for (const f of [0, 0.5, 1]) {
+    const y = top + (height - bottom - top) * (1 - f);
+    const line = document.createElementNS(ns, "line");
+    line.setAttribute("x1", "0");
+    line.setAttribute("x2", String(width));
+    line.setAttribute("y1", String(y));
+    line.setAttribute("y2", String(y));
+    line.setAttribute("class", "grid");
+    svg.append(line);
+  }
+  const tooltip = $("tooltip");
+  days.forEach((d, i) => {
+    const h = d.value ? Math.max(3, ((height - bottom - top) * d.value) / max) : 0;
+    const x = i * step + (step - barWidth) / 2;
+    const y = height - bottom - h;
+    const r = Math.min(4, barWidth / 2, h);
+    const hit = document.createElementNS(ns, "rect");
+    hit.setAttribute("x", String(i * step));
+    hit.setAttribute("y", "0");
+    hit.setAttribute("width", String(step));
+    hit.setAttribute("height", String(height));
+    hit.setAttribute("class", "hit");
+    const bar = document.createElementNS(ns, "path");
+    // Rounded top, flat base on the baseline.
+    bar.setAttribute("d", h ? `M${x},${height - bottom} V${y + r} Q${x},${y} ${x + r},${y} H${x + barWidth - r} Q${x + barWidth},${y} ${x + barWidth},${y + r} V${height - bottom} Z` : "");
+    bar.setAttribute("class", "bar");
+    const date = new Date(`${d.day}T12:00:00`);
+    const dayLabel = date.toLocaleDateString("de-DE", { weekday: "short", day: "numeric", month: "numeric" });
+    const show = (e: MouseEvent) => {
+      tooltip.textContent = `${dayLabel}: ${num(d.value)} ${label}`;
+      tooltip.hidden = false;
+      tooltip.style.left = `${Math.min(window.innerWidth - tooltip.offsetWidth - 8, e.clientX + 12)}px`;
+      tooltip.style.top = `${e.clientY - 34}px`;
+      bar.classList.add("hover");
+    };
+    hit.addEventListener("mousemove", show);
+    hit.addEventListener("mouseleave", () => { tooltip.hidden = true; bar.classList.remove("hover"); });
+    svg.append(hit, bar);
+    if (i % 2 === days.length % 2 || days.length <= 7) {
+      const text = document.createElementNS(ns, "text");
+      text.setAttribute("x", String(i * step + step / 2));
+      text.setAttribute("y", String(height - 6));
+      text.setAttribute("text-anchor", "middle");
+      text.textContent = `${date.getDate()}.${date.getMonth() + 1}.`;
+      svg.append(text);
+    }
+  });
+  const total = days.reduce((sum, d) => sum + d.value, 0);
+  const details = el("details");
+  details.append(el("summary", "Als Tabelle"));
+  const table = el("table");
+  const head = el("tr");
+  head.append(el("th", "Tag"), el("th", label));
+  table.append(head);
+  for (const d of days) {
+    const tr = el("tr");
+    tr.append(el("td", new Date(`${d.day}T12:00:00`).toLocaleDateString("de-DE")), el("td", num(d.value)));
+    table.append(tr);
+  }
+  details.append(table);
+  container.replaceChildren(svg, el("div", `Insgesamt ${num(total)} · höchstens ${num(max)} an einem Tag`, "total"), details);
+}
+
 // ------------------------------------------------------------- overview
 
-async function loadStats(): Promise<void> {
-  const s = await api("/api/admin/stats");
-  const items: [string, string][] = [
-    ["Nutzer", String(s.users)], ["Gerade online", String(s.online)], ["Aktiv (24 h)", String(s.active_day)],
-    ["Neu (7 Tage)", String(s.new_week)], ["Gesperrt", String(s.banned)], ["Angemeldete Geräte", String(s.sessions)],
-    ["Direktchats", String(s.dms)], ["Gruppen", String(s.groups)], ["Nachrichten", String(s.messages)],
-    ["Nachrichten (24 h)", String(s.messages_day)], ["Dateien", `${s.files} (${bytes(s.file_bytes)})`], ["Anrufe (24 h)", String(s.calls_day)],
+async function loadOverview(): Promise<void> {
+  const [s, h] = await Promise.all([api("/api/admin/stats"), api("/api/admin/stats/history")]);
+  updateReportCount(Number(s.reports_open || 0));
+  const items: [string, string, string, string?, string?][] = [
+    ["group", "Nutzer", num(s.users), "", "users"],
+    ["wifi", "Gerade online", num(s.online), "", "users:online"],
+    ["bolt", "Aktiv (24 h)", num(s.active_day)],
+    ["person_add", "Neu (7 Tage)", num(s.new_week), "", "users:new"],
+    ["flag", "Offene Meldungen", num(s.reports_open), s.reports_open ? "red" : "", "reports"],
+    ["block", "Gesperrt", num(s.banned), s.banned ? "red" : "", "users:banned"],
+    ["devices", "Angemeldete Geräte", num(s.sessions)],
+    ["chat", "Direktchats", num(s.dms)],
+    ["forum", "Gruppen", num(s.groups), "", "groups"],
+    ["mail", "Nachrichten", num(s.messages)],
+    ["schedule", "Nachrichten (24 h)", num(s.messages_day)],
+    ["attach_file", "Dateien", `${num(s.files)} · ${bytes(s.file_bytes)}`],
+    ["call", "Anrufe (24 h)", num(s.calls_day)],
   ];
-  $("stats").replaceChildren(...items.map(([label, value]) => {
+  $("stats").replaceChildren(...items.map(([iconName, label, value, color, link]) => {
     const box = el("div", null, "stat");
-    box.append(el("span", label, "muted"), el("b", value));
+    const bubble = el("div", null, `bubble ${color || ""}`.trim());
+    bubble.append(icon(iconName));
+    const text = el("div");
+    text.append(el("b", value), el("span", label));
+    box.append(bubble, text);
+    if (link) {
+      box.style.cursor = "pointer";
+      box.tabIndex = 0;
+      box.setAttribute("role", "button");
+      const go = () => {
+        const [tab, filter] = link.split(":");
+        if (tab === "users") setUserFilter(filter || "");
+        switchTab(tab);
+      };
+      box.addEventListener("click", go);
+      box.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
+    }
     return box;
   }));
+  barChart($("chart-signups"), h.days.map((d: Json) => ({ day: d.day, value: d.signups })), "Registrierungen");
+  barChart($("chart-messages"), h.days.map((d: Json) => ({ day: d.day, value: d.messages })), "Nachrichten");
+  const newest = $("newest-users");
+  newest.replaceChildren(...(h.newest_users.length ? h.newest_users.map((u: Json) =>
+    listItem(u.display_name || `@${u.username}`, `@${u.username} · ${ago(u.created_at)}`, avatar(u.username || "", "small"), undefined, () => { switchTab("users"); run(() => showUser(u.id)); }),
+  ) : [empty("person_off", "Noch keine Nutzer")]));
+  const groups = $("top-groups");
+  groups.replaceChildren(...(h.top_groups.length ? h.top_groups.map((g: Json) =>
+    listItem(g.name || "(ohne Namen)", `${num(g.members)} Mitglieder`, avatar(g.name || "#", "small"), badge(`${num(g.recent)} Nachr.`, "teal"), () => { switchTab("groups"); run(() => showGroup(g.id)); }),
+  ) : [empty("forum", "Noch keine Gruppen")]));
 }
 
 // ------------------------------------------------------------- users
 
 let userPage = 0;
+let userFilter = "";
+
+function setUserFilter(filter: string): void {
+  userFilter = filter;
+  userPage = 0;
+  document.querySelectorAll<HTMLButtonElement>("#user-filters button").forEach((b) => b.classList.toggle("active", (b.dataset.filter || "") === filter));
+}
 
 async function loadUsers(): Promise<void> {
   const q = encodeURIComponent($<HTMLInputElement>("user-search").value.trim());
-  const filter = $<HTMLInputElement>("user-banned").checked ? "&filter=banned" : "";
-  const data = await api(`/api/admin/users?q=${q}&page=${userPage}${filter}`);
-  $("user-rows").replaceChildren(...data.users.map((u: Json) => {
-    const status = u.banned_at ? el("span", "gesperrt", "badge red") : el("span", u.sessions ? `${u.sessions} Gerät(e)` : "abgemeldet", "badge");
-    return row([u.username || u.id, u.email || "–", when(u.last_seen), status], () => run(() => showUser(u.id)));
-  }));
+  const sort = encodeURIComponent($<HTMLSelectElement>("user-sort").value);
+  const data = await api(`/api/admin/users?q=${q}&page=${userPage}&filter=${encodeURIComponent(userFilter)}&sort=${sort}`);
+  const list = $("user-list");
+  if (!data.users.length) {
+    list.replaceChildren(empty("person_search", "Keine Nutzer gefunden"));
+  } else {
+    list.replaceChildren(...data.users.map((u: Json) => {
+      const row = makeRow("", () => run(() => showUser(u.id)));
+      const name = String(u.username || u.id);
+      const badges = el("div", null, "badges");
+      if (u.banned_at) badges.append(badge("gesperrt", "red"));
+      else if (isOnline(u.last_seen)) badges.append(badge("online", "green"));
+      if (u.twofa) badges.append(badge("2FA", "teal"));
+      row.append(
+        avatar(name, "", isOnline(u.last_seen)),
+        cellText(u.display_name || `@${name}`, `@${name}`),
+        el("div", u.email || "keine E-Mail", "cell hide-sm"),
+        el("div", ago(u.last_seen), "cell hide-md"),
+        badges,
+      );
+      return row;
+    }));
+  }
   pager($("user-pager"), data.total, data.page_size, userPage, (p) => { userPage = p; run(loadUsers); });
 }
 
 async function showUser(id: string): Promise<void> {
   const { user: u } = await api(`/api/admin/users/${encodeURIComponent(id)}`);
-  const box = $("user-detail");
-  box.replaceChildren();
-  const title = el("h2", u.display_name ? `${u.display_name} (@${u.username})` : `@${u.username}`);
-  box.append(title);
-  if (u.banned_at) box.append(el("p", `Gesperrt seit ${when(u.banned_at)}${u.ban_reason ? `: ${u.ban_reason}` : ""}`, "error"));
-  box.append(facts([
-    ["ID", u.id], ["E-Mail", u.email || "–"], ["Status", u.status_text || "–"],
-    ["Registriert", when(u.created_at)], ["Zuletzt online", when(u.last_seen)],
-    ["2FA", [u.totp ? "Authenticator-App" : "", u.passkeys ? `${u.passkeys} Passkey(s)` : ""].filter(Boolean).join(", ") || "aus"],
-    ["Wiederherstellungscodes", String(u.recovery_codes)], ["Profilbild", u.avatar ? "ja" : "nein"],
-    ["Freunde", String(u.friends)], ["Direktchats", String(u.dms)], ["Gesendete Nachrichten", String(u.messages)],
-    ["Hochgeladene Dateien", bytes(u.file_bytes)],
-  ]));
   const name = String(u.username || u.id);
-  const actions = el("div", null, "actions");
+  const refresh = () => Promise.all([showUser(id), loadUsers()]).then(() => undefined);
   const post = (path: string, body: Json, done: string) => run(async () => {
     await api(`/api/admin/users/${encodeURIComponent(id)}/${path}`, body);
     toast(done);
-    await Promise.all([showUser(id), loadUsers()]);
+    await refresh();
   });
-  actions.append(button("Überall abmelden", "", async () => {
-    if (await ask("Überall abmelden?", `${name} wird auf allen Geräten abgemeldet.`, null) !== null) post("logout_all", {}, "Abgemeldet.");
-  }));
+
+  const badges: HTMLElement[] = [];
+  if (u.banned_at) badges.push(badge("gesperrt", "red"));
+  else if (isOnline(u.last_seen)) badges.push(badge("online", "green"));
+  if (u.totp || u.passkeys) badges.push(badge("2FA", "teal"));
+  if (u.reports_open) badges.push(badge(`${u.reports_open} offene Meldung${u.reports_open === 1 ? "" : "en"}`, "red"));
+
+  const parts: HTMLElement[] = [
+    detailHead(backButton("user-detail", "person_search", "Nutzer auswählen"), avatar(name, "large", isOnline(u.last_seen)), u.display_name || `@${name}`, `@${name}`, badges),
+  ];
   if (u.banned_at) {
-    actions.append(button("Sperre aufheben", "", () => post("unban", {}, "Sperre aufgehoben.")));
-  } else {
-    actions.append(button("Sperren", "danger", async () => {
-      const reason = await ask("Nutzer sperren", `${name} wird abgemeldet und kann sich nicht mehr anmelden.`, { placeholder: "Grund (optional)" }, "Sperren");
-      if (reason !== null) post("ban", { reason }, "Gesperrt.");
-    }));
+    const banner = el("div", null, "banner");
+    banner.append(icon("block"), el("div", `Gesperrt seit ${when(u.banned_at)}${u.ban_reason ? `. Grund: ${u.ban_reason}` : ""}`));
+    parts.push(banner);
   }
-  actions.append(button("Profil zurücksetzen", "", async () => {
-    if (await ask("Profil zurücksetzen?", "Profilbild, Anzeigename und Status werden entfernt.", null) !== null) post("reset_profile", {}, "Profil zurückgesetzt.");
-  }));
+  parts.push(info([
+    ["E-Mail", u.email || "–"],
+    ["Registriert", when(u.created_at)],
+    ["Zuletzt online", ago(u.last_seen)],
+    ["2FA", [u.totp ? "Authenticator-App" : "", u.passkeys ? `${u.passkeys} Passkey(s)` : ""].filter(Boolean).join(", ") || "aus"],
+    ["Backup-Codes übrig", num(u.recovery_codes)],
+    ["Freunde", num(u.friends)],
+    ["Direktchats", num(u.dms)],
+    ["Nachrichten", num(u.messages)],
+    ["Dateien", bytes(u.file_bytes)],
+    ["Meldungen gegen", num(u.reports || 0)],
+    ["Status", u.status_text || "–"],
+    ["ID", u.id],
+  ]));
+
+  const account = el("div", null, "actions");
+  account.append(
+    button("E-Mail ändern", "", async () => {
+      const email = await ask("E-Mail ändern", `Neue E-Mail-Adresse für ${name}.`, { placeholder: "name@beispiel.de", value: u.email || "" }, "Speichern", false);
+      if (email !== null && email.trim()) post("email", { email: email.trim() }, "E-Mail geändert.");
+    }, "alternate_email"),
+    button("Name ändern", "", async () => {
+      const display = await ask("Anzeigename ändern", "Leer lassen, um den Anzeigenamen zu entfernen.", { placeholder: "Anzeigename", value: u.display_name || "" }, "Speichern", false);
+      if (display !== null) post("display_name", { display_name: display.trim() }, "Anzeigename geändert.");
+    }, "badge"),
+  );
+  if (u.email) {
+    account.append(button("Passwort-Link", "", async () => {
+      const note = u.totp || u.passkeys ? " Achtung: Das Konto hat 2FA. Der Link funktioniert erst, wenn du vorher 2FA zurücksetzt." : "";
+      if (await ask("Link zum Passwort-Zurücksetzen senden?", `${name} bekommt an ${u.email} eine E-Mail mit einem Link (60 Minuten gültig). Wegen der Verschlüsselung kann die Person danach alte Nachrichten nicht mehr lesen, außer sie hat einen Backup-Code.${note}`, null, "Senden", false) !== null) post("send_reset", { lang: "de" }, "E-Mail wird gesendet.");
+    }, "key"));
+  }
+  const exportLink = el("a", null, "btn");
+  exportLink.href = `/api/admin/users/${encodeURIComponent(id)}/export`;
+  exportLink.setAttribute("download", "");
+  exportLink.append(icon("download"), document.createTextNode("Daten exportieren"));
+  account.append(exportLink);
+
+  const security = el("div", null, "actions");
+  security.append(
+    button("Überall abmelden", "", async () => {
+      if (await ask("Überall abmelden?", `${name} wird auf allen Geräten abgemeldet.`, null, "Abmelden") !== null) post("logout_all", {}, "Abgemeldet.");
+    }, "logout"),
+    button("Profil zurücksetzen", "", async () => {
+      if (await ask("Profil zurücksetzen?", "Profilbild, Anzeigename und Status werden entfernt.", null, "Zurücksetzen") !== null) post("reset_profile", {}, "Profil zurückgesetzt.");
+    }, "restart_alt"),
+  );
   if (u.totp || u.passkeys) {
-    actions.append(button("2FA zurücksetzen", "danger", async () => {
-      if (await ask("2FA zurücksetzen?", `Authenticator-App und Passkeys von ${name} werden entfernt. Nur machen, wenn die Person sicher ist, wer sie ist.`, null) !== null) post("reset_2fa", {}, "2FA zurückgesetzt.");
-    }));
+    security.append(button("2FA zurücksetzen", "danger", async () => {
+      if (await ask("2FA zurücksetzen?", `Authenticator-App und Passkeys von ${name} werden entfernt. Nur machen, wenn du sicher weißt, wer die Person ist.`, null, "Zurücksetzen") !== null) post("reset_2fa", {}, "2FA zurückgesetzt.");
+    }, "lock_reset"));
   }
-  actions.append(button("Konto löschen", "danger", async () => {
+  if (u.banned_at) {
+    security.append(button("Sperre aufheben", "", () => post("unban", {}, "Sperre aufgehoben."), "lock_open"));
+  } else {
+    security.append(button("Sperren", "danger", () => banUser(id, name, refresh), "block"));
+  }
+  security.append(button("Konto löschen", "danger", async () => {
     const typed = await ask("Konto endgültig löschen", `Das Konto, Freundschaften, Geräte und Gruppen, in denen nur ${name} ist, werden gelöscht. Gesendete Nachrichten bleiben bei den anderen. Zum Bestätigen den Benutzernamen eintippen.`, { placeholder: name }, "Löschen");
     if (typed === null) return;
     if (typed !== name) { toast("Benutzername stimmt nicht."); return; }
     await run(async () => {
       await api(`/api/admin/users/${encodeURIComponent(id)}/delete`, { confirm: typed });
       toast("Konto gelöscht.");
-      $("user-detail").replaceChildren(el("p", "Nutzer auswählen.", "muted"));
+      closeDetail("user-detail", "person_search", "Nutzer auswählen");
       await loadUsers();
     });
-  }));
-  box.append(actions);
+  }, "delete"));
+  parts.push(section("Konto", account), section("Sicherheit", security));
 
-  box.append(el("h3", `Geräte (${u.devices.length})`, "sub"));
+  const devices = el("div", null, "list");
   for (const d of u.devices) {
-    const item = el("div", null, "item");
-    const label = `${d.main ? "★ Hauptgerät · " : ""}${d.approved ? "" : "wartet auf Freigabe · "}${d.user_agent || "Unbekannt"} · zuletzt ${when(d.last_seen)}`;
-    item.append(el("span", label), button("Abmelden", "", () => post(`sessions/${encodeURIComponent(d.id)}/delete`, {}, "Gerät abgemeldet.")));
-    box.append(item);
+    const sub = `${d.main ? "Hauptgerät · " : ""}${d.approved ? "" : "wartet auf Freigabe · "}zuletzt ${ago(d.last_seen)}`;
+    const out = el("button", null, "icon-btn");
+    out.type = "button";
+    out.title = "Abmelden";
+    out.setAttribute("aria-label", "Gerät abmelden");
+    out.append(icon("logout"));
+    out.addEventListener("click", () => post(`sessions/${encodeURIComponent(d.id)}/delete`, {}, "Gerät abgemeldet."));
+    devices.append(listItem(deviceName(d.user_agent), sub, icon(d.main ? "star" : "devices"), out));
   }
-  box.append(el("h3", `Gruppen (${u.groups.length})`, "sub"));
+  if (!u.devices.length) devices.append(el("p", "Auf keinem Gerät angemeldet.", "muted"));
+  parts.push(section(`Geräte (${u.devices.length})`, devices));
+
+  const groups = el("div", null, "list");
   for (const g of u.groups) {
-    const item = el("div", null, "item");
-    item.append(el("span", `${g.name || "(ohne Namen)"} · ${g.role} · ${g.members} Mitglieder`));
-    box.append(item);
+    groups.append(listItem(g.name || "(ohne Namen)", `${roleName(g.role)} · ${num(g.members)} Mitglieder`, icon("forum"), undefined, () => { switchTab("groups"); run(() => showGroup(g.id)); }));
   }
+  if (!u.groups.length) groups.append(el("p", "In keiner Gruppe.", "muted"));
+  parts.push(section(`Gruppen (${u.groups.length})`, groups));
+  if (u.reports) {
+    parts.push(section("Meldungen", button("Meldungen gegen diesen Nutzer ansehen", "", () => {
+      $<HTMLInputElement>("report-search").value = name;
+      setReportFilter("all");
+      switchTab("reports");
+    }, "flag")));
+  }
+  openDetail("user-detail", ...parts);
+}
+
+async function banUser(id: string, name: string, then: () => Promise<void>): Promise<void> {
+  const reason = await ask("Nutzer sperren", `${name} wird abgemeldet und kann sich nicht mehr anmelden.`, { placeholder: "Grund (optional)" }, "Sperren");
+  if (reason === null) return;
+  await run(async () => {
+    await api(`/api/admin/users/${encodeURIComponent(id)}/ban`, { reason });
+    toast("Gesperrt.");
+    await then();
+  });
+}
+
+function deviceName(agent?: string | null): string {
+  if (!agent) return "Unbekanntes Gerät";
+  const os = /iPhone|iPad/.test(agent) ? "iPhone/iPad" : /Android/.test(agent) ? "Android" : /Windows/.test(agent) ? "Windows" : /Mac OS/.test(agent) ? "Mac" : /Linux/.test(agent) ? "Linux" : "";
+  const browser = /SereS/i.test(agent) ? "SereS-App" : /Edg\//.test(agent) ? "Edge" : /Firefox\//.test(agent) ? "Firefox" : /Chrome\//.test(agent) ? "Chrome" : /Safari\//.test(agent) ? "Safari" : "";
+  return [browser, os].filter(Boolean).join(" auf ") || agent.slice(0, 60);
+}
+
+function roleName(role: string): string {
+  return ({ owner: "Besitzer", admin: "Admin", member: "Mitglied" } as Record<string, string>)[role] || role;
+}
+
+// ------------------------------------------------------------- reports
+
+let reportPage = 0;
+let reportFilter = "open";
+
+function setReportFilter(filter: string): void {
+  reportFilter = filter;
+  reportPage = 0;
+  document.querySelectorAll<HTMLButtonElement>("#report-filters button").forEach((b) => b.classList.toggle("active", b.dataset.filter === filter));
+}
+
+function updateReportCount(open: number): void {
+  document.querySelectorAll<HTMLElement>(".nav-count").forEach((badgeEl) => {
+    badgeEl.textContent = open > 99 ? "99+" : String(open);
+    badgeEl.hidden = open === 0;
+  });
+}
+
+function reasonIcon(reason: string, done: boolean): HTMLDivElement {
+  const box = el("div", null, `reason ${done ? "done" : ""}`.trim());
+  box.append(icon((REASONS[reason] || REASONS.other)[1]));
+  return box;
+}
+
+async function loadReports(): Promise<void> {
+  const q = encodeURIComponent($<HTMLInputElement>("report-search").value.trim());
+  const data = await api(`/api/admin/moderation/reports?q=${q}&page=${reportPage}&filter=${reportFilter}`);
+  updateReportCount(Number(data.open || 0));
+  const list = $("report-list");
+  if (!data.reports.length) {
+    list.replaceChildren(empty(reportFilter === "open" ? "task_alt" : "flag", reportFilter === "open" ? "Keine offenen Meldungen" : "Keine Meldungen gefunden"));
+  } else {
+    list.replaceChildren(...data.reports.map((r: Json) => {
+      const row = makeRow("report", () => showReport(r));
+      const reported = r.reported.username ? `@${r.reported.username}` : "(gelöschter Nutzer)";
+      const badges = el("div", null, "badges");
+      if (r.message) badges.append(badge("Nachricht", "teal"));
+      badges.append(r.status === "done" ? badge("erledigt", "green") : badge("offen", "red"));
+      row.append(
+        reasonIcon(r.reason, r.status === "done"),
+        cellText(reported, `${(REASONS[r.reason] || [r.reason])[0]} · ${ago(r.created_at)}`),
+        el("div", `von @${r.reporter.username || "?"}`, "cell hide-sm"),
+        badges,
+      );
+      return row;
+    }));
+  }
+  pager($("report-pager"), data.total, data.page_size, reportPage, (p) => { reportPage = p; run(loadReports); });
+}
+
+function showReport(r: Json): void {
+  const done = r.status === "done";
+  const reportedName = r.reported.username ? `@${r.reported.username}` : "(gelöschter Nutzer)";
+  const reasonLabel = (REASONS[r.reason] || [r.reason])[0];
+  const badges = [done ? badge("erledigt", "green") : badge("offen", "red")];
+  if (r.reported.banned) badges.push(badge("gesperrt", "red"));
+  const parts: HTMLElement[] = [
+    detailHead(backButton("report-detail", "flag", "Meldung auswählen"), reasonIcon(r.reason, done), reasonLabel, `gegen ${reportedName}`, badges),
+    info([
+      ["Gemeldet", reportedName],
+      ["Gemeldet von", r.reporter.username ? `@${r.reporter.username}` : "(gelöscht)"],
+      ["Eingegangen", when(r.created_at)],
+      ["Meldungen gegen diesen Nutzer", num(r.reported.reports)],
+      ...(done ? [["Erledigt von", r.handled_by || "–"], ["Erledigt am", when(r.handled_at)]] as [string, string][] : []),
+    ]),
+  ];
+  if (r.details) parts.push(section("Beschreibung des Melders", el("div", r.details, "quote plain")));
+  if (r.message) {
+    const box = el("div");
+    if (r.message.text) {
+      box.append(el("div", r.message.text, "quote"));
+      box.append(el("p", `Gesendet ${when(r.message.sent_at)}. Der Melder hat diesen Text freiwillig mitgeschickt. Der Server konnte nur prüfen, dass es die Nachricht im Chat gibt und dass sie von der gemeldeten Person stammt.`, "hint"));
+    } else {
+      box.append(el("p", `Eine Nachricht vom ${when(r.message.sent_at)} wurde gemeldet, aber ohne Text (der Melder wollte ihn nicht mitschicken).`, "muted"));
+    }
+    parts.push(section("Gemeldete Nachricht", box));
+  }
+
+  const note = el("textarea");
+  note.maxLength = 1000;
+  note.placeholder = "Interne Notiz, z. B. was du gemacht hast (nur für Admins sichtbar)";
+  note.value = r.note || "";
+  note.setAttribute("aria-label", "Notiz");
+  parts.push(section("Notiz", note));
+
+  const update = (status: string, message: string) => run(async () => {
+    await api(`/api/admin/moderation/reports/${encodeURIComponent(r.id)}/update`, { status, note: note.value });
+    toast(message);
+    r.status = status;
+    r.note = note.value.trim() || null;
+    if (status === "done") { r.handled_by = adminName; r.handled_at = new Date().toISOString(); }
+    await loadReports();
+    if (reportFilter === "all" || reportFilter === status) {
+      showReport(r);
+    } else {
+      closeDetail("report-detail", "flag", "Meldung auswählen");
+    }
+  });
+
+  const actions = el("div", null, "actions");
+  if (done) {
+    actions.append(button("Wieder öffnen", "", () => update("open", "Meldung wieder geöffnet."), "undo"));
+  } else {
+    actions.append(button("Erledigt", "primary", () => update("done", "Meldung erledigt."), "task_alt"));
+  }
+  actions.append(button("Notiz speichern", "", () => update(r.status, "Notiz gespeichert."), "save"));
+  if (r.reported.id && r.reported.username) {
+    actions.append(button("Nutzer öffnen", "", () => { switchTab("users"); run(() => showUser(r.reported.id)); }, "person"));
+    if (!r.reported.banned) {
+      actions.append(button("Nutzer sperren", "danger", () => banUser(r.reported.id, r.reported.username, async () => {
+        r.reported.banned = true;
+        if (!done && await ask("Meldung auch erledigen?", `${reportedName} ist jetzt gesperrt. Soll die Meldung als erledigt markiert werden?`, null, "Erledigt", false) !== null) {
+          if (!note.value.trim()) note.value = "Nutzer gesperrt.";
+          await update("done", "Gesperrt und erledigt.");
+        } else {
+          showReport(r);
+        }
+      }), "block"));
+    }
+  }
+  actions.append(button("Löschen", "danger", async () => {
+    if (await ask("Meldung löschen?", "Die Meldung wird endgültig gelöscht (erledigte Meldungen werden nach 90 Tagen sowieso gelöscht).", null, "Löschen") === null) return;
+    await run(async () => {
+      await api(`/api/admin/moderation/reports/${encodeURIComponent(r.id)}/delete`, {});
+      toast("Meldung gelöscht.");
+      closeDetail("report-detail", "flag", "Meldung auswählen");
+      await loadReports();
+    });
+  }, "delete"));
+  parts.push(actions);
+  openDetail("report-detail", ...parts);
 }
 
 // ------------------------------------------------------------- groups
@@ -276,20 +791,44 @@ let groupPage = 0;
 async function loadGroups(): Promise<void> {
   const q = encodeURIComponent($<HTMLInputElement>("group-search").value.trim());
   const data = await api(`/api/admin/groups?q=${q}&page=${groupPage}`);
-  $("group-rows").replaceChildren(...data.groups.map((g: Json) =>
-    row([g.name || "(ohne Namen)", g.owner || "–", String(g.members), when(g.last_activity)], () => run(() => showGroup(g.id)))));
+  const list = $("group-list");
+  if (!data.groups.length) {
+    list.replaceChildren(empty("forum", "Keine Gruppen gefunden"));
+  } else {
+    list.replaceChildren(...data.groups.map((g: Json) => {
+      const row = makeRow("group", () => run(() => showGroup(g.id)));
+      row.append(
+        avatar(g.name || "#"),
+        cellText(g.name || "(ohne Namen)", g.owner ? `Besitzer @${g.owner}` : "ohne Besitzer"),
+        el("div", ago(g.last_activity), "cell hide-sm"),
+        badge(`${num(g.members)} Mitgl.`, "teal"),
+        el("div", when(g.created_at), "cell hide-md"),
+      );
+      return row;
+    }));
+  }
   pager($("group-pager"), data.total, data.page_size, groupPage, (p) => { groupPage = p; run(loadGroups); });
 }
 
 async function showGroup(id: string): Promise<void> {
   const { group: g } = await api(`/api/admin/groups/${encodeURIComponent(id)}`);
-  const box = $("group-detail");
   const name = String(g.name || "");
-  box.replaceChildren(el("h2", name || "(ohne Namen)"), facts([
-    ["ID", g.id], ["Besitzer", g.owner || "–"], ["Erstellt", when(g.created_at)],
-    ["Letzte Aktivität", when(g.last_activity)], ["Einladungslink", g.invite_link ? "aktiv" : "aus"],
-    ["Nachrichten", String(g.messages)], ["Dateien", bytes(g.file_bytes)],
-  ]));
+  const parts: HTMLElement[] = [
+    detailHead(backButton("group-detail", "forum", "Gruppe auswählen"), avatar(name || "#", "large"), name || "(ohne Namen)", `${g.members.length} Mitglieder`, g.invite_link ? [badge("Einladungslink aktiv", "teal")] : []),
+    info([
+      ["Besitzer", g.owner ? `@${g.owner}` : "–"],
+      ["Erstellt", when(g.created_at)],
+      ["Letzte Aktivität", ago(g.last_activity)],
+      ["Nachrichten", num(g.messages)],
+      ["Dateien", bytes(g.file_bytes)],
+      ["ID", g.id],
+    ]),
+  ];
+  const members = el("div", null, "list");
+  for (const m of g.members) {
+    members.append(listItem(m.display_name || `@${m.username}`, `@${m.username} · ${roleName(m.role)}`, avatar(m.username || "", "small"), m.role === "owner" ? badge("Besitzer", "teal") : undefined, () => { switchTab("users"); run(() => showUser(m.id)); }));
+  }
+  parts.push(section(`Mitglieder (${g.members.length})`, members));
   const actions = el("div", null, "actions");
   actions.append(button("Gruppe löschen", "danger", async () => {
     const typed = await ask("Gruppe endgültig löschen", "Alle Nachrichten, Dateien und Mitgliedschaften der Gruppe werden gelöscht. Zum Bestätigen den Gruppennamen eintippen.", { placeholder: name || "(leer lassen)" }, "Löschen");
@@ -297,17 +836,109 @@ async function showGroup(id: string): Promise<void> {
     await run(async () => {
       await api(`/api/admin/groups/${encodeURIComponent(id)}/delete`, { confirm: typed });
       toast("Gruppe gelöscht.");
-      box.replaceChildren(el("p", "Gruppe auswählen.", "muted"));
+      closeDetail("group-detail", "forum", "Gruppe auswählen");
       await loadGroups();
     });
+  }, "delete"));
+  parts.push(section("Aktionen", actions));
+  openDetail("group-detail", ...parts);
+}
+
+// ------------------------------------------------------------- system
+
+function check(label: string, ok: boolean, detail: string): HTMLDivElement {
+  const row = el("div", null, "check");
+  row.append(icon(ok ? "check_circle" : "radio_button_unchecked", ok ? "ok" : "bad"), el("span", label, "grow"), el("span", detail, "muted tiny"));
+  return row;
+}
+
+async function loadSystem(): Promise<void> {
+  const s = await api("/api/admin/system");
+  const card = (title: string, ...children: HTMLElement[]) => {
+    const box = el("div", null, "card");
+    box.append(el("h2", title), ...children);
+    return box;
+  };
+  const st = s.settings || {};
+  const features = el("div", null, "check-list");
+  features.append(
+    check("E-Mail-Versand", !!st.mail, st.mail ? "eingerichtet" : "nicht eingerichtet"),
+    check("TURN-Server für Anrufe", !!st.turn, st.turn ? "eingerichtet" : "fehlt"),
+    check("Web-Push", !!st.web_push, st.web_push ? "aktiv" : "aus"),
+    check("Apple-Push (iOS)", !!st.apns, st.apns ? "eingerichtet" : "aus"),
+    check("Discord-Hinweis bei Meldungen", !!st.report_webhook, st.report_webhook ? "eingerichtet" : "aus"),
+  );
+  const security = el("div", null, "check-list");
+  security.append(
+    check("Admin-Freigabe über App-Rolle", !!st.admin_role, st.admin_role || "aus"),
+    check("Objekt-ID-Liste", st.admin_oid_list > 0, st.admin_oid_list ? `${st.admin_oid_list} Konto/Konten` : "nicht genutzt"),
+    check("IP-Freigabeliste", !!st.admin_ip_allowlist, st.admin_ip_allowlist ? "aktiv" : "aus"),
+  );
+  const c = s.cleanup || {};
+  const old = Number(c.expired_sessions || 0) + Number(c.expired_resets || 0) + Number(c.expired_links || 0) + Number(c.expired_challenges || 0);
+  const cleanup = el("div", null, "check-list");
+  cleanup.append(
+    check("Abgelaufene Anmeldungen", false, num(c.expired_sessions)),
+    check("Alte Passwort-Links", false, num(c.expired_resets)),
+    check("Alte Kopplungs-Links", false, num(c.expired_links)),
+    check("Alte 2FA-Abfragen", false, num(c.expired_challenges)),
+  );
+  cleanup.querySelectorAll(".icon").forEach((i) => { i.textContent = "delete_sweep"; i.className = "icon"; });
+  const cleanButton = button(`Jetzt aufräumen (${num(old)})`, "", async () => {
+    if (await ask("Aufräumen?", "Abgelaufene Anmeldungen, Links und Abfragen werden gelöscht. Angemeldete Nutzer merken davon nichts.", null, "Aufräumen", false) === null) return;
+    await run(async () => {
+      const r = await api("/api/admin/system/cleanup", {});
+      toast(`${num(r.removed || 0)} Einträge gelöscht.`);
+      await loadSystem();
+    });
+  }, "cleaning_services");
+  cleanButton.disabled = old === 0;
+  $("system").replaceChildren(
+    card("Server", info([
+      ["Version", s.backend_version || "–"],
+      ["Läuft seit", duration(Number(s.uptime_seconds || 0))],
+      ["Datenbank", s.database || "–"],
+      ["Größe", bytes(Number(s.database_bytes || 0))],
+      ["Chat-Adresse", s.chat_url || "–"],
+      ["Admin-Adresse", s.admin_url || "–"],
+    ])),
+    card("Funktionen", features),
+    card("Sicherheit des Admin-Panels", security, info([
+      ["Passkeys", num(s.passkeys)],
+      ["Nutzer mit Authenticator", num(s.totp_users)],
+      ["Push-Geräte", num(s.push_devices)],
+    ])),
+    card("Aufräumen", cleanup, cleanButton),
+  );
+}
+
+// ------------------------------------------------------------- admins
+
+async function loadAdmins(): Promise<void> {
+  const data = await api("/api/admin/admin_sessions");
+  const list = $("admin-sessions");
+  list.replaceChildren(...data.sessions.map((s: Json) => {
+    let trail: HTMLElement;
+    if (s.current) {
+      trail = badge("diese Sitzung", "teal");
+    } else {
+      trail = el("button", null, "icon-btn");
+      (trail as HTMLButtonElement).type = "button";
+      trail.title = "Sitzung beenden";
+      trail.setAttribute("aria-label", "Sitzung beenden");
+      trail.append(icon("logout"));
+      trail.addEventListener("click", async () => {
+        if (await ask("Sitzung beenden?", `${s.name || "Dieser Admin"} wird abgemeldet.`, null, "Beenden") === null) return;
+        await run(async () => {
+          await api(`/api/admin/admin_sessions/${encodeURIComponent(s.id)}/delete`, {});
+          toast("Sitzung beendet.");
+          await loadAdmins();
+        });
+      });
+    }
+    return listItem(`${s.name || "Admin"}${s.upn ? ` · ${s.upn}` : ""}`, `${deviceName(s.user_agent)} · ${s.ip || "?"} · angemeldet ${ago(s.created_at)} · aktiv ${ago(s.last_seen)}`, avatar(s.name || "A", "small"), trail);
   }));
-  box.append(actions, el("h3", `Mitglieder (${g.members.length})`, "sub"));
-  for (const m of g.members) {
-    const item = el("div", null, "item");
-    item.append(el("span", `${m.display_name || m.username} (@${m.username}) · ${m.role}`));
-    item.append(button("Nutzer öffnen", "", () => { switchTab("users"); run(() => showUser(m.id)); }));
-    box.append(item);
-  }
+  if (!data.sessions.length) list.replaceChildren(empty("shield_person", "Keine aktiven Sitzungen"));
 }
 
 // ------------------------------------------------------------- audit log
@@ -315,59 +946,176 @@ async function showGroup(id: string): Promise<void> {
 let auditPage = 0;
 
 async function loadAudit(): Promise<void> {
-  const data = await api(`/api/admin/audit?page=${auditPage}`);
-  $("audit-rows").replaceChildren(...data.entries.map((e: Json) =>
-    row([when(e.at), e.admin || "–", ACTIONS[e.action] || e.action, e.target || "–", e.detail || "", e.ip || ""])));
+  const q = encodeURIComponent($<HTMLInputElement>("audit-search").value.trim());
+  const action = encodeURIComponent($<HTMLSelectElement>("audit-action").value);
+  const data = await api(`/api/admin/audit?page=${auditPage}&q=${q}&filter=${action}`);
+  const list = $("audit-list");
+  if (!data.entries.length) {
+    list.replaceChildren(empty("receipt_long", "Keine Einträge"));
+  } else {
+    list.replaceChildren(...data.entries.map((e: Json) => {
+      const row = makeRow("audit");
+      const bad = /failed|denied|delete|ban$|reset_2fa/.test(String(e.action));
+      const what = el("div");
+      what.style.minWidth = "0";
+      what.append(el("div", ACTIONS[e.action] || e.action, "title"), el("div", [e.target, e.detail].filter(Boolean).join(" · ") || "–", "sub"));
+      if (bad) what.firstElementChild?.prepend(el("span", null, "dot"));
+      const dot = what.querySelector(".dot") as HTMLElement | null;
+      if (dot) { dot.style.background = "var(--danger)"; dot.style.marginRight = "6px"; }
+      row.append(el("div", when(e.at), "cell"), what, el("div", e.admin || "–", "cell"), el("div", e.ip || "", "cell hide-md"), el("div", "", "cell hide-md"));
+      return row;
+    }));
+  }
   pager($("audit-pager"), data.total, data.page_size, auditPage, (p) => { auditPage = p; run(loadAudit); });
 }
 
-// ------------------------------------------------------------- start
+// ------------------------------------------------------------- shell
+
+let adminName = "";
+let currentTab = "overview";
+
+const LOADERS: Record<string, () => Promise<void>> = {
+  overview: loadOverview,
+  users: loadUsers,
+  reports: loadReports,
+  groups: loadGroups,
+  system: loadSystem,
+  admins: loadAdmins,
+  audit: loadAudit,
+};
 
 function switchTab(tab: string): void {
-  document.querySelectorAll<HTMLButtonElement>("#tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
-  document.querySelectorAll<HTMLElement>(".tab").forEach((s) => { s.hidden = s.id !== `tab-${tab}`; });
-  const loaders: Record<string, () => Promise<void>> = { overview: loadStats, users: loadUsers, groups: loadGroups, audit: loadAudit };
-  run(loaders[tab]);
+  currentTab = tab;
+  $("more-menu").hidden = true;
+  document.querySelectorAll<HTMLButtonElement>("#nav button, #bottom-nav button, #more-menu button").forEach((b) => {
+    const isMore = b.dataset.tab === "more";
+    b.classList.toggle("active", isMore ? !MOBILE_TABS.includes(tab) : b.dataset.tab === tab);
+  });
+  document.querySelectorAll<HTMLElement>(".page").forEach((s) => { s.hidden = s.id !== `tab-${tab}`; });
+  $("page-title").textContent = TABS[tab][0];
+  document.title = `${TABS[tab][0]} · SereS Admin`;
+  document.querySelectorAll(".detail.open").forEach((d) => d.classList.remove("open"));
+  window.scrollTo(0, 0);
+  run(LOADERS[tab]);
+}
+
+function buildBottomNav(): void {
+  const nav = $("bottom-nav");
+  const make = (tab: string, label: string, iconName: string) => {
+    const b = el("button");
+    b.type = "button";
+    b.dataset.tab = tab;
+    b.append(icon(iconName), el("span", label));
+    if (tab === "reports") {
+      const count = el("span", null, "nav-count");
+      count.hidden = true;
+      b.append(count);
+    }
+    return b;
+  };
+  for (const tab of MOBILE_TABS) {
+    const b = make(tab, TABS[tab][0], TABS[tab][1]);
+    b.addEventListener("click", () => switchTab(tab));
+    nav.append(b);
+  }
+  const more = make("more", "Mehr", "more_horiz");
+  more.setAttribute("aria-haspopup", "menu");
+  more.addEventListener("click", (e) => {
+    e.stopPropagation();
+    $("more-menu").hidden = !$("more-menu").hidden;
+  });
+  nav.append(more);
+  const menu = $("more-menu");
+  for (const tab of Object.keys(TABS).filter((t) => !MOBILE_TABS.includes(t))) {
+    const b = el("button");
+    b.type = "button";
+    b.dataset.tab = tab;
+    b.append(icon(TABS[tab][1]), el("span", TABS[tab][0]));
+    b.addEventListener("click", () => switchTab(tab));
+    menu.append(b);
+  }
+  const out = el("button");
+  out.type = "button";
+  out.append(icon("logout"), el("span", "Abmelden"));
+  out.addEventListener("click", logout);
+  menu.append(out);
+  document.addEventListener("click", (e) => {
+    if (!menu.hidden && !menu.contains(e.target as Node)) menu.hidden = true;
+  });
+}
+
+function logout(): void {
+  run(async () => {
+    await api("/api/admin/logout", {});
+    window.location.href = "/";
+  });
+}
+
+function tickSession(): void {
+  const left = Math.max(0, Math.round((sessionEnd - Date.now()) / 1000));
+  const mins = Math.floor(left / 60);
+  $("session-left").textContent = left <= 0 ? "abgelaufen"
+    : mins >= 60 ? `${Math.floor(mins / 60)} Std. ${mins % 60} Min.`
+    : `${mins}:${String(left % 60).padStart(2, "0")}`;
+  $("session-timer").classList.toggle("warn", left < 600);
 }
 
 async function start(): Promise<void> {
   const params = new URLSearchParams(window.location.search);
-  const errorCode = params.get("error");
-  if (errorCode) {
-    let text = ERRORS[errorCode] || "Anmeldung fehlgeschlagen.";
-    const oid = params.get("oid");
-    if (errorCode === "not_admin" && oid && /^[0-9a-f-]{36}$/i.test(oid)) {
-      text += ` Objekt-ID dieses Kontos: ${oid} (nur nötig, falls du die Objekt-ID-Liste nutzt).`;
-    }
-    $("login-error").textContent = text;
+  if (params.has("error")) {
+    $("login-error").textContent = NOT_AUTHORIZED;
     $("login-error").hidden = false;
     window.history.replaceState(null, "", "/");
   }
   const session = await api("/api/admin/session");
   if (!session.configured) {
-    $("login-error").textContent = ERRORS.not_configured;
+    $("login-error").textContent = NOT_CONFIGURED;
     $("login-error").hidden = false;
     $("login-button").hidden = true;
   }
   if (!session.logged_in) { showLogin(); return; }
   csrf = session.csrf;
-  $("admin-name").textContent = `${session.name || ""} ${session.upn ? `(${session.upn})` : ""}`.trim();
+  adminName = String(session.name || session.upn || "Admin");
+  $("admin-name").textContent = adminName;
+  $("admin-upn").textContent = session.upn || "";
+  $("me-avatar").replaceWith(Object.assign(avatar(adminName, "small"), { id: "me-avatar" }));
+  sessionEnd = new Date(session.expires_at).getTime() || Date.now() + 7200_000;
+  tickSession();
+  window.setInterval(tickSession, 1000);
   $("login-view").hidden = true;
   $("app-view").hidden = false;
 
-  document.querySelectorAll<HTMLButtonElement>("#tabs button").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab || "overview")));
-  let timer = 0;
-  const debounced = (load: () => void) => () => { window.clearTimeout(timer); timer = window.setTimeout(load, 250); };
-  $("user-search").addEventListener("input", debounced(() => { userPage = 0; run(loadUsers); }));
-  $("user-banned").addEventListener("change", () => { userPage = 0; run(loadUsers); });
-  $("group-search").addEventListener("input", debounced(() => { groupPage = 0; run(loadGroups); }));
-  $("logout-button").addEventListener("click", () => run(async () => {
-    await api("/api/admin/logout", {});
-    window.location.href = "/";
+  buildBottomNav();
+  document.querySelectorAll<HTMLButtonElement>("#nav button").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab || "overview")));
+  const debounce = (load: () => void) => {
+    let timer = 0;
+    return () => { window.clearTimeout(timer); timer = window.setTimeout(load, 250); };
+  };
+  $("user-search").addEventListener("input", debounce(() => { userPage = 0; run(loadUsers); }));
+  $("user-sort").addEventListener("change", () => { userPage = 0; run(loadUsers); });
+  document.querySelectorAll<HTMLButtonElement>("#user-filters button").forEach((b) => b.addEventListener("click", () => { setUserFilter(b.dataset.filter || ""); run(loadUsers); }));
+  $("report-search").addEventListener("input", debounce(() => { reportPage = 0; run(loadReports); }));
+  document.querySelectorAll<HTMLButtonElement>("#report-filters button").forEach((b) => b.addEventListener("click", () => { setReportFilter(b.dataset.filter || "open"); run(loadReports); }));
+  $("group-search").addEventListener("input", debounce(() => { groupPage = 0; run(loadGroups); }));
+  $("audit-search").addEventListener("input", debounce(() => { auditPage = 0; run(loadAudit); }));
+  const actionSelect = $<HTMLSelectElement>("audit-action");
+  const all = el("option", "Alle Aktionen");
+  all.value = "";
+  actionSelect.append(all, ...Object.entries(ACTIONS).map(([value, label]) => {
+    const option = el("option", label);
+    option.value = value;
+    return option;
   }));
+  actionSelect.addEventListener("change", () => { auditPage = 0; run(loadAudit); });
+  $("refresh").addEventListener("click", () => run(LOADERS[currentTab]));
+  $("logout-button").addEventListener("click", logout);
+  $("logout-mobile").addEventListener("click", logout);
   $("revoke-admins").addEventListener("click", async () => {
-    if (await ask("Alle Admin-Sitzungen beenden?", "Alle Admins (auch du) werden sofort abgemeldet.", null) === null) return;
+    if (await ask("Alle Admin-Sitzungen beenden?", "Alle Admins (auch du) werden sofort abgemeldet.", null, "Alle beenden") === null) return;
     await run(async () => { await api("/api/admin/sessions/revoke_all", {}); window.location.href = "/"; });
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") document.querySelectorAll(".detail.open").forEach((d) => d.classList.remove("open"));
   });
   switchTab("overview");
 }

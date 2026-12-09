@@ -39,10 +39,19 @@ const SESSION_MAX_SECONDS: i64 = 2 * 3600;
 const SESSION_IDLE_SECONDS: i64 = 30 * 60;
 const FRESH_LOGIN_SECONDS: i64 = 15 * 60;
 const LOGIN_STATE_SECONDS: i64 = 10 * 60;
-const FLOW_COOKIE: &str = "seres_admin_flow";
+/// Every failed sign-in ends here, whatever the reason (wrong account, not an
+/// admin, expired, blocked IP, ...): the page only says "not authorized". The
+/// reason is in the audit log and the server log.
+const DENIED: &str = "/?error=unauthorized";
 const PAGE_SIZE: i64 = 50;
 
+fn started() -> &'static Instant {
+    static STARTED: OnceLock<Instant> = OnceLock::new();
+    STARTED.get_or_init(Instant::now)
+}
+
 pub fn router() -> Router<AppState> {
+    started();
     Router::new()
         .route("/api/admin/auth/login", get(login_start))
         .route("/api/admin/auth/callback", get(login_callback))
@@ -63,6 +72,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/admin/users/{id}/ban", post(user_ban))
         .route("/api/admin/users/{id}/unban", post(user_unban))
         .route("/api/admin/users/{id}/reset_2fa", post(user_reset_2fa))
+        .route("/api/admin/users/{id}/send_reset", post(user_send_reset))
         .route(
             "/api/admin/users/{id}/reset_profile",
             post(user_reset_profile),
@@ -72,6 +82,59 @@ pub fn router() -> Router<AppState> {
         .route("/api/admin/groups/{id}", get(group_detail))
         .route("/api/admin/groups/{id}/delete", post(group_delete))
         .route("/api/admin/audit", get(audit_log))
+        .route("/api/admin/stats/history", get(stats_history))
+        .route("/api/admin/users/{id}/email", post(user_set_email))
+        .route(
+            "/api/admin/users/{id}/display_name",
+            post(user_set_display_name),
+        )
+        .route("/api/admin/users/{id}/export", get(user_export))
+        .route("/api/admin/system", get(system_info))
+        .route("/api/admin/system/cleanup", post(system_cleanup))
+        .route("/api/admin/admin_sessions", get(list_admin_sessions))
+        .route(
+            "/api/admin/admin_sessions/{id}/delete",
+            post(delete_admin_session),
+        )
+        .route("/api/admin/moderation/reports", get(list_reports))
+        .route(
+            "/api/admin/moderation/reports/{id}/update",
+            post(update_report),
+        )
+        .route(
+            "/api/admin/moderation/reports/{id}/delete",
+            post(delete_report),
+        )
+}
+
+/// Stricter headers than the chat server: the admin page loads nothing from
+/// other sites and can never be shown inside a frame (no clickjacking).
+pub async fn admin_headers(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        "Content-Security-Policy",
+        HeaderValue::from_static(
+            "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+        ),
+    );
+    headers.insert("X-Frame-Options", HeaderValue::from_static("DENY"));
+    headers.insert(
+        "Cross-Origin-Opener-Policy",
+        HeaderValue::from_static("same-origin"),
+    );
+    headers.insert(
+        "Cross-Origin-Resource-Policy",
+        HeaderValue::from_static("same-origin"),
+    );
+    headers.insert(
+        "Permissions-Policy",
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=(), display-capture=()"),
+    );
+    response
 }
 
 // ---------------------------------------------------------------- settings
@@ -183,6 +246,16 @@ fn eq(a: &str, b: &str) -> bool {
     a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
 }
 
+fn flow_cookie_name(cfg: &EntraConfig) -> &'static str {
+    // __Host-: only this exact origin can set it (no cookie from a sibling
+    // subdomain to slip a foreign sign-in into the admin's browser).
+    if cfg.https {
+        "__Host-seres_admin_flow"
+    } else {
+        "seres_admin_flow"
+    }
+}
+
 fn session_cookie_name(cfg: &EntraConfig) -> &'static str {
     if cfg.https {
         "__Host-seres_admin"
@@ -233,7 +306,9 @@ fn db_error() -> Response {
 }
 
 fn ip_allowed(cfg: &EntraConfig, ip: IpAddr) -> bool {
-    cfg.allowed_ips.is_empty() || cfg.allowed_ips.contains(&ip)
+    // ::ffff:1.2.3.4 (IPv4 on an IPv6 socket) counts as 1.2.3.4.
+    let ip = ip.to_canonical();
+    cfg.allowed_ips.is_empty() || cfg.allowed_ips.iter().any(|a| a.to_canonical() == ip)
 }
 
 fn seconds_since(iso: &str) -> i64 {
@@ -312,12 +387,22 @@ async fn require_admin(
             StatusCode::SERVICE_UNAVAILABLE,
         )
     })?;
+    require_admin_with(state, headers, peer, write, &cfg).await
+}
+
+async fn require_admin_with(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer: SocketAddr,
+    write: bool,
+    cfg: &EntraConfig,
+) -> Result<Admin, Response> {
     let ip = super::client_ip(headers, peer);
-    if !ip_allowed(&cfg, ip) {
+    if !ip_allowed(cfg, ip) {
         return Err(fail("Access denied", "ip", StatusCode::FORBIDDEN));
     }
     let unauthorized = || fail("Not signed in", "login", StatusCode::UNAUTHORIZED);
-    let token = cookie_value(headers, session_cookie_name(&cfg)).ok_or_else(unauthorized)?;
+    let token = cookie_value(headers, session_cookie_name(cfg)).ok_or_else(unauthorized)?;
     let token_hash = hash_token(&token);
     let row =
         crate::database::query("SELECT * FROM admin_sessions WHERE token_hash=? AND expires_at>?")
@@ -406,14 +491,14 @@ async fn login_start(
 ) -> Response {
     let cfg = match config() {
         Ok(cfg) => cfg,
-        Err(_) => return redirect("/?error=not_configured"),
+        Err(_) => return redirect(DENIED),
     };
     let ip = super::client_ip(&headers, peer);
     if !ip_allowed(&cfg, ip) {
-        return redirect("/?error=ip");
+        return redirect(DENIED);
     }
     if state.rate_limited(format!("admin-login:{ip}"), 20, 600) {
-        return redirect("/?error=rate");
+        return redirect(DENIED);
     }
     let flow_state = random_token();
     let nonce = random_token();
@@ -435,11 +520,11 @@ async fn login_start(
     .await
     .is_err()
     {
-        return redirect("/?error=server");
+        return redirect(DENIED);
     }
     let mut url = match url::Url::parse(&format!("{}/oauth2/v2.0/authorize", cfg.authority())) {
         Ok(url) => url,
-        Err(_) => return redirect("/?error=server"),
+        Err(_) => return redirect(DENIED),
     };
     url.query_pairs_mut()
         .append_pair("client_id", &cfg.client_id)
@@ -459,9 +544,9 @@ async fn login_start(
     add_cookie(
         &mut response,
         &cookie(
-            FLOW_COOKIE,
+            flow_cookie_name(&cfg),
             &flow_state,
-            "/api/admin/auth",
+            "/",
             "Lax",
             LOGIN_STATE_SECONDS,
             cfg.https,
@@ -485,16 +570,26 @@ async fn login_callback(
 ) -> Response {
     let cfg = match config() {
         Ok(cfg) => cfg,
-        Err(_) => return redirect("/?error=not_configured"),
+        Err(_) => return redirect(DENIED),
     };
-    let ip = super::client_ip(&headers, peer);
-    if !ip_allowed(&cfg, ip) {
-        return redirect("/?error=ip");
+    callback_with(&state, peer, &headers, query, &cfg).await
+}
+
+async fn callback_with(
+    state: &AppState,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    query: CallbackQuery,
+    cfg: &EntraConfig,
+) -> Response {
+    let ip = super::client_ip(headers, peer);
+    if !ip_allowed(cfg, ip) {
+        return redirect(DENIED);
     }
     if state.rate_limited(format!("admin-callback:{ip}"), 20, 600) {
-        return redirect("/?error=rate");
+        return redirect(DENIED);
     }
-    let clear_flow = cookie(FLOW_COOKIE, "", "/api/admin/auth", "Lax", 0, cfg.https);
+    let clear_flow = cookie(flow_cookie_name(cfg), "", "/", "Lax", 0, cfg.https);
     let done = |location: &str| {
         let mut response = redirect(location);
         add_cookie(&mut response, &clear_flow);
@@ -506,13 +601,18 @@ async fn login_callback(
         } else {
             "invalid"
         };
-        audit(&state, None, ip, "login_failed", None, Some(reason)).await;
-        return done(&format!("/?error={reason}"));
+        audit(state, None, ip, "login_failed", None, Some(reason)).await;
+        return done(DENIED);
     };
-    let cookie_state = cookie_value(&headers, FLOW_COOKIE).unwrap_or_default();
-    if code.len() > 4096 || flow_state.len() > 128 || !eq(&cookie_state, flow_state) {
+    let cookie_state = cookie_value(headers, flow_cookie_name(cfg)).unwrap_or_default();
+    if code.is_empty()
+        || code.len() > 4096
+        || flow_state.is_empty()
+        || flow_state.len() > 128
+        || !eq(&cookie_state, flow_state)
+    {
         audit(
-            &state,
+            state,
             None,
             ip,
             "login_failed",
@@ -520,7 +620,7 @@ async fn login_callback(
             Some("state mismatch"),
         )
         .await;
-        return done("/?error=invalid");
+        return done(DENIED);
     }
     // One use only.
     let row = crate::database::query(
@@ -532,7 +632,7 @@ async fn login_callback(
     .await;
     let Ok(Some(row)) = row else {
         audit(
-            &state,
+            state,
             None,
             ip,
             "login_failed",
@@ -540,22 +640,22 @@ async fn login_callback(
             Some("unknown or expired state"),
         )
         .await;
-        return done("/?error=expired");
+        return done(DENIED);
     };
     let nonce: String = row.try_get("nonce").unwrap_or_default();
     let verifier: String = row.try_get("verifier").unwrap_or_default();
-    let id_token = match exchange_code(&cfg, code, &verifier).await {
+    let id_token = match exchange_code(cfg, code, &verifier).await {
         Ok(token) => token,
         Err(reason) => {
-            audit(&state, None, ip, "login_failed", None, Some(reason)).await;
-            return done("/?error=token");
+            audit(state, None, ip, "login_failed", None, Some(reason)).await;
+            return done(DENIED);
         }
     };
-    let claims = match verify_id_token(&cfg, &id_token, &nonce).await {
+    let claims = match verify_id_token(cfg, &id_token, &nonce).await {
         Ok(claims) => claims,
         Err(reason) => {
-            audit(&state, None, ip, "login_failed", None, Some(reason)).await;
-            return done("/?error=token");
+            audit(state, None, ip, "login_failed", None, Some(reason)).await;
+            return done(DENIED);
         }
     };
     let oid = claims["oid"].as_str().unwrap_or_default().to_owned();
@@ -571,9 +671,9 @@ async fn login_callback(
         .chars()
         .take(200)
         .collect::<String>();
-    if !authorized(&cfg, &claims) {
+    if !authorized(cfg, &claims) {
         audit(
-            &state,
+            state,
             None,
             ip,
             "login_denied",
@@ -581,7 +681,7 @@ async fn login_callback(
             Some(&format!("{name} <{upn}> is not an admin")),
         )
         .await;
-        return done(&format!("/?error=not_admin&oid={oid}"));
+        return done(DENIED);
     }
     let token = random_token();
     let csrf = random_token();
@@ -611,7 +711,7 @@ async fn login_callback(
     .await
     .is_err()
     {
-        return done("/?error=server");
+        return done(DENIED);
     }
     let admin = Admin {
         token_hash: hash_token(&token),
@@ -620,12 +720,12 @@ async fn login_callback(
         created_at: now,
         ip,
     };
-    audit(&state, Some(&admin), ip, "login", None, Some(&upn)).await;
+    audit(state, Some(&admin), ip, "login", None, Some(&upn)).await;
     let mut response = done("/");
     add_cookie(
         &mut response,
         &cookie(
-            session_cookie_name(&cfg),
+            session_cookie_name(cfg),
             &token,
             "/",
             "Strict",
@@ -893,8 +993,9 @@ async fn session_info(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(reason) = config() {
-        return json_ok(json!({"configured": false, "logged_in": false, "reason": reason}));
+    // Why it is not configured is only in the server log, not for visitors.
+    if config().is_err() {
+        return json_ok(json!({"configured": false, "logged_in": false}));
     }
     match require_admin(&state, &headers, peer, false).await {
         Ok(admin) => {
@@ -998,6 +1099,7 @@ async fn stats(
         "files": count(&state, "SELECT COUNT(*) FROM files", &[]).await,
         "file_bytes": count(&state, "SELECT COALESCE(SUM(size),0) FROM files", &[]).await,
         "calls_day": count(&state, "SELECT COUNT(*) FROM calls WHERE started_at>?", &[&day]).await,
+        "reports_open": count(&state, "SELECT COUNT(*) FROM reports WHERE status='open'", &[]).await,
     }))
 }
 
@@ -1006,6 +1108,7 @@ struct ListQuery {
     q: Option<String>,
     page: Option<i64>,
     filter: Option<String>,
+    sort: Option<String>,
 }
 
 fn user_summary(row: &crate::database::Row) -> Value {
@@ -1020,6 +1123,7 @@ fn user_summary(row: &crate::database::Row) -> Value {
         "banned_at": opt("banned_at"),
         "ban_reason": opt("ban_reason"),
         "sessions": row.try_get::<i64, _>("sessions").unwrap_or(0),
+        "twofa": row.try_get::<i64, _>("twofa").unwrap_or(0) != 0,
     })
 }
 
@@ -1031,24 +1135,55 @@ async fn list_users(
 ) -> Response {
     let _admin = admin_or_return!(state, headers, peer, false);
     let pattern = like_pattern(query.q.as_deref().unwrap_or("").trim());
-    let banned_only = query.filter.as_deref() == Some("banned");
+    // Filters: all, banned, online (last 2 minutes), twofa, nofa, new (7 days),
+    // reported (open reports).
+    let filter_code: i64 = match query.filter.as_deref() {
+        Some("banned") => 1,
+        Some("online") => 2,
+        Some("twofa") => 3,
+        Some("nofa") => 4,
+        Some("new") => 5,
+        Some("reported") => 6,
+        _ => 0,
+    };
     let page = query.page.unwrap_or(0).clamp(0, 100_000);
-    let filter = "(username LIKE ?1 ESCAPE '\\' OR email LIKE ?1 ESCAPE '\\' OR display_name LIKE ?1 ESCAPE '\\' OR id=?2) AND (?3=0 OR banned_at IS NOT NULL)";
+    let filter = "(username LIKE ?1 ESCAPE '\\' OR email LIKE ?1 ESCAPE '\\' OR display_name LIKE ?1 ESCAPE '\\' OR id=?2)
+        AND (?3=0
+          OR (?3=1 AND banned_at IS NOT NULL)
+          OR (?3=2 AND last_seen>?4)
+          OR (?3=3 AND (totp_secret IS NOT NULL OR EXISTS (SELECT 1 FROM passkeys p WHERE p.user_id=users.id)))
+          OR (?3=4 AND totp_secret IS NULL AND NOT EXISTS (SELECT 1 FROM passkeys p WHERE p.user_id=users.id))
+          OR (?3=5 AND created_at>?5)
+          OR (?3=6 AND EXISTS (SELECT 1 FROM reports r WHERE r.reported_id=users.id AND r.status='open')))";
+    let order = match query.sort.as_deref() {
+        Some("last_seen") => "COALESCE(users.last_seen,'') DESC",
+        Some("username") => "users.username",
+        Some("oldest") => "COALESCE(users.created_at,'')",
+        _ => "COALESCE(users.created_at,'') DESC",
+    };
+    let q = query.q.as_deref().unwrap_or("").trim().to_owned();
+    let online = iso_after(-120);
+    let week = iso_after(-7 * 24 * 3600);
     let total =
         crate::database::query_scalar::<i64>(&format!("SELECT COUNT(*) FROM users WHERE {filter}"))
             .bind(&pattern)
-            .bind(query.q.as_deref().unwrap_or("").trim())
-            .bind(i64::from(banned_only))
+            .bind(&q)
+            .bind(filter_code)
+            .bind(&online)
+            .bind(&week)
             .fetch_one(&state.db)
             .await
             .unwrap_or(0);
     let rows = crate::database::query(&format!(
-        "SELECT u.*, (SELECT COUNT(*) FROM user_sessions s WHERE s.user_id=u.id AND s.expires_at>?4) AS sessions
-         FROM users u WHERE {filter} ORDER BY COALESCE(u.created_at,'') DESC, u.username LIMIT ?5 OFFSET ?6"
+        "SELECT users.*, (SELECT COUNT(*) FROM user_sessions s WHERE s.user_id=users.id AND s.expires_at>?6) AS sessions,
+                CASE WHEN totp_secret IS NOT NULL OR EXISTS (SELECT 1 FROM passkeys p WHERE p.user_id=users.id) THEN 1 ELSE 0 END AS twofa
+         FROM users WHERE {filter} ORDER BY {order}, users.username LIMIT ?7 OFFSET ?8"
     ))
     .bind(&pattern)
-    .bind(query.q.as_deref().unwrap_or("").trim())
-    .bind(i64::from(banned_only))
+    .bind(&q)
+    .bind(filter_code)
+    .bind(&online)
+    .bind(&week)
     .bind(now_iso())
     .bind(PAGE_SIZE)
     .bind(page * PAGE_SIZE)
@@ -1136,6 +1271,8 @@ async fn user_detail(
         "dms": count(&state, "SELECT COUNT(*) FROM chat_members m JOIN chats c ON c.id=m.chat_id WHERE m.user_id=? AND c.type='dm'", &[&id]).await,
         "messages": count(&state, "SELECT COUNT(*) FROM messages WHERE sender_id=? AND deleted=0", &[&id]).await,
         "file_bytes": count(&state, "SELECT COALESCE(SUM(size),0) FROM files WHERE uploader_id=?", &[&id]).await,
+        "reports": count(&state, "SELECT COUNT(*) FROM reports WHERE reported_id=?", &[&id]).await,
+        "reports_open": count(&state, "SELECT COUNT(*) FROM reports WHERE reported_id=? AND status='open'", &[&id]).await,
         "devices": sessions,
         "groups": groups,
     });
@@ -1382,6 +1519,68 @@ async fn user_reset_2fa(
         Some(&admin),
         admin.ip,
         "user_reset_2fa",
+        Some(&name),
+        None,
+    )
+    .await;
+    json_ok(json!({}))
+}
+
+/// E-mails the user a password reset link (the same link as "Forgot
+/// password?" on the login page, valid for 60 minutes).
+async fn user_send_reset(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let admin = admin_or_return!(state, headers, peer, true);
+    let url = match crate::api::password_reset::admin_reset_settings() {
+        Ok(url) => url,
+        Err(reason) => return fail(reason, "mail", StatusCode::SERVICE_UNAVAILABLE),
+    };
+    if state.rate_limited(format!("admin-reset:{id}"), 3, 3600) {
+        return fail(
+            "Too many reset e-mails for this user, try again later",
+            "rate",
+            StatusCode::TOO_MANY_REQUESTS,
+        );
+    }
+    let user = match crate::database::query("SELECT * FROM users WHERE id=?")
+        .bind(&id)
+        .fetch_optional(&state.db)
+        .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return error("User not found", StatusCode::NOT_FOUND),
+        Err(_) => return db_error(),
+    };
+    let lang = body["lang"]
+        .as_str()
+        .filter(|v| matches!(*v, "de" | "en" | "fr"))
+        .unwrap_or("de");
+    match crate::api::password_reset::send_reset_link(&state, &user, lang, &url).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return fail(
+                "This account has no valid e-mail address",
+                "no_email",
+                StatusCode::BAD_REQUEST,
+            );
+        }
+        Err(_) => return db_error(),
+    }
+    let name: String = user
+        .try_get::<Option<String>, _>("username")
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| id.clone());
+    audit(
+        &state,
+        Some(&admin),
+        admin.ip,
+        "user_send_reset",
         Some(&name),
         None,
     )
@@ -1730,13 +1929,26 @@ async fn audit_log(
 ) -> Response {
     let _admin = admin_or_return!(state, headers, peer, false);
     let page = query.page.unwrap_or(0).clamp(0, 100_000);
-    let total = count(&state, "SELECT COUNT(*) FROM admin_audit", &[]).await;
-    let rows =
-        crate::database::query("SELECT * FROM admin_audit ORDER BY id DESC LIMIT ? OFFSET ?")
-            .bind(PAGE_SIZE)
-            .bind(page * PAGE_SIZE)
-            .fetch_all(&state.db)
-            .await;
+    let pattern = like_pattern(query.q.as_deref().unwrap_or("").trim());
+    let action = query.filter.clone().unwrap_or_default();
+    let filter = "(COALESCE(admin_name,'') LIKE ?1 ESCAPE '\\' OR COALESCE(target,'') LIKE ?1 ESCAPE '\\' OR COALESCE(detail,'') LIKE ?1 ESCAPE '\\' OR COALESCE(ip,'') LIKE ?1 ESCAPE '\\') AND (?2='' OR action=?2)";
+    let total = crate::database::query_scalar::<i64>(&format!(
+        "SELECT COUNT(*) FROM admin_audit WHERE {filter}"
+    ))
+    .bind(&pattern)
+    .bind(&action)
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(0);
+    let rows = crate::database::query(&format!(
+        "SELECT * FROM admin_audit WHERE {filter} ORDER BY id DESC LIMIT ?3 OFFSET ?4"
+    ))
+    .bind(&pattern)
+    .bind(&action)
+    .bind(PAGE_SIZE)
+    .bind(page * PAGE_SIZE)
+    .fetch_all(&state.db)
+    .await;
     let Ok(rows) = rows else { return db_error() };
     let entries: Vec<Value> = rows
         .iter()
@@ -1754,6 +1966,705 @@ async fn audit_log(
         })
         .collect();
     json_ok(json!({"total": total, "page_size": PAGE_SIZE, "entries": entries}))
+}
+
+// ---------------------------------------------------------------- more tools
+
+/// Sign-ups, messages and active users per day for the last 14 days.
+async fn stats_history(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let _admin = admin_or_return!(state, headers, peer, false);
+    let since = (chrono::Utc::now() - chrono::Duration::days(13))
+        .format("%Y-%m-%dT00:00:00Z")
+        .to_string();
+    let per_day = |sql: &'static str| {
+        let since = since.clone();
+        let state = state.clone();
+        async move {
+            let rows = crate::database::query(sql)
+                .bind(since)
+                .fetch_all(&state.db)
+                .await
+                .unwrap_or_default();
+            rows.iter()
+                .map(|r| {
+                    (
+                        r.try_get::<String, _>("day").unwrap_or_default(),
+                        r.try_get::<i64, _>("n").unwrap_or(0),
+                    )
+                })
+                .collect::<std::collections::HashMap<_, _>>()
+        }
+    };
+    let signups = per_day("SELECT SUBSTR(created_at,1,10) AS day, COUNT(*) AS n FROM users WHERE created_at>=? GROUP BY SUBSTR(created_at,1,10)").await;
+    let messages = per_day("SELECT SUBSTR(created_at,1,10) AS day, COUNT(*) AS n FROM messages WHERE created_at>=? AND kind!='system' GROUP BY SUBSTR(created_at,1,10)").await;
+    let days: Vec<Value> = (0..14)
+        .rev()
+        .map(|back| {
+            let day = (chrono::Utc::now() - chrono::Duration::days(back))
+                .format("%Y-%m-%d")
+                .to_string();
+            json!({
+                "day": day,
+                "signups": signups.get(&day).copied().unwrap_or(0),
+                "messages": messages.get(&day).copied().unwrap_or(0),
+            })
+        })
+        .collect();
+    let top_groups: Vec<Value> = crate::database::query(
+        "SELECT c.id,c.name,(SELECT COUNT(*) FROM chat_members m WHERE m.chat_id=c.id) AS members,
+                (SELECT COUNT(*) FROM messages x WHERE x.chat_id=c.id AND x.created_at>=? AND x.kind!='system') AS recent
+         FROM chats c WHERE c.type='group' ORDER BY recent DESC, members DESC LIMIT 5",
+    )
+    .bind(&since)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default()
+    .iter()
+    .map(|r| {
+        json!({
+            "id": r.try_get::<String, _>("id").unwrap_or_default(),
+            "name": r.try_get::<Option<String>, _>("name").ok().flatten(),
+            "members": r.try_get::<i64, _>("members").unwrap_or(0),
+            "recent": r.try_get::<i64, _>("recent").unwrap_or(0),
+        })
+    })
+    .collect();
+    let newest: Vec<Value> = crate::database::query(
+        "SELECT id,username,display_name,created_at FROM users ORDER BY COALESCE(created_at,'') DESC LIMIT 5",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default()
+    .iter()
+    .map(|r| {
+        json!({
+            "id": r.try_get::<String, _>("id").unwrap_or_default(),
+            "username": r.try_get::<Option<String>, _>("username").ok().flatten(),
+            "display_name": r.try_get::<Option<String>, _>("display_name").ok().flatten(),
+            "created_at": r.try_get::<Option<String>, _>("created_at").ok().flatten(),
+        })
+    })
+    .collect();
+    json_ok(json!({"days": days, "top_groups": top_groups, "newest_users": newest}))
+}
+
+async fn user_set_email(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let admin = admin_or_return!(state, headers, peer, true);
+    let name = match user_name(&state, &id).await {
+        Ok(name) => name,
+        Err(response) => return response,
+    };
+    let email = body["email"].as_str().unwrap_or("").trim().to_owned();
+    if crate::api::auth::parse_email_address(&email).is_none() {
+        return fail("Invalid e-mail address", "email", StatusCode::BAD_REQUEST);
+    }
+    let taken = crate::database::query_scalar::<i64>(
+        "SELECT COUNT(*) FROM users WHERE email=? COLLATE NOCASE AND id!=?",
+    )
+    .bind(&email)
+    .bind(&id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(1);
+    if taken > 0 {
+        return fail(
+            "This e-mail address is already used",
+            "taken",
+            StatusCode::CONFLICT,
+        );
+    }
+    let Ok(mut tx) = state.db.begin_write().await else {
+        return db_error();
+    };
+    let result = async {
+        crate::database::query("UPDATE users SET email=? WHERE id=?")
+            .bind(&email)
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        // Links sent to the old address stop working.
+        crate::database::query("DELETE FROM password_resets WHERE user_id=?")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        Ok::<_, sqlx::Error>(())
+    }
+    .await;
+    if result.is_err() || tx.commit().await.is_err() {
+        return db_error();
+    }
+    audit(
+        &state,
+        Some(&admin),
+        admin.ip,
+        "user_set_email",
+        Some(&name),
+        Some(&email),
+    )
+    .await;
+    json_ok(json!({}))
+}
+
+async fn user_set_display_name(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let admin = admin_or_return!(state, headers, peer, true);
+    let name = match user_name(&state, &id).await {
+        Ok(name) => name,
+        Err(response) => return response,
+    };
+    let normalized = body["display_name"]
+        .as_str()
+        .unwrap_or("")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if normalized.chars().count() > 32 || normalized.chars().any(char::is_control) {
+        return fail(
+            "Display name can be at most 32 characters",
+            "display_name",
+            StatusCode::BAD_REQUEST,
+        );
+    }
+    let stored = (!normalized.is_empty()).then_some(normalized.as_str());
+    if crate::database::query("UPDATE users SET display_name=? WHERE id=?")
+        .bind(stored)
+        .bind(&id)
+        .execute(&state.db)
+        .await
+        .is_err()
+    {
+        return db_error();
+    }
+    audit(
+        &state,
+        Some(&admin),
+        admin.ip,
+        "user_set_display_name",
+        Some(&name),
+        Some(&normalized),
+    )
+    .await;
+    json_ok(json!({}))
+}
+
+/// Everything the server stores about an account, except secrets and
+/// encrypted content (for GDPR requests). Downloaded as a JSON file.
+async fn user_export(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let admin = admin_or_return!(state, headers, peer, false);
+    let user = match crate::database::query("SELECT * FROM users WHERE id=?")
+        .bind(&id)
+        .fetch_optional(&state.db)
+        .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return error("User not found", StatusCode::NOT_FOUND),
+        Err(_) => return db_error(),
+    };
+    let opt = |name: &str| user.try_get::<Option<String>, _>(name).ok().flatten();
+    let names = |sql: &'static str| {
+        let id = id.clone();
+        let state = state.clone();
+        async move {
+            crate::database::query_scalar::<Option<String>>(sql)
+                .bind(&id)
+                .fetch_all(&state.db)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+        }
+    };
+    let devices: Vec<Value> = crate::database::query(
+        "SELECT user_agent,created_at,last_seen,expires_at FROM user_sessions WHERE user_id=?",
+    )
+    .bind(&id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default()
+    .iter()
+    .map(|r| {
+        json!({
+            "device": r.try_get::<Option<String>, _>("user_agent").ok().flatten(),
+            "created_at": r.try_get::<Option<String>, _>("created_at").ok().flatten(),
+            "last_seen": r.try_get::<Option<String>, _>("last_seen").ok().flatten(),
+            "expires_at": r.try_get::<Option<String>, _>("expires_at").ok().flatten(),
+        })
+    })
+    .collect();
+    let chats: Vec<Value> = crate::database::query(
+        "SELECT c.type,c.name,m.role,m.joined_at FROM chat_members m JOIN chats c ON c.id=m.chat_id WHERE m.user_id=?",
+    )
+    .bind(&id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default()
+    .iter()
+    .map(|r| {
+        json!({
+            "type": r.try_get::<String, _>("type").unwrap_or_default(),
+            "name": r.try_get::<Option<String>, _>("name").ok().flatten(),
+            "role": r.try_get::<String, _>("role").unwrap_or_default(),
+            "joined_at": r.try_get::<Option<String>, _>("joined_at").ok().flatten(),
+        })
+    })
+    .collect();
+    let export = json!({
+        "exported_at": now_iso(),
+        "note": "Messages and files are end-to-end encrypted; the server cannot read them and they are not included.",
+        "account": {
+            "id": id,
+            "username": opt("username"),
+            "email": opt("email"),
+            "display_name": opt("display_name"),
+            "status_text": opt("status_text"),
+            "created_at": opt("created_at"),
+            "last_seen": opt("last_seen"),
+            "banned_at": opt("banned_at"),
+            "ban_reason": opt("ban_reason"),
+            "two_factor_app": opt("totp_secret").is_some(),
+            "public_keys": {"ecdh": opt("pub_ecdh"), "sign": opt("pub_sign")},
+        },
+        "passkeys": crate::database::query("SELECT name,created_at,last_used_at FROM passkeys WHERE user_id=?")
+            .bind(&id)
+            .fetch_all(&state.db)
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(|r| json!({
+                "name": r.try_get::<Option<String>, _>("name").ok().flatten(),
+                "created_at": r.try_get::<Option<String>, _>("created_at").ok().flatten(),
+                "last_used_at": r.try_get::<Option<String>, _>("last_used_at").ok().flatten(),
+            }))
+            .collect::<Vec<_>>(),
+        "devices": devices,
+        "chats": chats,
+        "friends": names("SELECT u.username FROM friendships f JOIN users u ON u.id = CASE WHEN f.user_a=?1 THEN f.user_b ELSE f.user_a END WHERE f.user_a=?1 OR f.user_b=?1").await,
+        "blocked": names("SELECT u.username FROM blocks b JOIN users u ON u.id=b.blocked_id WHERE b.blocker_id=?1").await,
+        "counts": {
+            "messages_sent": count(&state, "SELECT COUNT(*) FROM messages WHERE sender_id=? AND deleted=0", &[&id]).await,
+            "files_uploaded": count(&state, "SELECT COUNT(*) FROM files WHERE uploader_id=?", &[&id]).await,
+            "file_bytes": count(&state, "SELECT COALESCE(SUM(size),0) FROM files WHERE uploader_id=?", &[&id]).await,
+        },
+    });
+    let name = opt("username").unwrap_or_else(|| id.clone());
+    audit(
+        &state,
+        Some(&admin),
+        admin.ip,
+        "user_export",
+        Some(&name),
+        None,
+    )
+    .await;
+    let safe: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .collect();
+    let mut response = json_response(StatusCode::OK, export);
+    if let Ok(value) = HeaderValue::from_str(&format!(
+        "attachment; filename=\"seres-export-{safe}.json\""
+    )) {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_DISPOSITION, value);
+    }
+    response
+}
+
+async fn system_info(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let _admin = admin_or_return!(state, headers, peer, false);
+    let set = |name: &str| setting(name).is_some();
+    let now = now_iso();
+    let db_bytes = if state.db.is_mysql() {
+        crate::database::query_scalar::<i64>(
+            "SELECT CAST(COALESCE(SUM(data_length+index_length),0) AS SIGNED) FROM information_schema.tables WHERE table_schema=DATABASE()",
+        )
+        .fetch_one(&state.db)
+        .await
+        .unwrap_or(0)
+    } else {
+        crate::database::query_scalar::<i64>(
+            "SELECT page_count*page_size FROM pragma_page_count(), pragma_page_size()",
+        )
+        .fetch_one(&state.db)
+        .await
+        .unwrap_or(0)
+    };
+    let cfg = config();
+    json_ok(json!({
+        "database": if state.db.is_mysql() { "MariaDB/MySQL" } else { "SQLite" },
+        "database_bytes": db_bytes,
+        "uptime_seconds": started().elapsed().as_secs(),
+        "backend_version": env!("CARGO_PKG_VERSION"),
+        "chat_url": setting("PUBLIC_URL"),
+        "admin_url": cfg.as_ref().map(|c| c.origin.clone()).ok(),
+        "settings": {
+            "mail": set("SMTP_HOST") || std::env::var("MAIL_DEBUG").as_deref() == Ok("1"),
+            "turn": set("TURN_URLS") && set("TURN_SECRET"),
+            "apns": set("APNS_KEY_P8") && set("APNS_KEY_ID"),
+            "web_push": count(&state, "SELECT COUNT(*) FROM meta WHERE key='vapid_private'", &[]).await > 0,
+            "report_webhook": set("REPORT_WEBHOOK_URL"),
+            "admin_ip_allowlist": cfg.as_ref().map(|c| !c.allowed_ips.is_empty()).unwrap_or(false),
+            "admin_role": cfg.as_ref().ok().and_then(|c| c.required_role.clone()),
+            "admin_oid_list": cfg.as_ref().map(|c| c.allowed_oids.len()).unwrap_or(0),
+        },
+        "cleanup": {
+            "expired_sessions": count(&state, "SELECT COUNT(*) FROM user_sessions WHERE expires_at<=?", &[&now]).await,
+            "expired_resets": count(&state, "SELECT COUNT(*) FROM password_resets WHERE expires_at<=? OR used_at IS NOT NULL", &[&now]).await,
+            "expired_links": count(&state, "SELECT COUNT(*) FROM device_links WHERE expires_at<=?", &[&now]).await,
+            "expired_challenges": count(&state, "SELECT COUNT(*) FROM twofa_challenges WHERE expires_at<=?", &[&now]).await,
+        },
+        "push_devices": count(&state, "SELECT COUNT(*) FROM push_subscriptions", &[]).await
+            + count(&state, "SELECT COUNT(*) FROM apns_tokens", &[]).await,
+        "passkeys": count(&state, "SELECT COUNT(*) FROM passkeys", &[]).await,
+        "totp_users": count(&state, "SELECT COUNT(*) FROM users WHERE totp_secret IS NOT NULL", &[]).await,
+    }))
+}
+
+/// Removes expired sessions, reset links, device links and 2FA challenges.
+async fn system_cleanup(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let admin = admin_or_return!(state, headers, peer, true);
+    let now = now_iso();
+    let Ok(mut tx) = state.db.begin_write().await else {
+        return db_error();
+    };
+    let mut removed = 0u64;
+    for sql in [
+        "DELETE FROM push_subscriptions WHERE session_hash IN (SELECT token_hash FROM user_sessions WHERE expires_at<=?)",
+        "DELETE FROM apns_tokens WHERE session_hash IN (SELECT token_hash FROM user_sessions WHERE expires_at<=?)",
+        "DELETE FROM user_sessions WHERE expires_at<=?",
+        "DELETE FROM password_resets WHERE expires_at<=? OR used_at IS NOT NULL",
+        "DELETE FROM device_links WHERE expires_at<=?",
+        "DELETE FROM twofa_challenges WHERE expires_at<=?",
+        "DELETE FROM admin_login_states WHERE expires_at<=?",
+        "DELETE FROM admin_sessions WHERE expires_at<=?",
+    ] {
+        match crate::database::query(sql)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await
+        {
+            Ok(done) => removed += done.rows_affected(),
+            Err(_) => return db_error(),
+        }
+    }
+    if tx.commit().await.is_err() {
+        return db_error();
+    }
+    audit(
+        &state,
+        Some(&admin),
+        admin.ip,
+        "system_cleanup",
+        None,
+        Some(&format!("{removed} entries")),
+    )
+    .await;
+    json_ok(json!({"removed": removed}))
+}
+
+async fn list_admin_sessions(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let admin = admin_or_return!(state, headers, peer, false);
+    let rows = crate::database::query(
+        "SELECT token_hash,name,upn,ip,user_agent,created_at,last_seen,expires_at FROM admin_sessions WHERE expires_at>? ORDER BY last_seen DESC",
+    )
+    .bind(now_iso())
+    .fetch_all(&state.db)
+    .await;
+    let Ok(rows) = rows else { return db_error() };
+    let sessions: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            let opt = |name: &str| r.try_get::<Option<String>, _>(name).ok().flatten();
+            let hash = r.try_get::<String, _>("token_hash").unwrap_or_default();
+            json!({
+                "id": hash,
+                "current": hash == admin.token_hash,
+                "name": opt("name"),
+                "upn": opt("upn"),
+                "ip": opt("ip"),
+                "user_agent": opt("user_agent"),
+                "created_at": opt("created_at"),
+                "last_seen": opt("last_seen"),
+                "expires_at": opt("expires_at"),
+            })
+        })
+        .collect();
+    json_ok(json!({"sessions": sessions}))
+}
+
+async fn delete_admin_session(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let admin = admin_or_return!(state, headers, peer, true);
+    let name = crate::database::query_scalar::<Option<String>>(
+        "SELECT name FROM admin_sessions WHERE token_hash=?",
+    )
+    .bind(&id)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten()
+    .flatten();
+    if crate::database::query("DELETE FROM admin_sessions WHERE token_hash=?")
+        .bind(&id)
+        .execute(&state.db)
+        .await
+        .is_err()
+    {
+        return db_error();
+    }
+    audit(
+        &state,
+        Some(&admin),
+        admin.ip,
+        "admin_session_revoked",
+        name.as_deref(),
+        None,
+    )
+    .await;
+    json_ok(json!({}))
+}
+
+// ---------------------------------------------------------------- reports
+
+/// Handled reports are deleted after this many days (same as the chat server).
+const KEEP_HANDLED_REPORT_DAYS: i64 = 90;
+const MAX_REPORT_NOTE: usize = 1000;
+
+async fn list_reports(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(query): Query<ListQuery>,
+) -> Response {
+    let _admin = admin_or_return!(state, headers, peer, false);
+    let status = match query.filter.as_deref().unwrap_or("open") {
+        "" | "open" => "open",
+        "done" => "done",
+        "all" => "",
+        _ => return error("Invalid status", StatusCode::BAD_REQUEST),
+    };
+    let _ = crate::database::query("DELETE FROM reports WHERE status='done' AND handled_at<?")
+        .bind(iso_after(-KEEP_HANDLED_REPORT_DAYS * 24 * 3600))
+        .execute(&state.db)
+        .await;
+    let page = query.page.unwrap_or(0).clamp(0, 100_000);
+    let pattern = like_pattern(query.q.as_deref().unwrap_or("").trim());
+    let joins = "FROM reports r LEFT JOIN users a ON a.id=r.reporter_id LEFT JOIN users b ON b.id=r.reported_id";
+    let filter = "(?2='' OR r.status=?2) AND (COALESCE(a.username,'') LIKE ?1 ESCAPE '\\' OR COALESCE(b.username,'') LIKE ?1 ESCAPE '\\' OR COALESCE(b.display_name,'') LIKE ?1 ESCAPE '\\' OR COALESCE(r.details,'') LIKE ?1 ESCAPE '\\' OR COALESCE(r.note,'') LIKE ?1 ESCAPE '\\' OR r.reason LIKE ?1 ESCAPE '\\')";
+    let total =
+        crate::database::query_scalar::<i64>(&format!("SELECT COUNT(*) {joins} WHERE {filter}"))
+            .bind(&pattern)
+            .bind(status)
+            .fetch_one(&state.db)
+            .await
+            .unwrap_or(0);
+    let rows = crate::database::query(&format!(
+        "SELECT r.*, a.username AS reporter_name, b.username AS reported_name, b.display_name AS reported_display, b.banned_at AS reported_banned,
+                (SELECT COUNT(*) FROM reports x WHERE x.reported_id=r.reported_id) AS reported_count
+         {joins} WHERE {filter}
+         ORDER BY CASE WHEN r.status='open' THEN 0 ELSE 1 END, r.created_at DESC LIMIT ?3 OFFSET ?4"
+    ))
+    .bind(&pattern)
+    .bind(status)
+    .bind(PAGE_SIZE)
+    .bind(page * PAGE_SIZE)
+    .fetch_all(&state.db)
+    .await;
+    let Ok(rows) = rows else { return db_error() };
+    let reports: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            let opt = |name: &str| r.try_get::<Option<String>, _>(name).ok().flatten();
+            let message = opt("message_id").map(|message_id| {
+                json!({
+                    "chat_id": opt("chat_id"),
+                    "message_id": message_id,
+                    "text": opt("message_text"),
+                    "sent_at": opt("message_sent_at"),
+                })
+            });
+            // Reports handled here store "panel:<admin name>", reports handled
+            // in the chat app store the admin's user id.
+            let handled_by = opt("handled_by").map(|by| match by.strip_prefix("panel:") {
+                Some(name) => name.to_owned(),
+                None => by,
+            });
+            json!({
+                "id": opt("id"),
+                "reason": opt("reason"),
+                "details": opt("details"),
+                "status": opt("status"),
+                "created_at": opt("created_at"),
+                "reporter": {"id": opt("reporter_id"), "username": opt("reporter_name")},
+                "reported": {
+                    "id": opt("reported_id"),
+                    "username": opt("reported_name"),
+                    "display_name": opt("reported_display"),
+                    "banned": opt("reported_banned").is_some(),
+                    "reports": r.try_get::<i64, _>("reported_count").unwrap_or(0),
+                },
+                "message": message,
+                "note": opt("note"),
+                "handled_by": handled_by,
+                "handled_at": opt("handled_at"),
+            })
+        })
+        .collect();
+    let open = count(
+        &state,
+        "SELECT COUNT(*) FROM reports WHERE status='open'",
+        &[],
+    )
+    .await;
+    json_ok(json!({"total": total, "page_size": PAGE_SIZE, "open": open, "reports": reports}))
+}
+
+async fn report_target(state: &AppState, id: &str) -> Result<String, Response> {
+    match crate::database::query_scalar::<Option<String>>(
+        "SELECT u.username FROM reports r LEFT JOIN users u ON u.id=r.reported_id WHERE r.id=?",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await
+    {
+        Ok(Some(name)) => Ok(name.unwrap_or_else(|| "(gelöscht)".into())),
+        Ok(None) => Err(error("Report not found", StatusCode::NOT_FOUND)),
+        Err(_) => Err(db_error()),
+    }
+}
+
+async fn update_report(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let admin = admin_or_return!(state, headers, peer, true);
+    let status = match body.get("status").and_then(Value::as_str) {
+        Some("open") => "open",
+        Some("done") => "done",
+        _ => return error("Invalid status", StatusCode::BAD_REQUEST),
+    };
+    let note = match body.get("note") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => {
+            let text = text.trim();
+            if text.chars().count() > MAX_REPORT_NOTE {
+                return error("Note too long", StatusCode::BAD_REQUEST);
+            }
+            Some(text.to_owned())
+        }
+        _ => return error("Invalid note", StatusCode::BAD_REQUEST),
+    };
+    let target = match report_target(&state, &id).await {
+        Ok(name) => name,
+        Err(response) => return response,
+    };
+    let (handled_by, handled_at) = if status == "done" {
+        (Some(format!("panel:{}", admin.name)), Some(now_iso()))
+    } else {
+        (None, None)
+    };
+    // An empty note clears it; no note keeps the old one.
+    if crate::database::query(
+        "UPDATE reports SET status=?1, handled_by=?2, handled_at=?3, note=CASE WHEN ?4 IS NULL THEN note WHEN ?4='' THEN NULL ELSE ?4 END WHERE id=?5",
+    )
+    .bind(status)
+    .bind(handled_by)
+    .bind(handled_at)
+    .bind(note.as_deref())
+    .bind(&id)
+    .execute(&state.db)
+    .await
+    .is_err()
+    {
+        return db_error();
+    }
+    let detail = if status == "done" {
+        "erledigt"
+    } else {
+        "offen"
+    };
+    audit(
+        &state,
+        Some(&admin),
+        admin.ip,
+        "report_update",
+        Some(&target),
+        Some(detail),
+    )
+    .await;
+    json_ok(json!({}))
+}
+
+async fn delete_report(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let admin = admin_or_return!(state, headers, peer, true);
+    let target = match report_target(&state, &id).await {
+        Ok(name) => name,
+        Err(response) => return response,
+    };
+    if crate::database::query("DELETE FROM reports WHERE id=?")
+        .bind(&id)
+        .execute(&state.db)
+        .await
+        .is_err()
+    {
+        return db_error();
+    }
+    audit(
+        &state,
+        Some(&admin),
+        admin.ip,
+        "report_delete",
+        Some(&target),
+        None,
+    )
+    .await;
+    json_ok(json!({}))
 }
 
 #[cfg(test)]
@@ -1795,6 +2706,210 @@ mod tests {
             "name": "Admin",
             "preferred_username": "admin@example.com",
         })
+    }
+
+    async fn test_state() -> AppState {
+        let path =
+            std::env::temp_dir().join(format!("seres-admin-auth-{}.db", uuid::Uuid::new_v4()));
+        AppState::new(crate::db::connect(&path).await.unwrap())
+    }
+
+    fn peer() -> SocketAddr {
+        "203.0.113.7:50000".parse().unwrap()
+    }
+
+    fn with_cookie(name: &str, value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{name}={value}")).unwrap(),
+        );
+        headers
+    }
+
+    async fn add_session(state: &AppState, token: &str, oid: &str, last_seen: &str) {
+        crate::database::query(
+            "INSERT INTO admin_sessions(token_hash,csrf,oid,name,upn,ip,user_agent,created_at,expires_at,last_seen) VALUES(?,?,?,?,?,?,?,?,?,?)",
+        )
+        .bind(hash_token(token))
+        .bind("csrf-token")
+        .bind(oid)
+        .bind("Admin")
+        .bind("admin@example.com")
+        .bind("203.0.113.7")
+        .bind("test")
+        .bind(now_iso())
+        .bind(iso_after(3600))
+        .bind(last_seen)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn no_admin_access_without_a_valid_session() {
+        let state = test_state().await;
+        let cfg = cfg_with(&[]).unwrap();
+        let good = random_token();
+        add_session(&state, &good, ADMIN, &now_iso()).await;
+        let check = |headers: HeaderMap, write: bool| {
+            let state = state.clone();
+            let cfg = cfg.clone();
+            async move { require_admin_with(&state, &headers, peer(), write, &cfg).await }
+        };
+        // No cookie, a made-up token, the token under the non-__Host- name.
+        assert!(check(HeaderMap::new(), false).await.is_err());
+        assert!(
+            check(with_cookie("__Host-seres_admin", &random_token()), false)
+                .await
+                .is_err()
+        );
+        assert!(
+            check(with_cookie("seres_admin", &good), false)
+                .await
+                .is_err()
+        );
+        // The real session works for reading.
+        assert!(
+            check(with_cookie("__Host-seres_admin", &good), false)
+                .await
+                .is_ok()
+        );
+        // Changes need the exact origin and the CSRF token.
+        let mut headers = with_cookie("__Host-seres_admin", &good);
+        assert!(check(headers.clone(), true).await.is_err());
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example.com"),
+        );
+        headers.insert("x-admin-csrf", HeaderValue::from_static("csrf-token"));
+        assert!(check(headers.clone(), true).await.is_err());
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://admin.example.com"),
+        );
+        headers.insert("x-admin-csrf", HeaderValue::from_static("wrong"));
+        assert!(check(headers.clone(), true).await.is_err());
+        headers.insert("x-admin-csrf", HeaderValue::from_static("csrf-token"));
+        assert!(check(headers, true).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn idle_removed_or_blocked_admins_are_signed_out() {
+        let state = test_state().await;
+        let cfg = cfg_with(&[]).unwrap();
+        // Idle for 31 minutes: refused and the session is gone.
+        let idle = random_token();
+        add_session(&state, &idle, ADMIN, &iso_after(-31 * 60)).await;
+        let headers = with_cookie("__Host-seres_admin", &idle);
+        assert!(
+            require_admin_with(&state, &headers, peer(), false, &cfg)
+                .await
+                .is_err()
+        );
+        let left = crate::database::query_scalar::<i64>(
+            "SELECT COUNT(*) FROM admin_sessions WHERE token_hash=?",
+        )
+        .bind(hash_token(&idle))
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(left, 0);
+        // Taken off the object-ID list: the old session stops working.
+        let other = random_token();
+        add_session(
+            &state,
+            &other,
+            "99999999-9999-9999-9999-999999999999",
+            &now_iso(),
+        )
+        .await;
+        let headers = with_cookie("__Host-seres_admin", &other);
+        assert!(
+            require_admin_with(&state, &headers, peer(), false, &cfg)
+                .await
+                .is_err()
+        );
+        // Not on the IP list: refused even with a valid session.
+        let good = random_token();
+        add_session(&state, &good, ADMIN, &now_iso()).await;
+        let limited = cfg_with(&[("ADMIN_ALLOWED_IPS", "198.51.100.1")]).unwrap();
+        let headers = with_cookie("__Host-seres_admin", &good);
+        assert!(
+            require_admin_with(&state, &headers, peer(), false, &limited)
+                .await
+                .is_err()
+        );
+        let mapped: SocketAddr = "[::ffff:198.51.100.1]:4000".parse().unwrap();
+        assert!(
+            require_admin_with(&state, &headers, mapped, false, &limited)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn broken_sign_ins_only_say_not_authorized() {
+        let state = test_state().await;
+        let cfg = cfg_with(&[]).unwrap();
+        let flow = random_token();
+        crate::database::query(
+            "INSERT INTO admin_login_states(state_hash,nonce,verifier,created_at,expires_at) VALUES(?,?,?,?,?)",
+        )
+        .bind(hash_token(&flow))
+        .bind("nonce")
+        .bind("verifier")
+        .bind(now_iso())
+        .bind(iso_after(600))
+        .execute(&state.db)
+        .await
+        .unwrap();
+        let query = |code: Option<&str>, st: Option<&str>, error: Option<&str>| CallbackQuery {
+            code: code.map(str::to_owned),
+            state: st.map(str::to_owned),
+            error: error.map(str::to_owned),
+        };
+        let cases = [
+            // Microsoft said no.
+            (HeaderMap::new(), query(None, None, Some("access_denied"))),
+            // Answer without the browser's own flow cookie (login CSRF).
+            (HeaderMap::new(), query(Some("c"), Some(&flow), None)),
+            // Empty state and no cookie.
+            (HeaderMap::new(), query(Some("c"), Some(""), None)),
+            // Flow cookie that does not match.
+            (
+                with_cookie("__Host-seres_admin_flow", &random_token()),
+                query(Some("c"), Some(&flow), None),
+            ),
+            // Matching but unknown state.
+            {
+                let unknown = random_token();
+                (
+                    with_cookie("__Host-seres_admin_flow", &unknown),
+                    query(Some("c"), Some(&unknown), None),
+                )
+            },
+        ];
+        for (headers, q) in cases {
+            let response = callback_with(&state, peer(), &headers, q, &cfg).await;
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            assert_eq!(
+                response.headers().get(header::LOCATION).unwrap(),
+                DENIED,
+                "every failure goes to the same page"
+            );
+            for cookie in response.headers().get_all(header::SET_COOKIE) {
+                assert!(
+                    !cookie.to_str().unwrap().starts_with("__Host-seres_admin="),
+                    "no session cookie"
+                );
+            }
+        }
+        let sessions = crate::database::query_scalar::<i64>("SELECT COUNT(*) FROM admin_sessions")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(sessions, 0);
     }
 
     #[test]
