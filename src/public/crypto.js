@@ -709,6 +709,11 @@ const SeresCrypto = (() => {
         }
     }
     async function clearIdentities() {
+        // Expanded ML-KEM secret keys kept in memory for this page.
+        for (const secret of kemSecretCache.values()) {
+            secret.then((key) => key.fill(0)).catch(() => { });
+        }
+        kemSecretCache.clear();
         try {
             await withStore("readwrite", (store) => store.clear());
         }

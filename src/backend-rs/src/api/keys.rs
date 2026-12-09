@@ -26,17 +26,30 @@ const KEM_PUBLIC_BYTES: usize = 1184;
 /// Base64 of an ML-KEM-768 ciphertext (1088 bytes) is 1452 characters.
 pub(crate) const KEM_CIPHERTEXT_B64_MAX: usize = 1452;
 
-/// SQL for the published ML-KEM key of `u` (a `users` row): only while the
-/// account has at least one device and all of its devices hold the key.
-pub(crate) const PUB_KEM_SQL: &str = "CASE WHEN u.pub_kem IS NOT NULL
-    AND EXISTS (SELECT 1 FROM user_sessions ks WHERE ks.user_id=u.id AND ks.kem_ready=1)
-    AND NOT EXISTS (SELECT 1 FROM user_sessions ks WHERE ks.user_id=u.id AND ks.kem_ready=0)
-    THEN u.pub_kem END";
-/// Same condition for the signature that goes with it.
-pub(crate) const KEM_SIG_SQL: &str = "CASE WHEN u.pub_kem IS NOT NULL
-    AND EXISTS (SELECT 1 FROM user_sessions ks WHERE ks.user_id=u.id AND ks.kem_ready=1)
-    AND NOT EXISTS (SELECT 1 FROM user_sessions ks WHERE ks.user_id=u.id AND ks.kem_ready=0)
-    THEN u.kem_sig END";
+/// Columns for the ML-KEM key of `u` (a `users` row): `kem_ok` is 1 only
+/// while the account has at least one live, approved device and all of its
+/// live, approved devices hold the key (pending logins and expired sessions
+/// don't count). Bind `now_iso()` twice, before the query's other values.
+/// Read the result with [`published_kem`].
+pub(crate) const KEM_COLUMNS_SQL: &str = "CASE WHEN u.pub_kem IS NOT NULL
+    AND EXISTS (SELECT 1 FROM user_sessions ks WHERE ks.user_id=u.id AND ks.kem_ready=1 AND ks.approved=1 AND ks.expires_at>?)
+    AND NOT EXISTS (SELECT 1 FROM user_sessions ks WHERE ks.user_id=u.id AND ks.kem_ready=0 AND ks.approved=1 AND ks.expires_at>?)
+    THEN 1 ELSE 0 END AS kem_ok,u.pub_kem AS kem_pub_raw,u.kem_sig AS kem_sig_raw";
+
+/// `(pub_kem, kem_sig)` to hand out for a row selected with [`KEM_COLUMNS_SQL`].
+pub(crate) fn published_kem(row: &crate::database::Row) -> (Option<String>, Option<String>) {
+    if row.try_get::<i64, _>("kem_ok").unwrap_or(0) != 1 {
+        return (None, None);
+    }
+    (
+        row.try_get::<Option<String>, _>("kem_pub_raw")
+            .ok()
+            .flatten(),
+        row.try_get::<Option<String>, _>("kem_sig_raw")
+            .ok()
+            .flatten(),
+    )
+}
 
 pub fn router() -> Router<AppState> {
     Router::new().route("/api/keys/kem", post(publish_kem))
@@ -104,6 +117,29 @@ async fn publish_kem(
         Ok(v) => v,
         Err(_) => return error("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR),
     };
+    if changed && stored.is_some() {
+        // Another device still holds the published key: replacing it would
+        // make the post-quantum messages wrapped for it unreadable. That
+        // device stores the key again at its next password login.
+        let held = crate::database::query_scalar::<i64>(
+            "SELECT COUNT(*) FROM user_sessions WHERE user_id=? AND token_hash!=? AND kem_ready=1 AND approved=1 AND expires_at>?",
+        )
+        .bind(&user_id)
+        .bind(&session)
+        .bind(super::auth::now_iso())
+        .fetch_one(&mut *tx)
+        .await;
+        match held {
+            Ok(0) => {}
+            Ok(_) => {
+                return error(
+                    "Another device still holds the post-quantum key",
+                    StatusCode::CONFLICT,
+                );
+            }
+            Err(_) => return error("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    }
     if changed {
         // Devices holding the old key can't read messages for the new one.
         let ok = crate::database::query("UPDATE users SET pub_kem=?,kem_sig=? WHERE id=?")
@@ -189,13 +225,17 @@ mod tests {
     }
 
     async fn published(pool: &SqlitePool, user_id: &str) -> Option<String> {
-        crate::database::query_scalar::<Option<String>>(&format!(
-            "SELECT {PUB_KEM_SQL} FROM users u WHERE u.id=?"
+        let now = crate::api::auth::now_iso();
+        let row = crate::database::query(&format!(
+            "SELECT {KEM_COLUMNS_SQL} FROM users u WHERE u.id=?"
         ))
+        .bind(&now)
+        .bind(&now)
         .bind(user_id)
         .fetch_one(pool)
         .await
-        .unwrap()
+        .unwrap();
+        published_kem(&row).0
     }
 
     async fn call(state: &AppState, headers: &HeaderMap, body: Value) -> (StatusCode, Value) {
@@ -271,7 +311,18 @@ mod tests {
             .unwrap();
         assert_eq!(published(pool, "u1").await, Some(kem.clone()));
 
-        // A changed key resets the other devices.
+        // Pending logins and expired sessions don't hold it back.
+        crate::database::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES('pending','u1','2999-01-01T00:00:00Z','now',0)")
+            .execute(pool)
+            .await
+            .unwrap();
+        crate::database::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES('expired','u1','2000-01-01T00:00:00Z','now',1)")
+            .execute(pool)
+            .await
+            .unwrap();
+        assert_eq!(published(pool, "u1").await, Some(kem.clone()));
+
+        // A different key is refused while another device still holds the old one.
         let other = STANDARD.encode([8u8; KEM_PUBLIC_BYTES]);
         let (status, _) = call(
             &state,
@@ -279,8 +330,30 @@ mod tests {
             json!({"pub_kem": other, "kem_sig": sig, "auth_hash": auth}),
         )
         .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(published(pool, "u1").await, Some(kem.clone()));
+
+        // Once no other device has it, a new key replaces it and resets the devices.
+        crate::database::query("DELETE FROM user_sessions WHERE token_hash=?")
+            .bind(crate::api::auth::hash_token("tok-app"))
+            .execute(pool)
+            .await
+            .unwrap();
+        let (status, _) = call(
+            &state,
+            &web,
+            json!({"pub_kem": other, "kem_sig": sig, "auth_hash": auth}),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(published(pool, "u1").await, None);
+        let ready: i64 = crate::database::query_scalar(
+            "SELECT COUNT(*) FROM user_sessions WHERE user_id='u1' AND kem_ready=1",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(ready, 1);
+        assert_eq!(published(pool, "u1").await, Some(other.clone()));
 
         // No devices at all: nothing is published.
         crate::database::query("DELETE FROM user_sessions WHERE user_id='u1'")

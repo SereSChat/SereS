@@ -444,11 +444,13 @@ async fn chat_details(
     match chat_summary(&state, &row, &me.id).await {
         Ok(mut chat) => {
             let members_sql = format!(
-                "SELECT u.id,u.username,u.display_name,u.pub_ecdh,u.pub_sign,{} AS pub_kem,{} AS kem_sig,m.role,m.joined_seq,m.reset_seq,m.reset_cleared_seq FROM chat_members m JOIN users u ON u.id=m.user_id WHERE m.chat_id=? ORDER BY m.joined_at,u.username COLLATE NOCASE",
-                super::keys::PUB_KEM_SQL,
-                super::keys::KEM_SIG_SQL
+                "SELECT u.id,u.username,u.display_name,u.pub_ecdh,u.pub_sign,{},m.role,m.joined_seq,m.reset_seq,m.reset_cleared_seq FROM chat_members m JOIN users u ON u.id=m.user_id WHERE m.chat_id=? ORDER BY m.joined_at,u.username COLLATE NOCASE",
+                super::keys::KEM_COLUMNS_SQL
             );
+            let now_kem = now();
             let members = crate::database::query(&members_sql)
+                .bind(&now_kem)
+                .bind(&now_kem)
                 .bind(&chat_id)
                 .fetch_all(&state.db)
                 .await;
@@ -466,7 +468,8 @@ async fn chat_details(
             };
             chat["members"] = Value::Array(members.iter().map(|m| {
                 let id=m.try_get::<String,_>("id").unwrap_or_default();
-                json!({"id":id,"username":m.try_get::<String,_>("username").unwrap_or_default(),"display_name":display_name(m),"pub_ecdh":m.try_get::<Option<String>,_>("pub_ecdh").ok().flatten(),"pub_sign":m.try_get::<Option<String>,_>("pub_sign").ok().flatten(),"pub_kem":m.try_get::<Option<String>,_>("pub_kem").ok().flatten(),"kem_sig":m.try_get::<Option<String>,_>("kem_sig").ok().flatten(),"previous_keys":history.get(&id).cloned().unwrap_or_default(),"role":m.try_get::<String,_>("role").unwrap_or_default(),"history_reset":history_reset(m)})
+                let (pub_kem, kem_sig) = super::keys::published_kem(m);
+                json!({"id":id,"username":m.try_get::<String,_>("username").unwrap_or_default(),"display_name":display_name(m),"pub_ecdh":m.try_get::<Option<String>,_>("pub_ecdh").ok().flatten(),"pub_sign":m.try_get::<Option<String>,_>("pub_sign").ok().flatten(),"pub_kem":pub_kem,"kem_sig":kem_sig,"previous_keys":history.get(&id).cloned().unwrap_or_default(),"role":m.try_get::<String,_>("role").unwrap_or_default(),"history_reset":history_reset(m)})
             }).collect());
             chat["owner_id"] = row
                 .try_get::<Option<String>, _>("owner_id")
