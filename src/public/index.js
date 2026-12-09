@@ -170,6 +170,22 @@
         const query = params.toString();
         window.location.href = "login.html" + (query ? "?" + query : "");
     }
+    /**
+     * Tells the server that this device holds the account's ML-KEM key, so
+     * others can wrap message keys post-quantum once all devices can read them.
+     */
+    async function markKemReady(stored) {
+        const pub = SeresCrypto.kemPublic(stored);
+        if (!pub || me.kem_ready || me.pub_kem !== pub.pub_kem)
+            return;
+        try {
+            await api("/api/keys/kem", { body: pub });
+            me.kem_ready = true;
+        }
+        catch {
+            /* stays classic until the next start */
+        }
+    }
     async function api(path, options = {}) {
         const response = await fetch(path, {
             method: options.method || (options.body ? "POST" : "GET"),
@@ -1666,7 +1682,13 @@
             throw new Error(t("msg.keyChanged"));
         }
         const range = member.history_reset;
-        const recipient = { id: member.id, pub_ecdh: member.pub_ecdh };
+        const recipient = {
+            id: member.id,
+            pub_ecdh: member.pub_ecdh,
+            pub_sign: member.pub_sign,
+            pub_kem: member.pub_kem,
+            kem_sig: member.kem_sig,
+        };
         const url = `/api/chats/${encodeURIComponent(opened.id)}/history/${encodeURIComponent(member.id)}`;
         let keys = {};
         let count = 0;
@@ -2059,7 +2081,7 @@
             return;
         }
         try {
-            const members = (opened.details.members || []).map((m) => ({ id: m.id, pub_ecdh: m.pub_ecdh, pub_sign: m.pub_sign }));
+            const members = encryptionMembers(opened.details);
             const id = newMessageId();
             const payload = await SeresCrypto.encryptMessage(identity, opened.id, id, { type: "reaction", target: message.id, emoji }, members);
             await post(`/api/chats/${encodeURIComponent(opened.id)}/messages`, { id, payload, silent: true });
@@ -2956,7 +2978,13 @@
         return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
     }
     function encryptionMembers(details) {
-        return (details.members || []).map((m) => ({ id: m.id, pub_ecdh: m.pub_ecdh, pub_sign: m.pub_sign }));
+        return (details.members || []).map((m) => ({
+            id: m.id,
+            pub_ecdh: m.pub_ecdh,
+            pub_sign: m.pub_sign,
+            pub_kem: m.pub_kem,
+            kem_sig: m.kem_sig,
+        }));
     }
     /** Throws when the open chat can't receive encrypted messages right now. */
     async function readyToSend(opened, refresh) {
@@ -5543,6 +5571,7 @@
             return;
         }
         identity = stored;
+        void markKemReady(stored);
         splashStep("chats");
         void SeresCrypto.markE2eeUsed([me.username, me.email]);
         await ensureUserKeys([me.id]).catch(() => { });

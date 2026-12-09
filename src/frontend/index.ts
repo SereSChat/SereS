@@ -15,11 +15,17 @@
     pub_ecdh: string;
     pub_sign: string;
     enc_private: string;
+    pub_kem?: string | null;
+    // This device already said it can read post-quantum messages.
+    kem_ready?: boolean;
   }
 
   interface Member extends UserRef {
     pub_ecdh: string | null;
     pub_sign: string | null;
+    // ML-KEM key, only when every device of the member supports it.
+    pub_kem?: string | null;
+    kem_sig?: string | null;
     previous_keys?: { pub_ecdh: string; pub_sign: string; until: string }[];
     role: string;
     // Reset the password by e-mail and can't read these messages until someone shares them.
@@ -342,6 +348,21 @@
     if (linkToken) params.set("link", linkToken);
     const query = params.toString();
     window.location.href = "login.html" + (query ? "?" + query : "");
+  }
+
+  /**
+   * Tells the server that this device holds the account's ML-KEM key, so
+   * others can wrap message keys post-quantum once all devices can read them.
+   */
+  async function markKemReady(stored: SeresIdentity) {
+    const pub = SeresCrypto.kemPublic(stored);
+    if (!pub || me.kem_ready || me.pub_kem !== pub.pub_kem) return;
+    try {
+      await api("/api/keys/kem", { body: pub });
+      me.kem_ready = true;
+    } catch {
+      /* stays classic until the next start */
+    }
   }
 
   async function api(path: string, options: { method?: string; body?: object } = {}): Promise<any> {
@@ -1926,9 +1947,15 @@
       throw new Error(t("msg.keyChanged"));
     }
     const range = member.history_reset!;
-    const recipient = { id: member.id, pub_ecdh: member.pub_ecdh! };
+    const recipient = {
+      id: member.id,
+      pub_ecdh: member.pub_ecdh!,
+      pub_sign: member.pub_sign,
+      pub_kem: member.pub_kem,
+      kem_sig: member.kem_sig,
+    };
     const url = `/api/chats/${encodeURIComponent(opened.id)}/history/${encodeURIComponent(member.id)}`;
-    let keys: Record<string, { iv: string; k: string }> = {};
+    let keys: Record<string, { iv: string; k: string; kem?: string }> = {};
     let count = 0;
     let sawUntrustedHistory = false;
     let before = range.until_seq + 1;
@@ -2352,7 +2379,7 @@
       return;
     }
     try {
-      const members = (opened.details.members || []).map((m) => ({ id: m.id, pub_ecdh: m.pub_ecdh!, pub_sign: m.pub_sign! }));
+      const members = encryptionMembers(opened.details);
       const id = newMessageId();
       const payload = await SeresCrypto.encryptMessage(identity, opened.id, id, { type: "reaction", target: message.id, emoji }, members);
       await post(`/api/chats/${encodeURIComponent(opened.id)}/messages`, { id, payload, silent: true });
@@ -3281,7 +3308,13 @@
   }
 
   function encryptionMembers(details: ChatSummary) {
-    return (details.members || []).map((m) => ({ id: m.id, pub_ecdh: m.pub_ecdh!, pub_sign: m.pub_sign! }));
+    return (details.members || []).map((m) => ({
+      id: m.id,
+      pub_ecdh: m.pub_ecdh!,
+      pub_sign: m.pub_sign!,
+      pub_kem: m.pub_kem,
+      kem_sig: m.kem_sig,
+    }));
   }
 
   /** Throws when the open chat can't receive encrypted messages right now. */
@@ -5988,6 +6021,7 @@
       return;
     }
     identity = stored;
+    void markKemReady(stored);
     splashStep("chats");
     void SeresCrypto.markE2eeUsed([me.username, me.email]);
     await ensureUserKeys([me.id]).catch(() => {});
