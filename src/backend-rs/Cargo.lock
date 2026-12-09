@@ -3402,7 +3402,7 @@ dependencies = [
  "image",
  "lettre",
  "p256 0.13.2",
- "rand 0.8.8",
+ "rand 0.10.3",
  "regex",
  "reqwest",
  "ring",
