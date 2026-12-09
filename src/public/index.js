@@ -1138,6 +1138,10 @@
                 startDm(user.username);
             }) : null,
             isFriend ? button(t("friends.remove"), "floating-item", action("remove", () => post("/api/friends/remove", { username: user.username }), t("friends.removeConfirm", { name: nameOf(user) }))) : null,
+            button(t("report.menu"), "floating-item danger", () => {
+                closeFloatingMenus();
+                openReportModal(user);
+            }),
             isBlocked ? null : button(t("friends.block"), "floating-item danger", action("block", () => post("/api/block", { username: user.username }), t("friends.blockConfirmLong", { name: nameOf(user) }))),
         ]);
         const rect = event.currentTarget.getBoundingClientRect();
@@ -2849,6 +2853,9 @@
                 ? item(t("msg.menuEdit"), () => startEdit(opened, message, view))
                 : null,
             own ? item(t("msg.menuInfo"), () => openMessageInfo(opened, message, view)) : null,
+            !own && message.sender_id && message.sender_id !== me.id && message.sender
+                ? item(t("report.menu"), () => openReportModal({ id: message.sender_id, username: message.sender, display_name: message.sender_display }, { chatId: opened.id, messageId: message.id, text: readable ? reportText(view) : "" }), true)
+                : null,
             own
                 ? item(t("msg.menuDelete"), async () => {
                     if (!window.confirm(t("msg.deleteConfirm")))
@@ -4019,7 +4026,7 @@
                 chatsSignature = "";
                 await refreshAll();
                 reopen();
-            }), data.blocked
+            }), button(t("report.menu"), "pill-btn danger", () => openReportModal(user)), data.blocked
                 ? button(t("friends.unblock"), "pill-btn", async () => {
                     await unblockUser(user);
                     reopen();
@@ -4030,6 +4037,67 @@
                 }, t("friends.blockConfirmLong", { name }))));
         }
         $("profile-modal").classList.remove("modal-hidden");
+    }
+    const REPORT_REASONS = ["spam", "harassment", "illegal", "impersonation", "other"];
+    let reporting = null;
+    /** What a reported message shows: its text, or what kind of attachment it is. */
+    function reportText(view) {
+        const file = view.content?.file;
+        const parts = [view.text || ""];
+        if (file)
+            parts.push(`[${file.kind || "file"}${file.name ? ": " + file.name : ""}]`);
+        if (view.content?.poll)
+            parts.push(`[poll: ${view.content.poll.question || ""}]`);
+        return parts.filter(Boolean).join(" ").slice(0, 4000);
+    }
+    function openReportModal(user, message) {
+        closeFloatingMenus();
+        reporting = { user, message };
+        $("report-title").textContent = t(message ? "report.titleMessage" : "report.titleUser", { name: nameOf(user) });
+        const select = $("report-reason");
+        select.textContent = "";
+        for (const reason of REPORT_REASONS) {
+            select.appendChild(h("option", { text: t("report.reason." + reason), attrs: { value: reason } }));
+        }
+        $("report-details").value = "";
+        $("report-include").checked = true;
+        const alreadyBlocked = friends.blocked.some((blocked) => blocked.id === user.id);
+        $("report-block").checked = false;
+        $("report-block-row").classList.toggle("modal-hidden", alreadyBlocked);
+        $("report-message-box").classList.toggle("modal-hidden", !message);
+        $("report-quote").textContent = message ? message.text || t("report.noText") : "";
+        $("report-warning").textContent = "";
+        $("report-modal").classList.remove("modal-hidden");
+    }
+    async function sendReport() {
+        if (!reporting)
+            return;
+        const { user, message } = reporting;
+        const include = $("report-include").checked;
+        const block = $("report-block").checked && !$("report-block-row").classList.contains("modal-hidden");
+        try {
+            await post("/api/reports", {
+                username: user.username,
+                reason: $("report-reason").value,
+                details: $("report-details").value.trim() || null,
+                message: message
+                    ? { chat_id: message.chatId, message_id: message.messageId, text: include ? message.text || null : null }
+                    : null,
+            });
+            if (block)
+                await post("/api/block", { username: user.username });
+        }
+        catch (error) {
+            $("report-warning").textContent = errorText(error);
+            return;
+        }
+        reporting = null;
+        $("report-modal").classList.add("modal-hidden");
+        showAlert(t(block ? "report.sentBlocked" : "report.sent", { name: nameOf(user) }));
+        if (block) {
+            chatsSignature = "";
+            await refreshAll();
+        }
     }
     // ------------------------------------------------------------- modals
     function openModal(id) {
@@ -4986,6 +5054,10 @@
             btn.addEventListener("click", () => closeSubModal(btn.closest(".modal-overlay").id));
         });
         $("upload-avatar-btn").addEventListener("click", uploadAvatar);
+        $("report-form").addEventListener("submit", (event) => {
+            event.preventDefault();
+            sendReport();
+        });
         $("theme-toggle-btn").addEventListener("click", toggleTheme);
         $("twofa-form").addEventListener("submit", (event) => event.preventDefault());
         $("twofa-add-passkey").addEventListener("click", addPasskey);
