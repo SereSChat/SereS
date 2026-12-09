@@ -130,6 +130,8 @@ pub struct Client {
     /// Password proof of the pending login (to store the post-quantum key).
     pending_auth: Option<Zeroizing<String>>,
     pending_name: String,
+    /// The old app's login, when it is known without reading its files (tests).
+    old_app_token: Option<Zeroizing<String>>,
 }
 
 pub fn parse_time(value: &str) -> Option<DateTime<Utc>> {
@@ -160,7 +162,13 @@ impl Client {
             pending_wrap: None,
             pending_auth: None,
             pending_name: String::new(),
+            old_app_token: None,
         }
+    }
+
+    /// Uses this login as the old app's instead of reading it from its files.
+    pub fn set_old_app_session(&mut self, token: Option<String>) {
+        self.old_app_token = token.map(Zeroizing::new);
     }
 
     pub fn me(&self) -> Option<&Me> {
@@ -408,10 +416,86 @@ impl Client {
 
     fn after_login(&mut self, data: &Value) -> Result<LoginStep, String> {
         if data["approval_required"].as_bool() == Some(true) {
+            // Replacing the old app, which was the main device: it allows
+            // this login itself and hands its role over.
+            if self.take_over_from_old_app() {
+                self.finish_approved_login()?;
+                return Ok(LoginStep::Done);
+            }
             return Ok(LoginStep::WaitForMain);
         }
         self.unlock_with_pending(data)?;
+        self.retire_old_app();
         Ok(LoginStep::Done)
+    }
+
+    /// An `Api` that speaks as the old app (see `legacy.rs`), if it left a login.
+    fn old_app_api(&self) -> Option<Api> {
+        let token = match &self.old_app_token {
+            Some(token) => token.clone(),
+            None => crate::legacy::old_session(&self.api.base())?,
+        };
+        let own = self
+            .api
+            .cookies()
+            .get(crate::legacy::SESSION_COOKIE)
+            .cloned();
+        if own.as_deref() == Some(token.as_str()) {
+            return None;
+        }
+        let old = Api::new(&self.api.base());
+        let mut cookies = std::collections::BTreeMap::new();
+        cookies.insert(crate::legacy::SESSION_COOKIE.to_string(), token.to_string());
+        old.set_cookies(cookies);
+        Some(old)
+    }
+
+    /// The old app allows this login and makes this app the main device.
+    fn take_over_from_old_app(&mut self) -> bool {
+        let Some(old) = self.old_app_api() else {
+            return false;
+        };
+        let Some(own) = self
+            .api
+            .cookies()
+            .get(crate::legacy::SESSION_COOKIE)
+            .cloned()
+        else {
+            return false;
+        };
+        let id: String = <sha2::Sha256 as sha2::Digest>::digest(own.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if old
+            .post("/api/devices/approve", &json!({ "id": id, "allow": true }))
+            .is_err()
+        {
+            crate::log::warn("takeover: the old app could not allow this login");
+            return false;
+        }
+        if old.post("/api/devices/main", &json!({ "id": id })).is_err() {
+            crate::log::warn("takeover: main device not handed over");
+        }
+        Self::log_out_old(&old);
+        true
+    }
+
+    /// Logs the old app out after a normal login, so it leaves the device list.
+    fn retire_old_app(&self) {
+        if let Some(old) = self.old_app_api() {
+            Self::log_out_old(&old);
+        }
+    }
+
+    fn log_out_old(old: &Api) {
+        match old.try_post("/api/logout", &json!({})) {
+            Ok((status, _)) if status < 300 => {
+                crate::log::info("takeover: old app logged out");
+                crate::legacy::forget_old_app();
+            }
+            _ => crate::log::warn("takeover: old app could not be logged out"),
+        }
     }
 
     fn unlock_with_pending(&mut self, data: &Value) -> Result<(), String> {
@@ -507,7 +591,9 @@ impl Client {
     /// After the main device allowed the login: unlock with the password's key.
     pub fn finish_approved_login(&mut self) -> Result<(), String> {
         let data = self.api.get("/api/me").map_err(|e| e.message)?;
-        self.unlock_with_pending(&data)
+        self.unlock_with_pending(&data)?;
+        self.retire_old_app();
+        Ok(())
     }
 
     pub fn cancel_login(&mut self) {

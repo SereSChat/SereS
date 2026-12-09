@@ -5,6 +5,7 @@ mod auth_extra;
 mod avatars;
 mod calls;
 pub(crate) mod chats;
+mod desktop;
 pub(crate) mod devices;
 mod email_verify;
 mod keys;
@@ -49,6 +50,7 @@ pub fn router() -> Router<AppState> {
         .merge(avatars::router())
         .merge(chats::router())
         .merge(calls::router())
+        .merge(desktop::router())
         .merge(devices::router())
         .merge(keys::router())
         .merge(links::router())

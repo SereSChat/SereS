@@ -5,6 +5,7 @@ pub mod app;
 pub mod client;
 pub mod crypto;
 pub mod i18n;
+pub mod legacy;
 pub mod log;
 pub mod models;
 pub mod platform;

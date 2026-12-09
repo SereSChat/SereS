@@ -9,7 +9,8 @@
 //!
 //! Two accounts register, become friends and write each other; a second
 //! device logs in with the password and waits for the main device; a third
-//! device is linked by its code; a restart restores the session.
+//! device is linked by its code; a restart restores the session. The native
+//! app replaces the old app (its main device): it takes over its login.
 
 use std::time::{Duration, Instant};
 
@@ -182,4 +183,37 @@ fn two_accounts_devices_and_linking() {
     // Logging out removes the stored session.
     phone.logout().unwrap();
     assert!(phone.me().is_none());
+}
+
+#[test]
+fn replacing_the_old_app_takes_over_its_main_device_role() {
+    let Some(server) = server() else {
+        eprintln!("SERES_TEST_SERVER not set, skipped");
+        return;
+    };
+    let name = format!("carol{}", std::process::id() % 100_000);
+    let password_owned = format!("pw-{}", uuid::Uuid::new_v4());
+    let password = password_owned.as_str();
+
+    // The "old app": the only device, so the main device.
+    let (mut old, _old_dir) = new_client(&server);
+    old.register(&name, &format!("{name}@example.com"), password, None)
+        .unwrap();
+    let (_, old_is_main) = old.devices().unwrap();
+    assert!(old_is_main);
+    let old_token = old.api.cookies().get("sessioncookie").cloned().unwrap();
+
+    // Without the old login a new device would wait for the old app.
+    let (mut new, _new_dir) = new_client(&server);
+    new.set_old_app_session(Some(old_token));
+    match new.login(&name, password).unwrap() {
+        LoginStep::Done => {}
+        _ => panic!("the old app should have allowed the login"),
+    }
+    assert!(new.identity().is_some());
+    let (devices, new_is_main) = new.devices().unwrap();
+    assert!(new_is_main, "main device role handed over");
+    assert_eq!(devices.len(), 1, "old app logged out: {devices:?}");
+    let (status, _) = old.api.try_get("/api/me").unwrap();
+    assert_eq!(status, 401);
 }

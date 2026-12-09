@@ -126,6 +126,10 @@ mod win {
 
     /// Lets Windows show notifications of an app that is not from the Store.
     pub fn register_app() {
+        // Store build: Windows uses the identity of the installed package.
+        if cfg!(feature = "store") {
+            return;
+        }
         let path = format!("Software\\Classes\\AppUserModelId\\{APP_ID}");
         set_string(HKEY_CURRENT_USER, &path, "DisplayName", "SereS");
         if let Ok(exe) = std::env::current_exe() {
@@ -140,6 +144,10 @@ mod win {
     }
 
     pub fn set_autostart(enabled: bool) {
+        // Store build: the package can't write the Run key (see app.rs).
+        if cfg!(feature = "store") {
+            return;
+        }
         let path = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
         if enabled {
             if let Ok(exe) = std::env::current_exe() {
@@ -190,8 +198,12 @@ mod win {
                 super::clicked(chat.clone());
                 Ok(())
             }))?;
-            let notifier =
-                ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_ID))?;
+            let notifier = if cfg!(feature = "store") {
+                // Inside the MSIX package: the package's own app id.
+                ToastNotificationManager::CreateToastNotifier()?
+            } else {
+                ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_ID))?
+            };
             notifier.Show(&toast)?;
             if let Ok(mut list) = keep().lock() {
                 list.push(toast);

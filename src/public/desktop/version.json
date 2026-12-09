@@ -7,6 +7,7 @@
   },
   "msstore": {
     "version": "1.6.1",
-    "url": "ms-windows-store://pdp/?productid=9P0ZWNGKB4MD"
+    "url": "ms-windows-store://pdp/?productid=9P0ZWNGKB4MD",
+    "identity": "FyralSMP.SereSChat"
   }
 }
