@@ -96,6 +96,11 @@ pub fn router() -> Router<AppState> {
             "/api/admin/admin_sessions/{id}/delete",
             post(delete_admin_session),
         )
+        .route("/api/admin/users/create", post(user_create))
+        .route(
+            "/api/admin/users/{id}/temp_password",
+            post(user_temp_password),
+        )
         .route("/api/admin/moderation/reports", get(list_reports))
         .route(
             "/api/admin/moderation/reports/{id}/update",
@@ -1124,6 +1129,7 @@ fn user_summary(row: &crate::database::Row) -> Value {
         "ban_reason": opt("ban_reason"),
         "sessions": row.try_get::<i64, _>("sessions").unwrap_or(0),
         "twofa": row.try_get::<i64, _>("twofa").unwrap_or(0) != 0,
+        "setup_until": opt("password_setup_until"),
     })
 }
 
@@ -2461,6 +2467,202 @@ async fn delete_admin_session(
     )
     .await;
     json_ok(json!({}))
+}
+
+// ---------------------------------------------------------------- new accounts
+
+/// Days a temporary password works when nothing else is chosen.
+const TEMP_PASSWORD_DAYS: i64 = 7;
+const TEMP_PASSWORD_MIN: usize = 10;
+
+/// 16 characters without look-alikes (0/O, 1/l/I).
+fn generate_temp_password() -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";
+    use rand::Rng;
+    let mut rng = rand::thread_rng();
+    (0..16)
+        .map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char)
+        .collect()
+}
+
+/// The temporary password from the request, or a new one; and how long it
+/// works (1-30 days).
+fn temp_password_from(body: &Value) -> Result<(String, i64), Response> {
+    let days = match body.get("days") {
+        None | Some(Value::Null) => TEMP_PASSWORD_DAYS,
+        Some(v) => match v.as_i64() {
+            Some(d) if (1..=30).contains(&d) => d,
+            _ => return Err(error("Days must be 1-30", StatusCode::BAD_REQUEST)),
+        },
+    };
+    let password = match body.get("password").and_then(Value::as_str).map(str::trim) {
+        None | Some("") => generate_temp_password(),
+        Some(p) if (TEMP_PASSWORD_MIN..=128).contains(&p.chars().count()) => p.to_owned(),
+        Some(_) => {
+            return Err(fail(
+                "The temporary password needs at least 10 characters",
+                "password",
+                StatusCode::BAD_REQUEST,
+            ));
+        }
+    };
+    Ok((password, days))
+}
+
+/// What the server stores for a temporary password: the same check value the
+/// web app sends at sign-in, hashed with Argon2 like every password.
+fn temp_password_hash(password: &str) -> Result<(String, String, i64), Response> {
+    let (salt, iterations) = crate::api::auth::new_kdf_salt();
+    let auth_hash = crate::api::auth::client_auth_hash(password, &salt, iterations as u32)
+        .ok_or_else(|| error("Could not hash password", StatusCode::INTERNAL_SERVER_ERROR))?;
+    let hashed = crate::api::auth::hash_password(&auth_hash)
+        .map_err(|_| error("Could not hash password", StatusCode::INTERNAL_SERVER_ERROR))?;
+    Ok((hashed, salt, iterations))
+}
+
+/// Creates an account with a temporary password. Its owner signs in with it
+/// once and must then choose their own password; only then are the
+/// encryption keys made, in their browser (the server never has them).
+async fn user_create(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let admin = admin_or_return!(state, headers, peer, true);
+    let username = body["username"].as_str().unwrap_or("").trim().to_owned();
+    let email = body["email"].as_str().unwrap_or("").trim().to_owned();
+    if !crate::api::auth::username_valid(&username) {
+        return fail(
+            "Username must be 3-20 characters: letters, numbers, '_' or '-'",
+            "username",
+            StatusCode::BAD_REQUEST,
+        );
+    }
+    if !crate::api::auth::email_valid(&email) {
+        return fail("Invalid e-mail address", "email", StatusCode::BAD_REQUEST);
+    }
+    let (password, days) = match temp_password_from(&body) {
+        Ok(v) => v,
+        Err(response) => return response,
+    };
+    let taken = crate::database::query_scalar::<i64>(
+        "SELECT COUNT(*) FROM users WHERE username=? COLLATE NOCASE OR email=? COLLATE NOCASE",
+    )
+    .bind(&username)
+    .bind(&email)
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(1);
+    if taken > 0 {
+        return fail(
+            "Username or e-mail address is already used",
+            "taken",
+            StatusCode::CONFLICT,
+        );
+    }
+    let (hashed, salt, iterations) = match temp_password_hash(&password) {
+        Ok(v) => v,
+        Err(response) => return response,
+    };
+    let id = uuid::Uuid::new_v4().to_string();
+    let until = iso_after(days * 24 * 3600);
+    let inserted = crate::database::query(
+        "INSERT INTO users(id,email,username,passwd,auth_version,kdf_salt,kdf_iterations,created_at,password_setup_until) VALUES(?,?,?,?,1,?,?,?,?)",
+    )
+    .bind(&id)
+    .bind(&email)
+    .bind(&username)
+    .bind(hashed)
+    .bind(salt)
+    .bind(iterations)
+    .bind(now_iso())
+    .bind(&until)
+    .execute(&state.db)
+    .await;
+    match inserted {
+        Ok(_) => {}
+        Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
+            return fail(
+                "Username or e-mail address is already used",
+                "taken",
+                StatusCode::CONFLICT,
+            );
+        }
+        Err(_) => return db_error(),
+    }
+    audit(
+        &state,
+        Some(&admin),
+        admin.ip,
+        "user_create",
+        Some(&username),
+        Some(&email),
+    )
+    .await;
+    json_ok(json!({"id": id, "username": username, "password": password, "valid_until": until}))
+}
+
+/// A new temporary password for an account that was created here and has not
+/// been set up yet (e.g. the first one expired). Never for a set-up account:
+/// that would throw away its keys; use the reset link for those.
+async fn user_temp_password(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let admin = admin_or_return!(state, headers, peer, true);
+    let name = match user_name(&state, &id).await {
+        Ok(name) => name,
+        Err(response) => return response,
+    };
+    let (password, days) = match temp_password_from(&body) {
+        Ok(v) => v,
+        Err(response) => return response,
+    };
+    let (hashed, salt, iterations) = match temp_password_hash(&password) {
+        Ok(v) => v,
+        Err(response) => return response,
+    };
+    let until = iso_after(days * 24 * 3600);
+    let updated = crate::database::query(
+        "UPDATE users SET passwd=?,kdf_salt=?,kdf_iterations=?,password_setup_until=? WHERE id=? AND password_setup_until IS NOT NULL AND enc_private IS NULL",
+    )
+    .bind(hashed)
+    .bind(salt)
+    .bind(iterations)
+    .bind(&until)
+    .bind(&id)
+    .execute(&state.db)
+    .await;
+    match updated {
+        Ok(r) if r.rows_affected() == 1 => {}
+        Ok(_) => {
+            return fail(
+                "Only for accounts that have not signed in yet",
+                "set_up",
+                StatusCode::CONFLICT,
+            );
+        }
+        Err(_) => return db_error(),
+    }
+    let _ =
+        crate::database::query("DELETE FROM twofa_challenges WHERE user_id=? AND purpose='setup'")
+            .bind(&id)
+            .execute(&state.db)
+            .await;
+    audit(
+        &state,
+        Some(&admin),
+        admin.ip,
+        "user_temp_password",
+        Some(&name),
+        None,
+    )
+    .await;
+    json_ok(json!({"password": password, "valid_until": until}))
 }
 
 // ---------------------------------------------------------------- reports

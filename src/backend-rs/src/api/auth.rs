@@ -36,6 +36,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/prelogin", post(prelogin))
         .route("/api/register", post(register))
         .route("/api/login", post(login))
+        .route("/api/login/setup", post(login_setup))
         .route("/api/logout", post(logout))
         .route("/api/cookie_consent", post(cookie_consent))
         .route("/api/auth_cookie", get(auth_cookie).post(auth_cookie))
@@ -292,7 +293,7 @@ pub(crate) fn verify_password(stored: Option<&str>, candidate: &str) -> bool {
     stored.is_some() && valid
 }
 
-fn username_valid(value: &str) -> bool {
+pub(crate) fn username_valid(value: &str) -> bool {
     (3..=20).contains(&value.len())
         && value
             .bytes()
@@ -315,7 +316,7 @@ pub(crate) fn parse_email_address(value: &str) -> Option<lettre::Address> {
     value.parse::<lettre::Address>().ok()
 }
 
-fn email_valid(value: &str) -> bool {
+pub(crate) fn email_valid(value: &str) -> bool {
     parse_email_address(value).is_some()
 }
 
@@ -714,6 +715,16 @@ async fn login(
         }
         None
     };
+    // Account an administrator created with a temporary password: no session
+    // yet, the owner first chooses their own password (POST /api/login/setup).
+    if pending_upgrade.is_none()
+        && let Some(until) = user
+            .try_get::<Option<String>, _>("password_setup_until")
+            .ok()
+            .flatten()
+    {
+        return setup_required(&state, &user, &id, &until).await;
+    }
     let totp = user
         .try_get::<Option<String>, _>("totp_secret")
         .ok()
@@ -801,6 +812,199 @@ async fn login(
         }
     }
     login_response(&state, &id, &headers).await
+}
+
+/// Minutes the owner has to choose a password after signing in with the
+/// temporary one.
+const SETUP_SECONDS: i64 = 15 * 60;
+
+fn still_valid(until: &str) -> bool {
+    chrono::DateTime::parse_from_rfc3339(until)
+        .is_ok_and(|t| t.with_timezone(&chrono::Utc) > chrono::Utc::now())
+}
+
+async fn setup_required(state: &AppState, user: &SqliteRow, id: &str, until: &str) -> Response {
+    if !still_valid(until) {
+        return api_bad_request("Login not succesfull");
+    }
+    if user
+        .try_get::<Option<String>, _>("banned_at")
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return error("This account has been suspended", StatusCode::FORBIDDEN);
+    }
+    let token = Uuid::new_v4().simple().to_string() + &Uuid::new_v4().simple().to_string();
+    let now = now_iso();
+    let mut tx = match state.db.begin().await {
+        Ok(v) => v,
+        Err(_) => return error("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR),
+    };
+    if crate::database::query("DELETE FROM twofa_challenges WHERE expires_at<? OR (user_id=? AND purpose='setup')")
+        .bind(&now)
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .is_err()
+        || crate::database::query("INSERT INTO twofa_challenges(token_hash,user_id,purpose,challenge,attempts,expires_at) VALUES(?,?,'setup',NULL,0,?)")
+            .bind(hash_token(&token))
+            .bind(id)
+            .bind(iso_after(SETUP_SECONDS))
+            .execute(&mut *tx)
+            .await
+            .is_err()
+        || tx.commit().await.is_err()
+    {
+        return error("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    // 403 with a message, so apps that don't know this step show the reason.
+    json_response(
+        StatusCode::FORBIDDEN,
+        json!({
+            "success": false,
+            "code": "password_setup",
+            "message": "Please choose your own password first. Sign in once on the website to do this.",
+            "setup_token": token,
+        }),
+    )
+}
+
+/// First sign-in of an account an administrator created: the owner's own
+/// password (only its hash, like at registration) and the keys made from it
+/// replace the temporary password. Starts the session.
+async fn login_setup(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let token = match str_field(&body, "token", 128) {
+        Ok(v) => v,
+        Err(e) => return axum::response::IntoResponse::into_response(e),
+    };
+    let auth_hash = match b64_field(&body, "auth_hash", 128) {
+        Ok(v) => v,
+        Err(e) => return axum::response::IntoResponse::into_response(e),
+    };
+    let (kdf_salt, kdf_iterations) = match validate_kdf(&body) {
+        Ok(v) => v,
+        Err(e) => return axum::response::IntoResponse::into_response(e),
+    };
+    let (pub_ecdh, pub_sign, enc_private) = match validate_keys(&body) {
+        Ok(v) => v,
+        Err(e) => return axum::response::IntoResponse::into_response(e),
+    };
+    if state.rate_limited(
+        format!("login-setup:{}", super::client_ip(&headers, peer)),
+        20,
+        600,
+    ) {
+        return error(
+            "Too many attempts, please wait a few minutes",
+            StatusCode::TOO_MANY_REQUESTS,
+        );
+    }
+    let hashed = match hash_password(auth_hash) {
+        Ok(v) => v,
+        Err(e) => return axum::response::IntoResponse::into_response(e),
+    };
+    let expired = || {
+        error(
+            "This step has expired, please sign in again",
+            StatusCode::UNAUTHORIZED,
+        )
+    };
+    let now = now_iso();
+    let mut tx = match state.db.begin_write().await {
+        Ok(v) => v,
+        Err(_) => return error("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR),
+    };
+    // One use only.
+    let user_id = match crate::database::query_scalar::<String>(
+        "DELETE FROM twofa_challenges WHERE token_hash=? AND purpose='setup' AND expires_at>? RETURNING user_id",
+    )
+    .bind(hash_token(token))
+    .bind(&now)
+    .fetch_optional(&mut *tx)
+    .await
+    {
+        Ok(Some(id)) => id,
+        Ok(None) => return expired(),
+        Err(_) => return error("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR),
+    };
+    let updated = crate::database::query(
+        "UPDATE users SET passwd=?1,auth_version=1,kdf_salt=?2,kdf_iterations=?3,pub_ecdh=?4,pub_sign=?5,enc_private=?6,pub_kem=NULL,kem_sig=NULL,password_setup_until=NULL
+         WHERE id=?7 AND password_setup_until IS NOT NULL AND password_setup_until>?8 AND banned_at IS NULL",
+    )
+    .bind(hashed)
+    .bind(kdf_salt)
+    .bind(kdf_iterations)
+    .bind(pub_ecdh)
+    .bind(pub_sign)
+    .bind(enc_private)
+    .bind(&user_id)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await;
+    match updated {
+        Ok(r) if r.rows_affected() == 1 => {}
+        Ok(_) => {
+            let _ = tx.rollback().await;
+            return expired();
+        }
+        Err(_) => return error("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR),
+    }
+    if tx.commit().await.is_err() {
+        return error("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    session_response(
+        &state,
+        &user_id,
+        &headers,
+        json!({"message":"Password set"}),
+    )
+    .await
+}
+
+/// The password check value the web app derives from a password (see
+/// deriveAccountKeys in crypto.ts): PBKDF2-SHA256, then HKDF "seres-auth-v1".
+/// Only used for accounts an administrator creates with a temporary password.
+pub(crate) fn client_auth_hash(password: &str, salt_b64: &str, iterations: u32) -> Option<String> {
+    let salt = STANDARD.decode(salt_b64).ok()?;
+    let iterations = std::num::NonZeroU32::new(iterations)?;
+    let mut master = [0u8; 32];
+    cpu_bound(|| {
+        let _permit = ARGON_SEMAPHORE.acquire();
+        ring::pbkdf2::derive(
+            ring::pbkdf2::PBKDF2_HMAC_SHA256,
+            iterations,
+            &salt,
+            password.as_bytes(),
+            &mut master,
+        );
+    });
+    struct Len32;
+    impl ring::hkdf::KeyType for Len32 {
+        fn len(&self) -> usize {
+            32
+        }
+    }
+    let prk = ring::hkdf::Salt::new(ring::hkdf::HKDF_SHA256, &[]).extract(&master);
+    let mut out = [0u8; 32];
+    prk.expand(&[b"seres-auth-v1"], Len32)
+        .ok()?
+        .fill(&mut out)
+        .ok()?;
+    Some(STANDARD.encode(out))
+}
+
+/// New random KDF salt and the default number of iterations.
+pub(crate) fn new_kdf_salt() -> (String, i64) {
+    (
+        STANDARD.encode(rand::random::<[u8; 16]>()),
+        DEFAULT_KDF_ITERATIONS,
+    )
 }
 
 async fn has_backup_codes(state: &AppState, user_id: &str) -> bool {
@@ -1404,6 +1608,120 @@ mod tests {
         let body = response_json(resp).await;
         assert_eq!(body["two_factor"]["methods"], json!(["totp"]));
 
+        state.db.close().await;
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn server_auth_hash_matches_the_web_app() {
+        // Same input in the browser (WebCrypto PBKDF2 + HKDF, crypto.ts):
+        // the password "a".."p", built here so it is no hard-coded secret.
+        let input: String = (0u8..16).map(|i| char::from(b'a' + i)).collect();
+        let salt = "AAECAwQFBgcICQoLDA0ODw==";
+        assert_eq!(
+            client_auth_hash(&input, salt, 100_000).as_deref(),
+            Some("1ZM7+XR16CIFMMu1kxgJlZqsbQfhy6DkhDd5KuVPR/c=")
+        );
+    }
+
+    #[tokio::test]
+    async fn temporary_password_only_allows_choosing_a_new_one() {
+        let (state, path) = test_state().await;
+        let peer: SocketAddr = "127.0.0.1:9000".parse().unwrap();
+        let salt = "AAECAwQFBgcICQoLDA0ODw==";
+        let temp = client_auth_hash(&Uuid::new_v4().to_string(), salt, 100_000).unwrap();
+        crate::database::query("INSERT INTO users(id,email,username,passwd,auth_version,kdf_salt,kdf_iterations,password_setup_until) VALUES('u1','new@example.com','newbie',?,1,?,100000,?)")
+            .bind(hash_password(&temp).unwrap())
+            .bind(salt)
+            .bind(iso_after(3600))
+            .execute(&state.db)
+            .await
+            .unwrap();
+        let try_login = |hash: String| {
+            let state = state.clone();
+            async move {
+                login(
+                    State(state),
+                    ConnectInfo(peer),
+                    HeaderMap::new(),
+                    Json(json!({"nameomail": "newbie", "auth_hash": hash})),
+                )
+                .await
+            }
+        };
+        // Wrong password: the normal failure, nothing about the setup.
+        let resp = try_login(STANDARD.encode([1u8; 32])).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = response_json(resp).await;
+        assert!(body.get("setup_token").is_none());
+        // Right temporary password: no session, only the setup step.
+        let resp = try_login(temp.clone()).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(resp.headers().get(header::SET_COOKIE).is_none());
+        let body = response_json(resp).await;
+        assert_eq!(body["code"], "password_setup");
+        let token = body["setup_token"].as_str().unwrap().to_owned();
+        let new_hash = STANDARD.encode([9u8; 32]);
+        let setup = |token: String| {
+            let state = state.clone();
+            let new_hash = new_hash.clone();
+            async move {
+                login_setup(
+                    State(state),
+                    ConnectInfo(peer),
+                    HeaderMap::new(),
+                    Json(json!({
+                        "token": token,
+                        "auth_hash": new_hash,
+                        "kdf_salt": STANDARD.encode([3u8; 16]),
+                        "kdf_iterations": 600_000,
+                        "keys": {"pub_ecdh": "AAAA", "pub_sign": "BBBB", "enc_private": "secret"}
+                    })),
+                )
+                .await
+            }
+        };
+        // A made-up token does nothing.
+        assert_eq!(
+            setup("x".repeat(64)).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let resp = setup(token.clone()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get(header::SET_COOKIE).is_some());
+        // One use only, and the temporary password is gone.
+        assert_eq!(setup(token).await.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            try_login(temp.clone()).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        let resp = try_login(new_hash.clone()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let flag = crate::database::query_scalar::<Option<String>>(
+            "SELECT password_setup_until FROM users WHERE id='u1'",
+        )
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert!(flag.is_none());
+
+        // An expired temporary password does not work at all.
+        crate::database::query("INSERT INTO users(id,email,username,passwd,auth_version,kdf_salt,kdf_iterations,password_setup_until) VALUES('u2','old@example.com','late',?,1,?,100000,?)")
+            .bind(hash_password(&temp).unwrap())
+            .bind(salt)
+            .bind(iso_after(-60))
+            .execute(&state.db)
+            .await
+            .unwrap();
+        let resp = login(
+            State(state.clone()),
+            ConnectInfo(peer),
+            HeaderMap::new(),
+            Json(json!({"nameomail": "late", "auth_hash": temp})),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(response_json(resp).await.get("setup_token").is_none());
         state.db.close().await;
         let _ = std::fs::remove_file(path);
     }
