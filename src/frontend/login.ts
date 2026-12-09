@@ -693,8 +693,9 @@
     el<HTMLInputElement>("link-url").value = url;
     const code = String(res.data.code);
     el("link-code").textContent = code.slice(0, 4) + "-" + code.slice(4);
-    // Six digits, made from this device's key: the main device shows the same ones.
-    el("link-check").textContent = await SeresCrypto.linkCheckCode(keys.pub);
+    // Twelve digits, made from this device's key: a browser as main device
+    // shows all of them, the app the first six.
+    el("link-check").textContent = await SeresCrypto.linkCheckCodeLong(keys.pub);
     const until = Date.now() + Number(res.data.expires_in || 600) * 1000;
     while (!session.stop) {
       await sleep(2000);
@@ -1090,6 +1091,10 @@
     if (params.get("link")) setWarning(t("link.openOnMain"));
     if (reason === "keys") {
       setWarning(t("login.reloginKeys"));
+    }
+    if (params.get("deleted") === "1") {
+      window.history.replaceState({}, document.title, window.location.pathname);
+      setWarning(t("account.deleted"));
     }
 
     const toggleBtn = document.createElement("button");

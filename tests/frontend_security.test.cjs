@@ -1994,3 +1994,97 @@ test("#74 index.js: boot() preserves Matrix view when ?loginToken= is present", 
   assert.equal(env.document.querySelector(".main-chat").classList.contains("matrix-open"), true, "Matrix view must remain open when ?loginToken= is present");
   assert.equal(env.document.querySelector('.rail-nav[data-rail-view="matrix"]').getAttribute("aria-current"), "page", "Matrix rail-nav must have aria-current='page' for matrix.ts waitForSeresBoot()");
 });
+
+test("#73 index.js: unsigned silent flag can't hide real messages or turn reactions into rows", async () => {
+  const tmpEnv = loadCryptoEnv();
+  const alice = await makeUserAccount(tmpEnv.window.SeresCrypto, "u-alice", "alice-pw-123");
+  const bob = await makeUserAccount(tmpEnv.window.SeresCrypto, "u-bob", "bob-pw-123");
+  const bobPub = { id: bob.userId, pub_ecdh: bob.bundle.pub_ecdh, pub_sign: bob.bundle.pub_sign };
+  const alicePub = { id: alice.userId, pub_ecdh: alice.bundle.pub_ecdh, pub_sign: alice.bundle.pub_sign };
+  const at = new Date(Date.now() - 30_000).toISOString();
+  const enc = (id, content) => tmpEnv.window.SeresCrypto.encryptMessage(bob.identity, "chat-1", id, content, [alicePub, bobPub]);
+  const chatMessages = {
+    "chat-1": [
+      { seq: 1, rev: 1, id: "m-text", sender_id: bob.userId, sender: "bob", kind: "e2e", payload: await enc("m-text", { text: "hello" }), created_at: at, deleted: false },
+      // The server marks a real message silent to hide it.
+      { seq: 2, rev: 2, id: "m-hidden", sender_id: bob.userId, sender: "bob", kind: "e2e", payload: await enc("m-hidden", { text: "do not hide me" }), created_at: at, deleted: false, silent: true },
+      // The server drops the silent flag of a reaction.
+      { seq: 3, rev: 3, id: "m-react", sender_id: bob.userId, sender: "bob", kind: "e2e", payload: await enc("m-react", { type: "reaction", target: "m-text", emoji: "👍" }), created_at: at, deleted: false },
+    ],
+  };
+  const member = (u, name) => ({ id: u.userId, username: name, pub_ecdh: u.bundle.pub_ecdh, pub_sign: u.bundle.pub_sign, role: "member" });
+  const { env } = await setupIndexApp({
+    meUser: { id: alice.userId, username: "alice", pub_ecdh: alice.bundle.pub_ecdh, pub_sign: alice.bundle.pub_sign, enc_private: alice.bundle.enc_private },
+    usersKeysMap: {
+      [alice.userId]: { id: alice.userId, username: "alice", pub_ecdh: alice.bundle.pub_ecdh, pub_sign: alice.bundle.pub_sign, previous_keys: [] },
+      [bob.userId]: { id: bob.userId, username: "bob", pub_ecdh: bob.bundle.pub_ecdh, pub_sign: bob.bundle.pub_sign, previous_keys: [] },
+    },
+    chats: [{ id: "chat-1", type: "dm", name: "bob", role: "member", member_count: 2, last_message: chatMessages["chat-1"][0], unread: 0, last_activity: at, other_user: "bob", other_user_id: bob.userId }],
+    chatDetails: {
+      "chat-1": { id: "chat-1", type: "dm", name: "bob", role: "member", member_count: 2, unread: 0, last_activity: at, members: [member(alice, "alice"), member(bob, "bob")] },
+    },
+    chatMessages,
+  });
+  await env.window.SeresCrypto.saveIdentity(alice.identity);
+  await env.fireDomContentLoaded();
+  await new Promise((r) => setTimeout(r, 40));
+  env.getById("dm-list").querySelector(".chat-list-item").click();
+  await new Promise((r) => setTimeout(r, 60));
+
+  const messagesEl = env.getById("messages");
+  const hidden = messagesEl.querySelector('.message-row[data-id="m-hidden"]');
+  assert.ok(hidden, "a real message marked silent by the server must still be shown");
+  assert.match(hidden.textContent, /do not hide me/);
+  assert.equal(messagesEl.querySelector('.message-row[data-id="m-react"]'), null, "a reaction without silent flag must not become a row");
+  const textRow = messagesEl.querySelector('.message-row[data-id="m-text"]');
+  assert.match(textRow.textContent, /👍/, "the reaction is still counted on its target");
+});
+
+test("#65: twelve-digit link check code starts with the six-digit code the app shows", async () => {
+  const env = loadCryptoEnv();
+  const { SeresCrypto } = env.window;
+  for (const pub of ["pub-a", "pub-b", "BFxk0wZ3"]) {
+    const short = await SeresCrypto.linkCheckCode(pub);
+    const long = await SeresCrypto.linkCheckCodeLong(pub);
+    assert.match(long, /^\d{3} \d{3} \d{3} \d{3}$/);
+    assert.ok(long.startsWith(short + " "), `${long} should start with ${short}`);
+  }
+});
+
+test("delete account: needs the exact username, sends the password hash, then clears the browser", async () => {
+  const tmpEnv = loadCryptoEnv();
+  const alice = await makeUserAccount(tmpEnv.window.SeresCrypto, "u-alice", "alice-pw-123");
+  const calls = [];
+  const { env } = await setupIndexApp({
+    meUser: { id: alice.userId, username: "alice", pub_ecdh: alice.bundle.pub_ecdh, pub_sign: alice.bundle.pub_sign, enc_private: alice.bundle.enc_private },
+    usersKeysMap: { [alice.userId]: { id: alice.userId, username: "alice", pub_ecdh: alice.bundle.pub_ecdh, pub_sign: alice.bundle.pub_sign, previous_keys: [] } },
+    extraFetch: async (reqUrl, opts) => {
+      if (reqUrl === "/api/prelogin") {
+        return { ok: true, status: 200, json: async () => ({ success: true, kdf_salt: alice.salt, kdf_iterations: 100000 }) };
+      }
+      if (reqUrl === "/api/account/delete") {
+        calls.push(JSON.parse(opts.body));
+        return { ok: true, status: 200, json: async () => ({ success: true, message: "Account deleted" }) };
+      }
+      return null;
+    },
+  });
+  await env.window.SeresCrypto.saveIdentity(alice.identity);
+  await env.fireDomContentLoaded();
+  await new Promise((r) => setTimeout(r, 30));
+
+  const submit = () => env.getById("delete-account-form").dispatchEvent({ type: "submit", preventDefault() {}, target: null });
+  env.getById("delete-account-confirm").value = "bob";
+  env.getById("delete-account-password").value = "alice-pw-123";
+  submit();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(calls.length, 0, "a wrong username must not delete anything");
+
+  env.getById("delete-account-confirm").value = "Alice";
+  submit();
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].old_auth_hash, alice.authHash);
+  assert.equal(await env.window.SeresCrypto.loadIdentity(alice.userId), null, "the keys in this browser are gone");
+  assert.ok(env.navigations.some((u) => u.endsWith("/login.html?deleted=1")), "goes to the login page");
+});
