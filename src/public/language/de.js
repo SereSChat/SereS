@@ -412,6 +412,11 @@ window.SeresLang.de = {
   "recover.mailDisabled": "Zurücksetzen per E-Mail ist auf diesem Server nicht eingerichtet. Bitte nutze einen Backup-Code.",
   "reset.account": "Neues Passwort für {name} (@{username})",
   "reset.warning": "Nach dem Zurücksetzen kannst du deine alten verschlüsselten Nachrichten erst wieder lesen, wenn ein Freund sie mit dir teilt. Freunde, Gruppen und Chats bleiben, und du bekommst neue Backup-Codes.",
+  "setup.title": "Eigenes Passwort festlegen",
+  "setup.hint": "Dein Konto wurde mit einem vorläufigen Passwort angelegt. Lege jetzt dein eigenes Passwort fest. Nur du kennst es.",
+  "setup.submit": "Passwort speichern",
+  "setup.same": "Bitte wähle ein anderes Passwort als das vorläufige.",
+  "setup.expired": "Das hat zu lange gedauert. Melde dich bitte noch einmal mit dem vorläufigen Passwort an.",
   "reset.invalid": "Dieser Link ist ungültig oder abgelaufen. Fordere einen neuen an.",
   "reset.confirm": "Passwort zurücksetzen? Deine alten verschlüsselten Nachrichten sind danach auf deinem Konto nicht lesbar, bis ein Freund sie wieder mit dir teilt.",
 

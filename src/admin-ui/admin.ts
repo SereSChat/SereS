@@ -28,6 +28,8 @@ const ACTIONS: Record<string, string> = {
   user_set_email: "E-Mail geändert",
   user_set_display_name: "Anzeigename geändert",
   user_export: "Daten exportiert",
+  user_create: "Nutzer angelegt",
+  user_temp_password: "Neues vorläufiges Passwort",
   user_delete: "Nutzer gelöscht",
   group_delete: "Gruppe gelöscht",
   system_cleanup: "Aufgeräumt",
@@ -491,6 +493,7 @@ async function loadUsers(): Promise<void> {
       const name = String(u.username || u.id);
       const badges = el("div", null, "badges");
       if (u.banned_at) badges.append(badge("gesperrt", "red"));
+      else if (u.setup_until) badges.append(badge("noch nicht angemeldet", "teal"));
       else if (isOnline(u.last_seen)) badges.append(badge("online", "green"));
       if (u.twofa) badges.append(badge("2FA", "teal"));
       row.append(
@@ -530,6 +533,14 @@ async function showUser(id: string): Promise<void> {
     banner.append(icon("block"), el("div", `Gesperrt seit ${when(u.banned_at)}${u.ban_reason ? `. Grund: ${u.ban_reason}` : ""}`));
     parts.push(banner);
   }
+  if (u.setup_until) {
+    const banner = el("div", null, "banner info-banner");
+    const expired = new Date(u.setup_until).getTime() < Date.now();
+    banner.append(icon("hourglass_top"), el("div", expired
+      ? `Vom Admin angelegt. Das vorläufige Passwort ist am ${when(u.setup_until)} abgelaufen. Gib ein neues aus.`
+      : `Vom Admin angelegt, noch nicht angemeldet. Das vorläufige Passwort gilt bis ${when(u.setup_until)}. Bei der ersten Anmeldung muss ein eigenes Passwort gewählt werden.`));
+    parts.push(banner);
+  }
   parts.push(info([
     ["E-Mail", u.email || "–"],
     ["Registriert", when(u.created_at)],
@@ -561,6 +572,9 @@ async function showUser(id: string): Promise<void> {
       const note = u.totp || u.passkeys ? " Achtung: Das Konto hat 2FA. Der Link funktioniert erst, wenn du vorher 2FA zurücksetzt." : "";
       if (await ask("Link zum Passwort-Zurücksetzen senden?", `${name} bekommt an ${u.email} eine E-Mail mit einem Link (60 Minuten gültig). Wegen der Verschlüsselung kann die Person danach alte Nachrichten nicht mehr lesen, außer sie hat einen Backup-Code.${note}`, null, "Senden", false) !== null) post("send_reset", { lang: "de" }, "E-Mail wird gesendet.");
     }, "key"));
+  }
+  if (u.setup_until) {
+    account.append(button("Neues vorläufiges Passwort", "", () => tempPasswordDialog(id, name), "password"));
   }
   const exportLink = el("a", null, "btn");
   exportLink.href = `/api/admin/users/${encodeURIComponent(id)}/export`;
@@ -649,6 +663,146 @@ function deviceName(agent?: string | null): string {
 
 function roleName(role: string): string {
   return ({ owner: "Besitzer", admin: "Admin", member: "Mitglied" } as Record<string, string>)[role] || role;
+}
+
+// ------------------------------------------------------------- create user
+
+function field(label: string, input: HTMLInputElement | HTMLSelectElement, hint?: string): HTMLLabelElement {
+  const box = el("label");
+  box.append(document.createTextNode(label), input);
+  if (hint) box.append(el("span", hint, "hint"));
+  return box;
+}
+
+function daysSelect(): HTMLSelectElement {
+  const select = el("select");
+  for (const [value, label] of [["1", "1 Tag"], ["3", "3 Tage"], ["7", "7 Tage"], ["14", "14 Tage"], ["30", "30 Tage"]]) {
+    const option = el("option", label);
+    option.value = value;
+    if (value === "7") option.selected = true;
+    select.append(option);
+  }
+  return select;
+}
+
+/// Shows the temporary password once, with a copy button.
+function showTempPassword(dialog: HTMLDialogElement, title: string, who: string, password: string, until: string): void {
+  const body = $("create-body");
+  const secret = el("div", null, "secret");
+  const copy = button("Kopieren", "", () => {
+    navigator.clipboard?.writeText(password).then(() => toast("Kopiert."), () => toast("Bitte von Hand kopieren."));
+  }, "content_copy");
+  secret.append(el("code", password), copy);
+  const buttons = el("div", null, "dialog-buttons");
+  buttons.append(button("Fertig", "primary", () => dialog.close()));
+  body.replaceChildren(
+    el("h3", title),
+    el("p", `Gib ${who} dieses vorläufige Passwort auf sicherem Weg weiter. Es gilt bis ${when(until)} und wird nur jetzt angezeigt. Bei der ersten Anmeldung auf der Website muss ein eigenes Passwort gewählt werden.`),
+    secret,
+    buttons,
+  );
+}
+
+function openCreateUser(): void {
+  const dialog = $<HTMLDialogElement>("create-dialog");
+  const body = $("create-body");
+  const username = el("input");
+  username.autocomplete = "off";
+  username.maxLength = 20;
+  username.placeholder = "z. B. max_muster";
+  const email = el("input");
+  email.type = "email";
+  email.autocomplete = "off";
+  email.placeholder = "name@beispiel.de";
+  const password = el("input");
+  password.autocomplete = "new-password";
+  password.placeholder = "leer lassen = sicheres Passwort erzeugen";
+  const days = daysSelect();
+  const warning = el("p", null, "alert");
+  warning.hidden = true;
+  const form = el("form", null, "form");
+  form.append(
+    field("Benutzername", username, "3–20 Zeichen: Buchstaben, Zahlen, _ oder -"),
+    field("E-Mail-Adresse", email),
+    field("Vorläufiges Passwort (optional)", password, "Mindestens 10 Zeichen."),
+    field("Gültig für", days),
+    warning,
+  );
+  const cancel = button("Abbrechen", "", () => dialog.close());
+  const save = el("button", null, "btn primary");
+  save.type = "submit";
+  save.append(icon("person_add"), document.createTextNode("Anlegen"));
+  const buttons = el("div", null, "dialog-buttons");
+  buttons.append(cancel, save);
+  form.append(buttons);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    warning.hidden = true;
+    save.disabled = true;
+    run(async () => {
+      try {
+        const res = await api("/api/admin/users/create", {
+          username: username.value.trim(),
+          email: email.value.trim(),
+          password: password.value,
+          days: Number(days.value),
+        });
+        showTempPassword(dialog, "Nutzer angelegt", `@${res.username}`, res.password, res.valid_until);
+        userPage = 0;
+        await loadUsers();
+      } catch (err) {
+        if (err instanceof ApiFailure && err.code !== "reauth" && err.code !== "login") {
+          warning.textContent = ({
+            username: "Der Benutzername passt nicht: 3–20 Zeichen, nur Buchstaben, Zahlen, _ oder -.",
+            email: "Die E-Mail-Adresse ist ungültig.",
+            password: "Das vorläufige Passwort braucht mindestens 10 Zeichen.",
+            taken: "Benutzername oder E-Mail-Adresse wird schon verwendet.",
+          } as Record<string, string>)[err.code] || err.message;
+          warning.hidden = false;
+          return;
+        }
+        throw err;
+      } finally {
+        save.disabled = false;
+      }
+    });
+  });
+  body.replaceChildren(el("h3", "Nutzer anlegen", undefined), el("p", "Die Person meldet sich mit dem vorläufigen Passwort an und muss dann ein eigenes wählen. Erst dabei entstehen ihre Schlüssel, in ihrem Browser."), form);
+  body.querySelector("h3")!.id = "create-title";
+  dialog.showModal();
+  username.focus();
+}
+
+function tempPasswordDialog(id: string, name: string): void {
+  const dialog = $<HTMLDialogElement>("create-dialog");
+  const body = $("create-body");
+  const password = el("input");
+  password.autocomplete = "new-password";
+  password.placeholder = "leer lassen = sicheres Passwort erzeugen";
+  const days = daysSelect();
+  const form = el("form", null, "form");
+  form.append(field("Vorläufiges Passwort (optional)", password, "Mindestens 10 Zeichen."), field("Gültig für", days));
+  const buttons = el("div", null, "dialog-buttons");
+  const save = el("button", "Ausgeben", "btn primary");
+  save.type = "submit";
+  buttons.append(button("Abbrechen", "", () => dialog.close()), save);
+  form.append(buttons);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    save.disabled = true;
+    run(async () => {
+      try {
+        const res = await api(`/api/admin/users/${encodeURIComponent(id)}/temp_password`, { password: password.value, days: Number(days.value) });
+        showTempPassword(dialog, "Neues vorläufiges Passwort", `@${name}`, res.password, res.valid_until);
+        await Promise.all([showUser(id), loadUsers()]);
+      } finally {
+        save.disabled = false;
+      }
+    });
+  });
+  body.replaceChildren(el("h3", "Neues vorläufiges Passwort"), el("p", `Das alte vorläufige Passwort von ${name} gilt dann nicht mehr.`), form);
+  dialog.showModal();
+  password.focus();
 }
 
 // ------------------------------------------------------------- reports
@@ -1093,6 +1247,7 @@ async function start(): Promise<void> {
   };
   $("user-search").addEventListener("input", debounce(() => { userPage = 0; run(loadUsers); }));
   $("user-sort").addEventListener("change", () => { userPage = 0; run(loadUsers); });
+  $("create-user").addEventListener("click", openCreateUser);
   document.querySelectorAll<HTMLButtonElement>("#user-filters button").forEach((b) => b.addEventListener("click", () => { setUserFilter(b.dataset.filter || ""); run(loadUsers); }));
   $("report-search").addEventListener("input", debounce(() => { reportPage = 0; run(loadReports); }));
   document.querySelectorAll<HTMLButtonElement>("#report-filters button").forEach((b) => b.addEventListener("click", () => { setReportFilter(b.dataset.filter || "open"); run(loadReports); }));

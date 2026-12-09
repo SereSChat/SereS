@@ -34,6 +34,10 @@ const COLUMN_UPGRADES: &[(&str, &[(&str, &str)])] = &[
             // Set by an administrator: the account can't log in.
             ("banned_at", "TEXT"),
             ("ban_reason", "TEXT"),
+            // Created by an administrator with a temporary password: until this
+            // time the owner can sign in once to choose their own password
+            // (and create their keys). NULL for every normal account.
+            ("password_setup_until", "TEXT"),
             // When the e-mail address was confirmed with a code (registration).
             ("email_verified_at", "TEXT"),
         ],
