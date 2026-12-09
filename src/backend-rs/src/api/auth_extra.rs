@@ -32,6 +32,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/recovery/prelogin", post(recovery_prelogin))
         .route("/api/recovery/unlock", post(recovery_unlock))
         .route("/api/recovery/reset", post(recovery_reset))
+        .route("/api/account/delete", post(delete_account))
         .route("/api/2fa", get(twofa_status))
         .route("/api/2fa/totp/setup", post(totp_setup))
         .route("/api/2fa/totp/enable", post(totp_enable))
@@ -682,6 +683,74 @@ async fn totp_disable(
         return db_error();
     }
     json_ok(json!({"message":"Authenticator app removed"})).into_response()
+}
+
+/// Deletes the own account with all its data. Needs the password, and the
+/// authenticator code when one is set up (otherwise the main device).
+async fn delete_account(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> axum::response::Response {
+    let user = match require_password(&state, &headers, &body).await {
+        Ok(v) => v,
+        Err(e) => return axum::response::IntoResponse::into_response(e),
+    };
+    let user_id: String = user.try_get("id").unwrap_or_default();
+    let secret = user
+        .try_get::<Option<String>, _>("totp_secret")
+        .ok()
+        .flatten();
+    if let Some(secret) = secret.as_deref() {
+        let last_step = user.try_get::<i64, _>("totp_last_step").unwrap_or(0);
+        let code = body.get("code").and_then(Value::as_str);
+        let Some(step) = verify_totp(secret, code, last_step) else {
+            return error("The code is wrong", StatusCode::FORBIDDEN);
+        };
+        match crate::database::query(
+            "UPDATE users SET totp_last_step=? WHERE id=? AND totp_last_step<?",
+        )
+        .bind(step)
+        .bind(&user_id)
+        .bind(step)
+        .execute(&state.db)
+        .await
+        {
+            Ok(r) if r.rows_affected() == 1 => {}
+            Ok(_) => return error("The code is wrong", StatusCode::FORBIDDEN),
+            Err(_) => return db_error(),
+        }
+    } else if let Err(resp) = require_main_or_twofa(&state, &headers, &user, &body).await {
+        return resp;
+    }
+    let name = user
+        .try_get::<Option<String>, _>("display_name")
+        .ok()
+        .flatten()
+        .filter(|v| !v.is_empty())
+        .or_else(|| user.try_get::<Option<String>, _>("username").ok().flatten())
+        .unwrap_or_default();
+    let Ok(mut tx) = state.db.begin_write().await else {
+        return db_error();
+    };
+    // Own account: direct chats go for both sides and what this account sent
+    // in groups is emptied; the rest (sessions, keys, friends...) is the same
+    // clean-up the admin panel uses.
+    if let Err(err) = super::chats::remove_user_from_chats(&mut tx, &user_id, &name).await {
+        tracing::error!(%err, "deleting own account failed (chats)");
+        return db_error();
+    }
+    if let Err(err) = super::admin::delete_user_data(&mut tx, &user_id, &name).await {
+        tracing::error!(%err, "deleting own account failed");
+        return db_error();
+    }
+    if tx.commit().await.is_err() {
+        return db_error();
+    }
+    crate::api::apns::calls_stopped_ringing(state.db.clone(), None);
+    let mut response = json_ok(json!({"message":"Account deleted"})).into_response();
+    auth::clear_login_cookies(&mut response, &headers);
+    response
 }
 
 async fn require_main_or_twofa(
@@ -1733,6 +1802,114 @@ mod tests {
             origins.iter().map(|u| u.as_str()).collect::<Vec<_>>(),
             vec!["http://localhost:2222/"]
         );
+    }
+
+    #[tokio::test]
+    async fn delete_account_removes_user_data_and_hands_groups_over() {
+        let (state, path) = test_state().await;
+        let auth_hash = STANDARD.encode([7u8; 32]);
+        let pw = auth::hash_password(&auth_hash).unwrap();
+        for (id, name) in [("alice", "alice"), ("bob", "bob")] {
+            crate::database::query(
+                "INSERT INTO users(id,email,username,passwd,auth_version) VALUES(?,?,?,?,1)",
+            )
+            .bind(id)
+            .bind(format!("{name}@example.com"))
+            .bind(name)
+            .bind(&pw)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        }
+        crate::database::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,?,?,?,1)")
+            .bind(auth::hash_token("alice-sess"))
+            .bind("alice")
+            .bind(auth::iso_after(3600))
+            .bind(auth::now_iso())
+            .execute(&state.db)
+            .await
+            .unwrap();
+        for sql in [
+            "INSERT INTO friendships(user_a,user_b,created_at) VALUES('alice','bob','now')",
+            "INSERT INTO chats(id,type,dm_key,created_at,last_activity) VALUES('dm1','dm','alice:bob','now','now')",
+            "INSERT INTO chats(id,type,name,owner_id,created_at,last_activity) VALUES('g1','group','Team','alice','now','now')",
+            "INSERT INTO chat_members(chat_id,user_id,role,joined_at) VALUES('dm1','alice','member','now'),('dm1','bob','member','now'),('g1','alice','owner','now'),('g1','bob','member','now')",
+            "INSERT INTO messages(id,chat_id,sender_id,kind,payload,created_at,rev) VALUES('m1','dm1','bob','e2e','x','now',1),('m2','g1','alice','e2e','secret','now',2),('m3','g1','bob','e2e','hi','now',3)",
+            "INSERT INTO files(id,chat_id,uploader_id,message_id,size,created_at) VALUES('f1','g1','alice','m2',3,'now')",
+            "INSERT INTO file_blobs(id,data) VALUES('f1',x'010203')",
+        ] {
+            crate::database::query(sql)
+                .execute(&state.db)
+                .await
+                .unwrap();
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::COOKIE,
+            "sessioncookie=alice-sess".parse().unwrap(),
+        );
+
+        let wrong = delete_account(
+            State(state.clone()),
+            headers.clone(),
+            Json(json!({"old_auth_hash": STANDARD.encode([8u8; 32])})),
+        )
+        .await;
+        assert_eq!(wrong.status(), StatusCode::BAD_REQUEST);
+
+        let ok = delete_account(
+            State(state.clone()),
+            headers,
+            Json(json!({"old_auth_hash": auth_hash})),
+        )
+        .await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert!(ok.headers().get_all("set-cookie").iter().count() >= 1);
+
+        let count = |sql: &'static str| {
+            let db = state.db.clone();
+            async move {
+                crate::database::query_scalar::<i64>(sql)
+                    .fetch_one(&db)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(
+            count("SELECT COUNT(*) FROM users WHERE id='alice'").await,
+            0
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM user_sessions WHERE user_id='alice'").await,
+            0
+        );
+        assert_eq!(count("SELECT COUNT(*) FROM friendships").await, 0);
+        assert_eq!(count("SELECT COUNT(*) FROM chats WHERE id='dm1'").await, 0);
+        assert_eq!(
+            count("SELECT COUNT(*) FROM messages WHERE chat_id='dm1'").await,
+            0
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM chat_members WHERE user_id='alice'").await,
+            0
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM chats WHERE id='g1' AND owner_id='bob'").await,
+            1
+        );
+        assert_eq!(count("SELECT COUNT(*) FROM chat_members WHERE chat_id='g1' AND user_id='bob' AND role='owner'").await, 1);
+        assert_eq!(
+            count("SELECT COUNT(*) FROM messages WHERE id='m2' AND deleted=1 AND payload IS NULL")
+                .await,
+            1
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM messages WHERE id='m3' AND payload='hi'").await,
+            1
+        );
+        assert_eq!(count("SELECT COUNT(*) FROM files").await, 0);
+        assert_eq!(count("SELECT COUNT(*) FROM file_blobs").await, 0);
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]

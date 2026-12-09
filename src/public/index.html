@@ -12,8 +12,8 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-title" content="SereS" />
-    <link rel="stylesheet" href="style.css?v=2026120901" />
-    <link rel="stylesheet" href="mobile.css?v=2026120901" />
+    <link rel="stylesheet" href="style.css?v=2026120902" />
+    <link rel="stylesheet" href="mobile.css?v=2026120902" />
   </head>
   <body>
     <!-- Shown from the first paint until the chats are decrypted (index.ts: splashStep). -->
@@ -465,6 +465,11 @@
           <button class="modal-btn secondary-btn" type="button" data-open-sub="password-modal"><span class="material-symbols-rounded">password</span><span data-i18n="settings.changeButton">Change password</span></button>
         </div>
 
+        <div class="settings-section settings-danger">
+          <p data-i18n="account.deleteText">Delete account:</p>
+          <button class="modal-btn secondary-btn danger-btn" type="button" data-open-sub="delete-account-modal"><span class="material-symbols-rounded">delete_forever</span><span data-i18n="account.deleteButton">Delete account</span></button>
+        </div>
+
         <div class="modal-buttons">
           <button class="modal-btn cancel-btn" type="button" data-close-modal data-i18n="common.close">Close</button>
         </div>
@@ -524,6 +529,22 @@
         <div class="modal-buttons">
           <button class="modal-btn cancel-btn" type="button" data-close-sub data-i18n="common.cancel">Cancel</button>
           <button class="modal-btn confirm-btn" type="submit" id="change-password-btn" data-i18n="settings.changeButton">Change password</button>
+        </div>
+      </form>
+    </div>
+
+    <div class="modal-overlay modal-hidden sub-modal" id="delete-account-modal">
+      <form class="modal-box" id="delete-account-form" autocomplete="on">
+        <h3 data-i18n="account.deleteTitle">Delete your account?</h3>
+        <p class="settings-hint" data-i18n="account.deleteWarning">This deletes your account, your direct chats, your messages and files in groups, your friends list, devices and push registrations. It can't be undone.</p>
+        <input type="text" id="delete-account-username" class="visually-hidden" autocomplete="username" tabindex="-1" aria-hidden="true" readonly />
+        <input type="text" id="delete-account-confirm" placeholder="Your username" data-i18n-placeholder="account.deleteConfirm" autocomplete="off" data-autofocus />
+        <input type="password" id="delete-account-password" placeholder="Current password" data-i18n-placeholder="settings.oldPassword" autocomplete="current-password" />
+        <input type="text" id="delete-account-code" inputmode="numeric" maxlength="7" placeholder="Authenticator code (if set up)" data-i18n-placeholder="account.deleteCode" autocomplete="one-time-code" />
+        <p class="settings-hint settings-notice" id="delete-account-warning" role="status" aria-live="polite"></p>
+        <div class="modal-buttons">
+          <button class="modal-btn cancel-btn" type="button" data-close-sub data-i18n="common.cancel">Cancel</button>
+          <button class="modal-btn confirm-btn danger-btn" type="submit" id="delete-account-btn" data-i18n="account.deleteButton">Delete account</button>
         </div>
       </form>
     </div>
@@ -644,21 +665,21 @@
       </div>
     </div>
 
-    <script src="language/en.js?v=2026120901"></script>
-    <script src="language/de.js?v=2026120901"></script>
-    <script src="language/fr.js?v=2026120901"></script>
-    <script src="i18n.js?v=2026120901"></script>
-    <script src="tooltip.js?v=2026120901"></script>
-    <script src="consent.js?v=2026120901"></script>
-    <script src="qr.js?v=2026120901"></script>
-    <script src="emoji.js?v=2026120901"></script>
-    <script src="format.js?v=2026120901"></script>
-    <script src="crypto.js?v=2026120901"></script>
-    <script src="codes.js?v=2026120901"></script>
-    <script src="passkeys.js?v=2026120901"></script>
-    <script src="devices.js?v=2026120901"></script>
-    <script src="calls.js?v=2026120901"></script>
-    <script type="module" src="matrix.js?v=2026120901"></script>
-    <script src="index.js?v=2026120901"></script>
+    <script src="language/en.js?v=2026120902"></script>
+    <script src="language/de.js?v=2026120902"></script>
+    <script src="language/fr.js?v=2026120902"></script>
+    <script src="i18n.js?v=2026120902"></script>
+    <script src="tooltip.js?v=2026120902"></script>
+    <script src="consent.js?v=2026120902"></script>
+    <script src="qr.js?v=2026120902"></script>
+    <script src="emoji.js?v=2026120902"></script>
+    <script src="format.js?v=2026120902"></script>
+    <script src="crypto.js?v=2026120902"></script>
+    <script src="codes.js?v=2026120902"></script>
+    <script src="passkeys.js?v=2026120902"></script>
+    <script src="devices.js?v=2026120902"></script>
+    <script src="calls.js?v=2026120902"></script>
+    <script type="module" src="matrix.js?v=2026120902"></script>
+    <script src="index.js?v=2026120902"></script>
   </body>
 </html>

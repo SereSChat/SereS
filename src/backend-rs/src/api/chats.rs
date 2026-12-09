@@ -1351,6 +1351,86 @@ pub(crate) async fn purge_chat(
     }
     Ok(())
 }
+
+/// Deleting an account: direct chats go completely (the other person can't
+/// write to a deleted account anyway), groups lose this member (the oldest
+/// member becomes owner, an empty group goes), and everything this account
+/// sent or uploaded in the remaining groups is emptied.
+pub(crate) async fn remove_user_from_chats(
+    tx: &mut crate::database::Tx,
+    user_id: &str,
+    display_name: &str,
+) -> Result<(), sqlx::Error> {
+    let chats = crate::database::query(
+        "SELECT c.id, c.type, c.owner_id, m.role FROM chat_members m JOIN chats c ON c.id=m.chat_id WHERE m.user_id=?",
+    )
+    .bind(user_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    for chat in chats {
+        let chat_id: String = chat.try_get("id")?;
+        if chat.try_get::<String, _>("type")? != "group" {
+            purge_chat(tx, &chat_id).await?;
+            continue;
+        }
+        crate::database::query("DELETE FROM chat_members WHERE chat_id=? AND user_id=?")
+            .bind(&chat_id)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        crate::api::calls::remove_user_from_chat_calls(tx, &chat_id, user_id).await?;
+        let next_owner = crate::database::query_scalar::<String>(
+            "SELECT user_id FROM chat_members WHERE chat_id=? ORDER BY CASE WHEN role='owner' THEN 0 ELSE 1 END, joined_at, user_id COLLATE NOCASE LIMIT 1",
+        )
+        .bind(&chat_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(next_owner) = next_owner else {
+            purge_chat(tx, &chat_id).await?;
+            continue;
+        };
+        let was_owner = chat.try_get::<Option<String>, _>("owner_id")?.as_deref() == Some(user_id)
+            || chat.try_get::<String, _>("role")? == "owner";
+        if was_owner {
+            crate::database::query("UPDATE chats SET owner_id=? WHERE id=?")
+                .bind(&next_owner)
+                .bind(&chat_id)
+                .execute(&mut *tx)
+                .await?;
+            crate::database::query(
+                "UPDATE chat_members SET role='owner' WHERE chat_id=? AND user_id=?",
+            )
+            .bind(&chat_id)
+            .bind(&next_owner)
+            .execute(&mut *tx)
+            .await?;
+        }
+        system_message(tx, &chat_id, "left", json!({"actor": display_name})).await?;
+    }
+    let rev = next_rev(tx).await?;
+    crate::database::query(
+        "UPDATE messages SET deleted=1,payload=NULL,rev=? WHERE sender_id=? AND deleted=0",
+    )
+    .bind(rev)
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?;
+    for sql in [
+        "DELETE FROM file_blobs WHERE id IN (SELECT id FROM files WHERE uploader_id=?)",
+        "DELETE FROM files WHERE uploader_id=?",
+        "DELETE FROM message_key_shares WHERE recipient_id=?1 OR sharer_id=?1",
+        "DELETE FROM scheduled_messages WHERE sender_id=?",
+        "DELETE FROM receipts WHERE user_id=?",
+        "DELETE FROM group_bans WHERE user_id=?",
+        "DELETE FROM call_signals WHERE from_id=?1 OR to_id=?1",
+    ] {
+        crate::database::query(sql)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    Ok(())
+}
 async fn target_member(pool: &SqlitePool, body: &Value) -> ApiResult<(String, String)> {
     let name = body
         .get("username")

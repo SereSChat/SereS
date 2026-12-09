@@ -1079,6 +1079,12 @@
     return parts.filter(Boolean).join(" \n");
   }
 
+  /** Reactions, poll votes and live location updates: they point at another message. */
+  function isSideEffectContent(content?: Content): boolean {
+    if (!content || typeof content.target !== "string" || !content.target) return false;
+    return content.type === "reaction" || content.type === "vote" || content.type === "location";
+  }
+
   async function indexChat(chat: ChatSummary) {
     const cached = messageIndex.get(chat.id);
     if (cached && Date.now() - cached.at < 2 * 60 * 1000) return;
@@ -1088,10 +1094,11 @@
       const data = await api(`/api/chats/${encodeURIComponent(chat.id)}/messages?limit=200${before}`);
       const messages: Message[] = data.messages || [];
       loaded += messages.length;
-      const views = await Promise.all(messages.map((m) => (m.silent || m.deleted ? null : showMessage(chat.id, m))));
+      const views = await Promise.all(messages.map((m) => (m.deleted ? null : showMessage(chat.id, m))));
       messages.forEach((message, i) => {
         const view = views[i];
         if (!view || (view.type !== "text" && view.type !== "legacy")) return;
+        if (view.type === "text" && isSideEffectContent(view.content)) return;
         const text = searchableText(view).trim();
         if (!text) return;
         rows.push({
@@ -2081,8 +2088,12 @@
     const shown: Shown[] = [];
     all.forEach((message, index) => {
       const view = allShown[index];
-      if (message.silent) {
-        const content = view.content;
+      // The server's "silent" flag isn't signed, so the decrypted content
+      // decides: reactions, votes and location updates are never shown as
+      // rows, and a real message stays visible even if marked silent.
+      const sideEffect = view.type === "text" && isSideEffectContent(view.content);
+      if (sideEffect || (message.silent && view.type === "error")) {
+        const content = sideEffect ? view.content : undefined;
         if (content && content.type === "reaction" && content.target && message.sender_id) {
           const perSender = reactions.get(content.target) || new Map();
           const previous = perSender.get(message.sender_id);
@@ -3924,10 +3935,11 @@
       await loadOlder();
       if (current !== opened) return;
     }
-    const ordered = [...opened.messages.values()].filter((m) => !m.deleted && !m.silent && m.kind !== "system").sort((a, b) => a.seq - b.seq);
+    const ordered = [...opened.messages.values()].filter((m) => !m.deleted && m.kind !== "system").sort((a, b) => a.seq - b.seq);
     const hits: string[] = [];
     for (const message of ordered) {
       const view = await showMessage(opened.id, message);
+      if (view.type === "error" || (view.type === "text" && isSideEffectContent(view.content))) continue;
       const haystack = (view.text + " " + (view.content?.file?.name || "")).toLowerCase();
       if (haystack.includes(query)) hits.push(message.id);
     }
@@ -4639,6 +4651,49 @@
     }
   }
 
+  /** Deletes the own account on the server, then everything SereS keeps in this browser. */
+  async function deleteAccount() {
+    const warning = $("delete-account-warning");
+    const confirmName = ($("delete-account-confirm") as HTMLInputElement).value.trim();
+    const password = ($("delete-account-password") as HTMLInputElement).value;
+    const code = ($("delete-account-code") as HTMLInputElement).value.replace(/\s+/g, "");
+    warning.textContent = "";
+    if (confirmName.toLowerCase() !== me.username.toLowerCase()) {
+      warning.textContent = t("account.deleteNameMismatch");
+      return;
+    }
+    if (!password) {
+      warning.textContent = t("twofa.needPassword");
+      return;
+    }
+    warning.textContent = t("account.deleting");
+    try {
+      const pre = await post("/api/prelogin", { nameomail: me.username });
+      const keys = await SeresCrypto.deriveAccountKeys(password, pre.kdf_salt, pre.kdf_iterations);
+      await post("/api/account/delete", { old_auth_hash: keys.authHash, ...(code ? { code } : {}) });
+    } catch (error) {
+      warning.textContent = error instanceof ApiError && error.status === 403 ? t("account.deleteNeedsCode") : errorText(error);
+      return;
+    }
+    try {
+      await unsubscribePush();
+    } catch {
+      /* the server already removed the push registrations */
+    }
+    clearFileUrls();
+    revokeOwnAvatar();
+    for (const name of ["pins", "pin-keys", "pin-history", "verified"]) {
+      try {
+        localStorage.removeItem(pinStoreKey(name));
+      } catch {
+        /* storage unavailable */
+      }
+    }
+    await SeresCrypto.clearIdentities();
+    await logoutMatrix();
+    window.location.href = "login.html?deleted=1";
+  }
+
   // ------------------------------------------------------------- invites
 
   function inviteUrl(token: string) {
@@ -4819,6 +4874,7 @@
   function showOwnName() {
     $("my-username-display").textContent = nameOf(me);
     ($("password-username") as HTMLInputElement).value = me.username;
+    ($("delete-account-username") as HTMLInputElement).value = me.username;
     $("mobile-username").textContent = nameOf(me);
     if (!current) $("current-chat-name").textContent = t("app.welcomeUser", { name: nameOf(me) });
   }
@@ -5431,6 +5487,10 @@
       event.preventDefault();
       changePassword();
     });
+    $("delete-account-form").addEventListener("submit", (event) => {
+      event.preventDefault();
+      deleteAccount();
+    });
     // Shows the cookie banner again (above the settings) to change the decision.
     $("cookie-settings-btn").addEventListener("click", () => {
       SeresConsent.show(() => {
@@ -5816,7 +5876,9 @@
           return;
         }
       }
-      const check = await SeresCrypto.linkCheckCode(found.pub);
+      // The app as new device shows six digits, a browser twelve.
+      const newIsApp = SeresDevices.describe(found.user_agent).browser === "SereS App";
+      const check = newIsApp ? await SeresCrypto.linkCheckCode(found.pub) : await SeresCrypto.linkCheckCodeLong(found.pub);
       const allow = await askAboutDevice({
         icon: "qr_code_2",
         title: t("link.confirmTitle"),

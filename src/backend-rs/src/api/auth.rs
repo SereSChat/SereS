@@ -1196,7 +1196,13 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
         StatusCode::OK,
         json!({"message":"Logout succesfull!","success":true}),
     );
-    let secure_suffix = if super::is_https(&headers) {
+    clear_login_cookies(&mut response, &headers);
+    response
+}
+
+/// Removes the login cookies from the browser (logout, deleted account).
+pub(crate) fn clear_login_cookies(response: &mut Response, headers: &HeaderMap) {
+    let secure_suffix = if super::is_https(headers) {
         "; Secure"
     } else {
         ""
@@ -1208,7 +1214,6 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
             response.headers_mut().append(header::SET_COOKIE, value);
         }
     }
-    response
 }
 
 async fn cookie_consent(
