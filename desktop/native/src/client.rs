@@ -275,12 +275,43 @@ impl Client {
         self.after_login(&data)
     }
 
+    /// Asks the server to mail a code that confirms the e-mail address.
+    /// `false`: this server needs no code, register right away.
+    pub fn request_email_code(&self, username: &str, email: &str) -> Result<bool, String> {
+        let data = self
+            .api
+            .post(
+                "/api/register/email_code",
+                &json!({
+                    "username": username,
+                    "email": email,
+                    "lang": crate::i18n::lang().code(),
+                }),
+            )
+            .map_err(|e| {
+                // Older servers don't know the code step: register without it.
+                if e.status == 404 || e.status == 405 {
+                    String::new()
+                } else if e.message.starts_with("HTTP") {
+                    t("login.registerFailed")
+                } else {
+                    e.message
+                }
+            });
+        match data {
+            Ok(data) => Ok(data["required"].as_bool() != Some(false)),
+            Err(e) if e.is_empty() => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Creates an account with new keys. Returns the backup codes to show once.
     pub fn register(
         &mut self,
         username: &str,
         email: &str,
         password: &str,
+        email_code: Option<&str>,
     ) -> Result<Vec<String>, String> {
         let salt = crypto::new_salt();
         let keys = crypto::derive_account_keys(password, &salt, crypto::DEFAULT_ITERATIONS)
@@ -301,10 +332,15 @@ impl Client {
                     "kdf_iterations": crypto::DEFAULT_ITERATIONS,
                     "keys": bundle,
                     "recovery_codes": stored,
+                    "email_code": email_code,
                 }),
             )
             .map_err(|e| {
-                if e.message.starts_with("HTTP") {
+                if e.data["email_code_invalid"].as_bool() == Some(true)
+                    || e.data["email_code_required"].as_bool() == Some(true)
+                {
+                    t("verify.wrong")
+                } else if e.message.starts_with("HTTP") {
                     t("login.registerFailed")
                 } else {
                     e.message

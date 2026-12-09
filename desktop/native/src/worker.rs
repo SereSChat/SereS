@@ -28,10 +28,16 @@ pub enum Cmd {
         name: String,
         password: String,
     },
+    /// Without `email_code` the server is first asked to mail one.
     Register {
         username: String,
         email: String,
         password: String,
+        email_code: Option<String>,
+    },
+    ResendEmailCode {
+        username: String,
+        email: String,
     },
     Totp {
         token: String,
@@ -135,6 +141,10 @@ pub enum Event {
     },
     LoginStep(LoginStep),
     LoginError(String),
+    /// The e-mail code is on its way; the login screen asks for it.
+    EmailCodeSent {
+        resent: bool,
+    },
     BackupCodes(Vec<String>),
     Approval {
         main: Option<String>,
@@ -350,15 +360,34 @@ impl Worker {
                 username,
                 email,
                 password,
-            } => match self.client.register(&username, &email, &password) {
-                Ok(codes) => {
-                    if !codes.is_empty() {
-                        self.emit(Event::BackupCodes(codes));
+                email_code,
+            } => {
+                if email_code.is_none() {
+                    match self.client.request_email_code(&username, &email) {
+                        Ok(true) => return self.emit(Event::EmailCodeSent { resent: false }),
+                        Ok(false) => {}
+                        Err(e) => return self.emit(Event::LoginError(e)),
                     }
-                    self.became_ready();
                 }
-                Err(e) => self.emit(Event::LoginError(e)),
-            },
+                match self
+                    .client
+                    .register(&username, &email, &password, email_code.as_deref())
+                {
+                    Ok(codes) => {
+                        if !codes.is_empty() {
+                            self.emit(Event::BackupCodes(codes));
+                        }
+                        self.became_ready();
+                    }
+                    Err(e) => self.emit(Event::LoginError(e)),
+                }
+            }
+            Cmd::ResendEmailCode { username, email } => {
+                match self.client.request_email_code(&username, &email) {
+                    Ok(_) => self.emit(Event::EmailCodeSent { resent: true }),
+                    Err(e) => self.emit(Event::LoginError(e)),
+                }
+            }
             Cmd::Totp { token, code } => match self.client.second_factor_totp(&token, &code) {
                 Ok(step) => self.login_step(step),
                 Err(e) => self.emit(Event::LoginError(e)),

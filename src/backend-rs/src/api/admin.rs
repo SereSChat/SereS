@@ -2365,6 +2365,7 @@ async fn system_cleanup(
         "DELETE FROM password_resets WHERE expires_at<=? OR used_at IS NOT NULL",
         "DELETE FROM device_links WHERE expires_at<=?",
         "DELETE FROM twofa_challenges WHERE expires_at<=?",
+        "DELETE FROM email_codes WHERE expires_at<=?",
         "DELETE FROM admin_login_states WHERE expires_at<=?",
         "DELETE FROM admin_sessions WHERE expires_at<=?",
     ] {
