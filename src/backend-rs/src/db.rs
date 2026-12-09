@@ -34,6 +34,8 @@ const COLUMN_UPGRADES: &[(&str, &[(&str, &str)])] = &[
             // Set by an administrator: the account can't log in.
             ("banned_at", "TEXT"),
             ("ban_reason", "TEXT"),
+            // When the e-mail address was confirmed with a code (registration).
+            ("email_verified_at", "TEXT"),
             // Post-quantum (ML-KEM-768) public key and its signature by the
             // account's signing key. The seed is inside enc_private.
             ("pub_kem", "TEXT"),
@@ -353,6 +355,9 @@ pub async fn connect(path: &Path) -> Result<Db> {
     .execute(&pool)
     .await
     .context("create admin tables")?;
+    // Codes that confirm the e-mail address before an account is created.
+    crate::database::query("CREATE TABLE IF NOT EXISTS email_codes (email TEXT PRIMARY KEY, code_hash TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, expires_at TEXT NOT NULL)")
+        .execute(&pool).await?;
     crate::database::query("CREATE TABLE IF NOT EXISTS user_settings (user_id TEXT PRIMARY KEY, show_last_seen INTEGER NOT NULL DEFAULT 1)")
         .execute(&pool).await?;
     crate::database::query("INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', '1')")

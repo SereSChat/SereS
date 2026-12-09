@@ -237,7 +237,7 @@ not possible while 2FA is on (the mailbox alone must not be enough); use a backu
 Passkeys need HTTPS (or `localhost`) and are bound to the domain. Set `PUBLIC_URL` (or
 `WEBAUTHN_RP_ID`) in `.env` when SereS runs behind a reverse proxy.
 
-## ✉️ E-mail setup (for password reset links)
+## ✉️ E-mail setup (password reset links and sign-up codes)
 
 SereS sends mails through any SMTP server, configured in `src/backend/.env`:
 
@@ -250,7 +250,12 @@ SMTP_PASSWORD=               # optional
 MAIL_FROM="SereS <no-reply@example.com>"
 PUBLIC_URL=https://chat.example.com   # used for the links in the mails
 # MAIL_DEBUG=1               # development: print mails to the console instead
+# SERES_EMAIL_VERIFICATION=off  # don't ask new accounts for the e-mail code
 ```
+
+With e-mail set up, new accounts confirm their address: SereS mails a
+10-character code (letters and numbers, valid for 15 minutes, 5 tries) that
+has to be typed in before the account is created.
 
 To run your own send-only mail server on Ubuntu (Postfix + DKIM, no open ports):
 

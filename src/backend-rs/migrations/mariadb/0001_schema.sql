@@ -344,6 +344,14 @@ CREATE TABLE IF NOT EXISTS user_settings (
     show_last_seen BIGINT NOT NULL DEFAULT 1
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_nopad_bin
 $$
+CREATE TABLE IF NOT EXISTS email_codes (
+    email VARCHAR(191) PRIMARY KEY,
+    code_hash LONGTEXT NOT NULL,
+    attempts BIGINT NOT NULL DEFAULT 0,
+    created_at LONGTEXT NOT NULL,
+    expires_at VARCHAR(64) NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_nopad_bin
+$$
 CREATE TABLE IF NOT EXISTS admin_login_states (
     state_hash VARCHAR(191) PRIMARY KEY,
     nonce LONGTEXT NOT NULL,

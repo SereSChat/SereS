@@ -6,6 +6,7 @@ mod avatars;
 mod calls;
 pub(crate) mod chats;
 pub(crate) mod devices;
+mod email_verify;
 mod keys;
 mod links;
 mod password_reset;

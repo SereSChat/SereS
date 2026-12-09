@@ -497,14 +497,14 @@ fn valid_email(value: &str) -> bool {
     auth::parse_email_address(value).is_some()
 }
 
-fn mail_configured() -> bool {
+pub(crate) fn mail_configured() -> bool {
     std::env::var("MAIL_DEBUG").as_deref() == Ok("1")
         || std::env::var("SMTP_HOST").is_ok_and(|v| !v.trim().is_empty())
 }
 
-fn send_mail(to: &str, subject: &str, text: &str) -> anyhow::Result<()> {
+pub(crate) fn send_mail(to: &str, subject: &str, text: &str) -> anyhow::Result<()> {
     if std::env::var("MAIL_DEBUG").as_deref() == Ok("1") {
-        tracing::info!(to, subject, body = text, "MAIL_DEBUG: password reset email");
+        tracing::info!(to, subject, body = text, "MAIL_DEBUG: email");
         return Ok(());
     }
     let host = std::env::var("SMTP_HOST")?;
