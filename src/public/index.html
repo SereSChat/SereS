@@ -371,6 +371,27 @@
       </div>
     </div>
 
+    <!-- Report a user or a message -->
+    <div class="modal-overlay modal-hidden" id="report-modal">
+      <form class="modal-box" id="report-form">
+        <h3><span class="material-symbols-rounded">flag</span> <span id="report-title"></span></h3>
+        <label class="report-label" for="report-reason" data-i18n="report.reasonLabel">Why are you reporting this?</label>
+        <select id="report-reason"></select>
+        <textarea id="report-details" maxlength="1000" rows="3" placeholder="More details (optional)" data-i18n-placeholder="report.details"></textarea>
+        <div class="report-message modal-hidden" id="report-message-box">
+          <p class="report-quote" id="report-quote"></p>
+          <label class="toggle-row"><input type="checkbox" id="report-include" checked /> <span data-i18n="report.include">Send this message along so the team can read it</span></label>
+          <p class="settings-hint" data-i18n="report.includeHint">Messages are end-to-end encrypted. The team can only read this message if you send it along. Nothing else from the chat is sent.</p>
+        </div>
+        <label class="toggle-row" id="report-block-row"><input type="checkbox" id="report-block" /> <span data-i18n="report.alsoBlock">Also block this person</span></label>
+        <h4 class="modal-warning" id="report-warning"></h4>
+        <div class="modal-buttons">
+          <button class="modal-btn cancel-btn" type="button" data-close-modal data-i18n="common.cancel">Cancel</button>
+          <button class="modal-btn confirm-btn danger" type="submit" data-i18n="report.send">Report</button>
+        </div>
+      </form>
+    </div>
+
     <!-- Settings -->
     <div class="modal-overlay modal-hidden" id="settings-modal">
       <div class="modal-box modal-wide">

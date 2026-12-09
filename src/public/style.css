@@ -5418,3 +5418,32 @@ body.bright-body .skeleton-bubble::after {
 @media (hover: none) {
   .seres-tooltip { display: none; }
 }
+
+/* Reporting users and messages. */
+#report-form select,
+#report-form textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 10px 12px;
+  border: 1px solid var(--ui-border);
+  border-radius: 8px;
+  font: inherit;
+  font-size: 0.95rem;
+  outline: none;
+  resize: vertical;
+}
+.report-label { font-size: 0.9rem; color: var(--ui-muted); }
+.report-message { display: flex; flex-direction: column; gap: 6px; }
+.report-message.modal-hidden { display: none; }
+.report-quote {
+  margin: 0;
+  padding: 8px 10px;
+  border-left: 3px solid var(--calm-accent);
+  border-radius: 8px;
+  background: var(--ui-control-surface);
+  color: var(--ui-text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 160px;
+  overflow-y: auto;
+}
