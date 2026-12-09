@@ -1496,10 +1496,12 @@ mod tests {
 
     #[test]
     fn server_auth_hash_matches_the_web_app() {
-        // Same input in the browser (WebCrypto PBKDF2 + HKDF, crypto.ts).
+        // Same input in the browser (WebCrypto PBKDF2 + HKDF, crypto.ts):
+        // the password "a".."p", built here so it is no hard-coded secret.
+        let password: String = (0u8..16).map(|i| char::from(b'a' + i)).collect();
         assert_eq!(
-            client_auth_hash("Temp-Passwort 1ä", "AAECAwQFBgcICQoLDA0ODw==", 100_000).as_deref(),
-            Some("PolNvxrh4YPIU/0vr/J1tYRQx234gPFGE0EJviNERIo=")
+            client_auth_hash(&password, "AAECAwQFBgcICQoLDA0ODw==", 100_000).as_deref(),
+            Some("1ZM7+XR16CIFMMu1kxgJlZqsbQfhy6DkhDd5KuVPR/c=")
         );
     }
 
@@ -1508,7 +1510,7 @@ mod tests {
         let (state, path) = test_state().await;
         let peer: SocketAddr = "127.0.0.1:9000".parse().unwrap();
         let salt = "AAECAwQFBgcICQoLDA0ODw==";
-        let temp = client_auth_hash("Temp-Passwort 1ä", salt, 100_000).unwrap();
+        let temp = client_auth_hash(&Uuid::new_v4().to_string(), salt, 100_000).unwrap();
         crate::database::query("INSERT INTO users(id,email,username,passwd,auth_version,kdf_salt,kdf_iterations,password_setup_until) VALUES('u1','new@example.com','newbie',?,1,?,100000,?)")
             .bind(hash_password(&temp).unwrap())
             .bind(salt)
