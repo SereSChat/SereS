@@ -5,7 +5,7 @@ description = "SereS for Windows, a native app (no web view)"
 authors = ["SereS"]
 license = "MIT"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.87"
 publish = false
 
 [[bin]]
@@ -27,6 +27,8 @@ rfd = "0.15"
 p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8"] }
 aes-gcm = "0.10"
 hkdf = "0.12"
+# Post-quantum key encapsulation (FIPS 203), compatible with @noble/post-quantum on the web
+ml-kem = { version = "0.3.7", features = ["hazmat", "zeroize"] }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 sha2 = "0.10"
 rand_core = { version = "0.6", features = ["getrandom"] }

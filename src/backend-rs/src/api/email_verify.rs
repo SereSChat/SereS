@@ -15,7 +15,7 @@ use axum::{
     response::Response,
     routing::post,
 };
-use rand::{Rng, rngs::OsRng};
+use rand::{RngExt, rand_core::UnwrapErr, rngs::SysRng};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 
@@ -48,9 +48,9 @@ pub(crate) fn verification_required() -> bool {
 }
 
 fn random_code() -> String {
-    let mut rng = OsRng;
+    let mut rng = UnwrapErr(SysRng);
     (0..CODE_LEN)
-        .map(|_| ALPHABET[rng.gen_range(0..ALPHABET.len())] as char)
+        .map(|_| ALPHABET[rng.random_range(0..ALPHABET.len())] as char)
         .collect()
 }
 

@@ -6,4 +6,5 @@ useDefault = true
 description = "Test data with made-up keys, written by the web client's crypto.ts for the compatibility tests of the apps"
 paths = [
   '''desktop/native/tests/fixtures/web-crypto\.json''',
+  '''desktop/native/tests/fixtures/web-pq\.json''',
 ]

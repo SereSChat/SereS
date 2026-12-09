@@ -11,7 +11,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use data_encoding::BASE32_NOPAD;
 use hmac::{Hmac, KeyInit, Mac};
-use rand::RngCore;
+use rand::{Rng, rand_core::UnwrapErr, rngs::SysRng};
 use serde_json::{Value, json};
 use sha1::Sha1;
 use std::net::SocketAddr;
@@ -477,7 +477,7 @@ async fn totp_setup(
         verified_step = Some(step);
     }
     let mut bytes = [0u8; 20];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    UnwrapErr(SysRng).fill_bytes(&mut bytes);
     let secret = BASE32_NOPAD.encode(&bytes);
     let token_hash = auth::hash_token(&format!("totp-setup:{user_id}"));
     let expires = auth::iso_after(600);
@@ -1331,7 +1331,7 @@ async fn login_second_factor(
             );
         };
         match crate::database::query(
-            "UPDATE users SET passwd=?,auth_version=1,pub_ecdh=?,pub_sign=?,enc_private=? WHERE id=? AND auth_version=0",
+            "UPDATE users SET passwd=?,auth_version=1,pub_ecdh=?,pub_sign=?,enc_private=?,pub_kem=NULL,kem_sig=NULL WHERE id=? AND auth_version=0",
         )
         .bind(passwd)
         .bind(ecdh)
@@ -1466,7 +1466,7 @@ async fn new_challenge(
     challenge_state: String,
 ) -> Result<String, sqlx::Error> {
     let mut bytes = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    UnwrapErr(SysRng).fill_bytes(&mut bytes);
     let token = URL_SAFE_NO_PAD.encode(bytes);
     let expires = (chrono::Utc::now() + chrono::Duration::minutes(5))
         .format("%Y-%m-%dT%H:%M:%SZ")
@@ -1948,7 +1948,7 @@ mod tests {
     fn cose_es256_key(signing_key: &p256::ecdsa::SigningKey) -> Vec<u8> {
         use serde_cbor_2::Value as Cbor;
         use std::collections::BTreeMap;
-        let point = signing_key.verifying_key().to_encoded_point(false);
+        let point = signing_key.verifying_key().to_sec1_point(false);
         let mut map = BTreeMap::new();
         map.insert(Cbor::Integer(1), Cbor::Integer(2)); // kty: EC2
         map.insert(Cbor::Integer(3), Cbor::Integer(-7)); // alg: ES256
@@ -2095,7 +2095,10 @@ mod tests {
             .await
             .unwrap();
 
-        let signing_key = p256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
+        let signing_key =
+            <p256::ecdsa::SigningKey as p256::elliptic_curve::Generate>::generate_from_rng(
+                &mut rand::rng(),
+            );
         let legacy_id = URL_SAFE_NO_PAD.encode(b"legacy-cred-id-123456");
         let legacy_cose = URL_SAFE_NO_PAD.encode(cose_es256_key(&signing_key));
         crate::database::query("INSERT INTO passkeys(id,user_id,public_key,sign_count,name,created_at) VALUES(?,?,?,1,'Legacy',?)")
@@ -2239,7 +2242,10 @@ mod tests {
 
         let cred_id = b"verified-cred-id-00000000000001";
         let expected_id = URL_SAFE_NO_PAD.encode(cred_id);
-        let signing_key = p256::ecdsa::SigningKey::random(&mut rand::rngs::OsRng);
+        let signing_key =
+            <p256::ecdsa::SigningKey as p256::elliptic_curve::Generate>::generate_from_rng(
+                &mut rand::rng(),
+            );
         let reg_cred =
             software_register_credential(&challenge, cred_id, &signing_key, 5, "spoofed-client-id");
 

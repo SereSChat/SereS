@@ -9,6 +9,9 @@
 //!   HKDF(ECDH(sender, member)), the envelope signed with ECDSA.
 //! - Linking a device: ECDH with the new device's key, sealed format 1 (apps)
 //!   or format 2 (signed, bound to account and device).
+//! - Post-quantum (hybrid): the account also has an ML-KEM-768 key (seed in
+//!   enc_private). For members whose devices all hold one, the message key is
+//!   wrapped with HKDF(ECDH secret || ML-KEM secret), like the web client.
 
 use std::collections::BTreeMap;
 
@@ -22,6 +25,10 @@ use base64::{
     Engine,
 };
 use hkdf::Hkdf;
+use ml_kem::{
+    array::Array, Ciphertext, Decapsulate, DecapsulationKey, EncapsulationKey, Key, KeyExport,
+    MlKem768,
+};
 use p256::{
     ecdsa::{
         signature::{Signer, Verifier},
@@ -41,6 +48,9 @@ const MAX_ITERATIONS: u32 = 5_000_000;
 const MIN_SALT_BYTES: usize = 16;
 pub const RECOVERY_ITERATIONS: u32 = 100_000;
 const CODE_ALPHABET: &str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const KEM_SEED_BYTES: usize = 64;
+const KEM_PUBLIC_BYTES: usize = 1184;
+const KEM_CIPHERTEXT_BYTES: usize = 1088;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CryptoError(pub &'static str);
@@ -186,6 +196,22 @@ fn verify(pub_sign: &str, data: &[u8], sig_b64: &str) -> bool {
     key.verify(data, &sig).is_ok()
 }
 
+/// The account's ML-KEM-768 key: seed (d || z, FIPS 203) and what is published.
+#[derive(Clone)]
+pub struct KemKey {
+    seed: Zeroizing<[u8; KEM_SEED_BYTES]>,
+    /// Public (encapsulation) key, base64.
+    pub public: String,
+    /// ECDSA signature by the account's signing key over the ECDH and ML-KEM public keys.
+    pub sig: String,
+}
+
+impl KemKey {
+    fn decapsulation_key(&self) -> DecapsulationKey<MlKem768> {
+        DecapsulationKey::<MlKem768>::from_seed(Array::from(*self.seed))
+    }
+}
+
 /// The unlocked account: who it is and its private keys.
 #[derive(Clone)]
 pub struct Identity {
@@ -197,6 +223,7 @@ pub struct Identity {
     /// The PKCS#8 bytes as they came (re-sealed unchanged for a new device).
     ecdh_pkcs8: Zeroizing<Vec<u8>>,
     sign_pkcs8: Zeroizing<Vec<u8>>,
+    kem: Option<KemKey>,
 }
 
 impl std::fmt::Debug for Identity {
@@ -215,12 +242,18 @@ pub struct StoredIdentity {
     pub pub_sign: String,
     pub ecdh: String,
     pub sign: String,
+    /// ML-KEM seed (base64), if the account has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kem: Option<String>,
 }
 
 impl Drop for StoredIdentity {
     fn drop(&mut self) {
         self.ecdh.zeroize();
         self.sign.zeroize();
+        if let Some(kem) = self.kem.as_mut() {
+            kem.zeroize();
+        }
     }
 }
 
@@ -250,7 +283,45 @@ impl Identity {
             sign,
             ecdh_pkcs8: Zeroizing::new(ecdh_pkcs8.to_vec()),
             sign_pkcs8: Zeroizing::new(sign_pkcs8.to_vec()),
+            kem: None,
         })
+    }
+
+    /// Adds the ML-KEM key from its seed (ignored unless exactly 64 bytes).
+    pub fn with_kem_seed(mut self, seed: Option<&[u8]>) -> Self {
+        self.kem = seed
+            .filter(|s| s.len() == KEM_SEED_BYTES)
+            .map(|s| self.kem_from_seed(s));
+        self
+    }
+
+    fn kem_from_seed(&self, seed: &[u8]) -> KemKey {
+        let mut bytes = Zeroizing::new([0u8; KEM_SEED_BYTES]);
+        bytes.copy_from_slice(seed);
+        let dk = DecapsulationKey::<MlKem768>::from_seed(Array::from(*bytes));
+        let public = to_b64(dk.encapsulation_key().to_bytes().as_slice());
+        let sig = sign(&self.sign, &kem_signing_input(&self.pub_ecdh, &public));
+        KemKey {
+            seed: bytes,
+            public,
+            sig,
+        }
+    }
+
+    /// The ML-KEM key, if this device has one.
+    pub fn kem(&self) -> Option<&KemKey> {
+        self.kem.as_ref()
+    }
+
+    /// Forgets the ML-KEM key (when it could not be stored on the server).
+    pub fn drop_kem(&mut self) {
+        self.kem = None;
+    }
+
+    fn kem_seed_b64(&self) -> Option<Zeroizing<String>> {
+        self.kem
+            .as_ref()
+            .map(|k| Zeroizing::new(to_b64(k.seed.as_slice())))
     }
 
     pub fn to_stored(&self) -> StoredIdentity {
@@ -260,19 +331,26 @@ impl Identity {
             pub_sign: self.pub_sign.clone(),
             ecdh: to_b64(&self.ecdh_pkcs8),
             sign: to_b64(&self.sign_pkcs8),
+            kem: self.kem_seed_b64().map(|s| s.to_string()),
         }
     }
 
     pub fn from_stored(stored: &StoredIdentity) -> Result<Self> {
         let ecdh = Zeroizing::new(from_b64(&stored.ecdh)?);
         let sign = Zeroizing::new(from_b64(&stored.sign)?);
-        Self::from_raw(
+        let kem = stored
+            .kem
+            .as_deref()
+            .and_then(|k| from_b64(k).ok())
+            .map(Zeroizing::new);
+        Ok(Self::from_raw(
             &stored.user_id,
             &ecdh,
             &sign,
             &stored.pub_ecdh,
             &stored.pub_sign,
-        )
+        )?
+        .with_kem_seed(kem.as_deref().map(Vec::as_slice)))
     }
 
     fn pair_key(&self, other_pub_ecdh: &str) -> Result<Zeroizing<[u8; 32]>> {
@@ -332,13 +410,26 @@ struct IdentityBlob {
 struct RawKeys {
     ecdh: String,
     sign: String,
+    /// ML-KEM seed; older apps ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kem: Option<String>,
 }
 
 impl Drop for RawKeys {
     fn drop(&mut self) {
         self.ecdh.zeroize();
         self.sign.zeroize();
+        if let Some(kem) = self.kem.as_mut() {
+            kem.zeroize();
+        }
     }
+}
+
+fn kem_seed_of(value: Option<&str>) -> Option<Zeroizing<Vec<u8>>> {
+    value
+        .and_then(|v| from_b64(v).ok())
+        .filter(|v| v.len() == KEM_SEED_BYTES)
+        .map(Zeroizing::new)
 }
 
 fn identity_aad(user_id: &str, pub_ecdh: &str, pub_sign: &str, unbound: bool) -> Vec<u8> {
@@ -373,7 +464,39 @@ pub fn unlock_identity(
         serde_json::from_slice(&plain).map_err(|_| CryptoError("Invalid identity"))?;
     let ecdh = Zeroizing::new(from_b64(&keys.ecdh)?);
     let sign = Zeroizing::new(from_b64(&keys.sign)?);
-    Identity::from_raw(user_id, &ecdh, &sign, pub_ecdh, pub_sign)
+    let kem = kem_seed_of(keys.kem.as_deref());
+    Ok(
+        Identity::from_raw(user_id, &ecdh, &sign, pub_ecdh, pub_sign)?
+            .with_kem_seed(kem.as_deref().map(Vec::as_slice)),
+    )
+}
+
+/// Password login: unlocks the keys and makes sure the account has an ML-KEM
+/// key. When enc_private has none yet, it takes the one this device still has
+/// for the published key, or makes a new one, and returns the new enc_private
+/// to store (with the password proof).
+pub fn unlock_identity_with_kem(
+    user_id: &str,
+    enc_private: &str,
+    wrap_key: &[u8],
+    pub_ecdh: &str,
+    pub_sign: &str,
+    published_kem: Option<&str>,
+    previous: Option<&Identity>,
+) -> Result<(Identity, Option<String>)> {
+    let identity = unlock_identity(user_id, enc_private, wrap_key, pub_ecdh, pub_sign)?;
+    if identity.kem.is_some() {
+        return Ok((identity, None));
+    }
+    let reuse = previous
+        .filter(|p| p.user_id == user_id && p.pub_ecdh == pub_ecdh)
+        .and_then(|p| p.kem.as_ref())
+        .filter(|k| published_kem == Some(k.public.as_str()))
+        .map(|k| Zeroizing::new(k.seed.to_vec()));
+    let seed = reuse.unwrap_or_else(|| Zeroizing::new(random_bytes::<KEM_SEED_BYTES>().to_vec()));
+    let identity = identity.with_kem_seed(Some(&seed));
+    let updated = encrypt_private_keys(&identity, wrap_key)?;
+    Ok((identity, Some(updated)))
 }
 
 /// Encrypts the private keys in format 1 (what the server stores for now; the apps only read format 1).
@@ -382,6 +505,7 @@ pub fn encrypt_private_keys(identity: &Identity, wrap_key: &[u8]) -> Result<Stri
         serde_json::to_vec(&RawKeys {
             ecdh: to_b64(&identity.ecdh_pkcs8),
             sign: to_b64(&identity.sign_pkcs8),
+            kem: identity.kem_seed_b64().map(|s| s.to_string()),
         })
         .map_err(|_| CryptoError("Encoding failed"))?,
     );
@@ -409,13 +533,15 @@ pub fn generate_identity(user_id: &str) -> Result<Identity> {
         .map_err(|_| CryptoError("Key export failed"))?;
     let pub_ecdh = spki_of(&ecdh)?;
     let pub_sign = spki_of(&sign)?;
-    Identity::from_raw(
+    let kem_seed = Zeroizing::new(random_bytes::<KEM_SEED_BYTES>());
+    Ok(Identity::from_raw(
         user_id,
         ecdh_pkcs8.as_bytes(),
         sign_pkcs8.as_bytes(),
         &pub_ecdh,
         &pub_sign,
-    )
+    )?
+    .with_kem_seed(Some(kem_seed.as_slice())))
 }
 
 pub fn create_key_bundle(wrap_key: &[u8]) -> Result<(KeyBundle, Identity)> {
@@ -520,8 +646,18 @@ pub fn seal_identity(
             &identity.sign,
             &link_signing_input(&identity.user_id, device_pub, &epub, &ecdh_b64, &sign_b64),
         );
-        let plain = serde_json::json!({"v": 2, "ecdh": *ecdh_b64, "sign": *sign_b64, "sig": sig})
-            .to_string();
+        let mut keys =
+            serde_json::json!({"v": 2, "ecdh": *ecdh_b64, "sign": *sign_b64, "sig": sig});
+        if let Some(kem) = identity.kem_seed_b64() {
+            // Separate signature: older versions check "sig" over ecdh/sign only.
+            let kem_sig = sign(
+                &identity.sign,
+                &link_kem_signing_input(&identity.user_id, device_pub, &epub, &kem),
+            );
+            keys["kem"] = serde_json::Value::String(kem.to_string());
+            keys["kem_sig"] = serde_json::Value::String(kem_sig);
+        }
+        let plain = keys.to_string();
         (
             Zeroizing::new(plain),
             link_aad(&identity.user_id, device_pub, &epub),
@@ -542,13 +678,26 @@ struct SealedKeys {
     ecdh: String,
     sign: String,
     sig: Option<String>,
+    #[serde(default)]
+    kem: Option<String>,
+    #[serde(default)]
+    kem_sig: Option<String>,
 }
 
 impl Drop for SealedKeys {
     fn drop(&mut self) {
         self.ecdh.zeroize();
         self.sign.zeroize();
+        if let Some(kem) = self.kem.as_mut() {
+            kem.zeroize();
+        }
     }
+}
+
+fn link_kem_signing_input(user_id: &str, device_pub: &str, epub: &str, kem: &str) -> Vec<u8> {
+    ["seres-link-kem-v1", user_id, device_pub, epub, kem]
+        .join("\n")
+        .into_bytes()
 }
 
 /// New device: opens what the main device sealed (format 2 with signature,
@@ -589,7 +738,24 @@ pub fn open_sealed_identity(
     }
     let ecdh = Zeroizing::new(from_b64(&keys.ecdh)?);
     let sign_raw = Zeroizing::new(from_b64(&keys.sign)?);
-    Identity::from_raw(user_id, &ecdh, &sign_raw, pub_ecdh, pub_sign)
+    // The ML-KEM seed only with its own valid signature (otherwise classic only).
+    let kem = match (&keys.kem, &keys.kem_sig) {
+        (Some(kem), Some(sig))
+            if !legacy
+                && verify(
+                    pub_sign,
+                    &link_kem_signing_input(user_id, &pair.public, &sealed.epub, kem),
+                    sig,
+                ) =>
+        {
+            kem_seed_of(Some(kem))
+        }
+        _ => None,
+    };
+    Ok(
+        Identity::from_raw(user_id, &ecdh, &sign_raw, pub_ecdh, pub_sign)?
+            .with_kem_seed(kem.as_deref().map(Vec::as_slice)),
+    )
 }
 
 // ------------------------------------------------------------ fingerprints
@@ -637,6 +803,9 @@ pub struct Envelope {
     pub ct: String,
     pub sig: String,
     pub keys: BTreeMap<String, WrappedKey>,
+    /// ML-KEM ciphertext per member wrapped post-quantum (not signed, bound by the wrap key).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub kem: BTreeMap<String, String>,
 }
 
 /// A message key another member wrapped again for this account (after a reset).
@@ -645,13 +814,135 @@ pub struct SharedKey {
     pub iv: String,
     pub k: String,
     pub from_pub: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kem: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PublicKeys {
     pub id: String,
     pub pub_ecdh: String,
     pub pub_sign: String,
+    /// Only when every device of the member holds it (see the server).
+    pub pub_kem: Option<String>,
+    pub kem_sig: Option<String>,
+}
+
+// ------------------------------------------------------------ post-quantum
+
+fn kem_signing_input(pub_ecdh: &str, pub_kem: &str) -> Vec<u8> {
+    ["seres-kem-v1", pub_ecdh, pub_kem].join("\n").into_bytes()
+}
+
+/// The member's ML-KEM public key, if present and signed by the member.
+fn verified_kem_pub(member: &PublicKeys) -> Option<&str> {
+    let (Some(kem), Some(sig)) = (member.pub_kem.as_deref(), member.kem_sig.as_deref()) else {
+        return None;
+    };
+    if from_b64(kem).ok()?.len() != KEM_PUBLIC_BYTES {
+        return None;
+    }
+    verify(
+        &member.pub_sign,
+        &kem_signing_input(&member.pub_ecdh, kem),
+        sig,
+    )
+    .then_some(kem)
+}
+
+/// HKDF over the ECDH and ML-KEM secrets, salted with the ML-KEM public key and ciphertext.
+#[allow(clippy::too_many_arguments)]
+fn hybrid_wrap_key(
+    identity: &Identity,
+    other_pub_ecdh: &str,
+    kem_secret: &[u8],
+    kem_ciphertext: &[u8],
+    kem_pub: &str,
+    label: &str,
+    message_id: &str,
+    recipient_id: &str,
+) -> Result<Zeroizing<[u8; 32]>> {
+    let public = import_ecdh_public(other_pub_ecdh)?;
+    let shared = ecdh_shared(&identity.ecdh, &public);
+    let mut ikm = Zeroizing::new(Vec::with_capacity(64));
+    ikm.extend_from_slice(&*shared);
+    ikm.extend_from_slice(kem_secret);
+    let mut salt_input = b"seres-pq-v1\n".to_vec();
+    salt_input.extend_from_slice(&from_b64(kem_pub)?);
+    salt_input.extend_from_slice(kem_ciphertext);
+    let salt = sha256(&salt_input);
+    let info = ["seres-pq-wrap-v1", label, message_id, recipient_id].join("|");
+    let mut out = Zeroizing::new([0u8; 32]);
+    Hkdf::<Sha256>::new(Some(&salt), &ikm)
+        .expand(info.as_bytes(), out.as_mut())
+        .map_err(|_| CryptoError("HKDF failed"))?;
+    Ok(out)
+}
+
+/// Sender: a fresh encapsulation to the recipient and the hybrid key from it.
+fn hybrid_wrap_key_for(
+    identity: &Identity,
+    recipient_id: &str,
+    recipient_pub_ecdh: &str,
+    kem_pub: &str,
+    label: &str,
+    message_id: &str,
+) -> Result<(Zeroizing<[u8; 32]>, String)> {
+    let bytes = from_b64(kem_pub)?;
+    let key = Key::<EncapsulationKey<MlKem768>>::try_from(bytes.as_slice())
+        .map_err(|_| CryptoError("Invalid ML-KEM key"))?;
+    let ek =
+        EncapsulationKey::<MlKem768>::new(&key).map_err(|_| CryptoError("Invalid ML-KEM key"))?;
+    let m = Zeroizing::new(random_bytes::<32>());
+    let (ct, secret) = ek.encapsulate_deterministic(&Array::from(*m));
+    let secret = Zeroizing::new(secret.to_vec());
+    let wrap = hybrid_wrap_key(
+        identity,
+        recipient_pub_ecdh,
+        &secret,
+        ct.as_slice(),
+        kem_pub,
+        label,
+        message_id,
+        recipient_id,
+    )?;
+    Ok((wrap, to_b64(ct.as_slice())))
+}
+
+/// Recipient: opens the ML-KEM ciphertext with this account's key.
+fn hybrid_unwrap_key(
+    identity: &Identity,
+    other_pub_ecdh: &str,
+    kem_b64: &str,
+    label: &str,
+    message_id: &str,
+) -> Result<Zeroizing<[u8; 32]>> {
+    let kem = identity
+        .kem
+        .as_ref()
+        .ok_or(CryptoError("This device has no post-quantum key"))?;
+    let bytes = from_b64(kem_b64)?;
+    if bytes.len() != KEM_CIPHERTEXT_BYTES {
+        return Err(CryptoError("Invalid ML-KEM ciphertext"));
+    }
+    let ct = Ciphertext::<MlKem768>::try_from(bytes.as_slice())
+        .map_err(|_| CryptoError("Invalid ML-KEM ciphertext"))?;
+    let secret = Zeroizing::new(kem.decapsulation_key().decapsulate(&ct).to_vec());
+    hybrid_wrap_key(
+        identity,
+        other_pub_ecdh,
+        &secret,
+        &bytes,
+        &kem.public,
+        label,
+        message_id,
+        &identity.user_id,
+    )
+}
+
+/// True when the key of this message for this account was wrapped post-quantum.
+pub fn is_post_quantum(envelope: &Envelope, user_id: &str) -> bool {
+    envelope.kem.contains_key(user_id)
 }
 
 fn signing_input(
@@ -717,9 +1008,24 @@ pub fn encrypt_message(
         content,
     )?;
     let mut keys = BTreeMap::new();
+    let mut kem = BTreeMap::new();
     for member in members {
         let wrap_iv = random_bytes::<12>();
-        let pair = identity.pair_key(&member.pub_ecdh)?;
+        let pair = match verified_kem_pub(member) {
+            Some(kem_pub) => {
+                let (key, ct) = hybrid_wrap_key_for(
+                    identity,
+                    &member.id,
+                    &member.pub_ecdh,
+                    kem_pub,
+                    "key",
+                    message_id,
+                )?;
+                kem.insert(member.id.clone(), ct);
+                key
+            }
+            None => identity.pair_key(&member.pub_ecdh)?,
+        };
         let wrapped = aes_encrypt(
             &*pair,
             &wrap_iv,
@@ -753,6 +1059,7 @@ pub fn encrypt_message(
         ct: ct_b64,
         sig,
         keys,
+        kem,
     })
 }
 
@@ -789,7 +1096,12 @@ fn message_key_bytes(
             continue;
         }
         let attempt = (|| {
-            let pair = identity.pair_key(&share.from_pub)?;
+            let pair = match share.kem.as_deref().filter(|k| !k.is_empty()) {
+                Some(kem) => {
+                    hybrid_unwrap_key(identity, &share.from_pub, kem, "share", message_id)?
+                }
+                None => identity.pair_key(&share.from_pub)?,
+            };
             aes_decrypt(
                 &*pair,
                 &from_b64(&share.iv)?,
@@ -803,7 +1115,10 @@ fn message_key_bytes(
         }
     }
     if let Some(mine) = envelope.keys.get(&identity.user_id) {
-        let pair = identity.pair_key(&sender.pub_ecdh)?;
+        let pair = match envelope.kem.get(&identity.user_id) {
+            Some(kem) => hybrid_unwrap_key(identity, &sender.pub_ecdh, kem, "key", message_id)?,
+            None => identity.pair_key(&sender.pub_ecdh)?,
+        };
         return aes_decrypt(
             &*pair,
             &from_b64(&mine.iv)?,
@@ -1004,11 +1319,13 @@ mod tests {
                 id: "alice".into(),
                 pub_ecdh: alice.pub_ecdh.clone(),
                 pub_sign: alice.pub_sign.clone(),
+                ..Default::default()
             },
             PublicKeys {
                 id: "bob".into(),
                 pub_ecdh: bob.pub_ecdh.clone(),
                 pub_sign: bob.pub_sign.clone(),
+                ..Default::default()
             },
         ];
         let envelope = encrypt_message(&alice, "c1", "m1", br#"{"text":"hi"}"#, &members).unwrap();
@@ -1054,6 +1371,122 @@ mod tests {
             &alice.pub_sign
         )
         .is_err());
+    }
+
+    fn keys_of(identity: &Identity, pq: bool) -> PublicKeys {
+        let kem = identity.kem().filter(|_| pq);
+        PublicKeys {
+            id: identity.user_id.clone(),
+            pub_ecdh: identity.pub_ecdh.clone(),
+            pub_sign: identity.pub_sign.clone(),
+            pub_kem: kem.map(|k| k.public.clone()),
+            kem_sig: kem.map(|k| k.sig.clone()),
+        }
+    }
+
+    #[test]
+    fn post_quantum_wrap_for_members_with_a_kem_key_only() {
+        let alice = generate_identity("alice").unwrap();
+        let bob = generate_identity("bob").unwrap();
+        let carol = generate_identity("carol").unwrap();
+        assert!(bob.kem().is_some());
+        // Carol's devices can't do it yet: the server sends no ML-KEM key for her.
+        let members = [
+            keys_of(&alice, true),
+            keys_of(&bob, true),
+            keys_of(&carol, false),
+        ];
+        let envelope = encrypt_message(&alice, "c1", "m1", b"{}", &members).unwrap();
+        assert!(is_post_quantum(&envelope, "bob"));
+        assert!(!is_post_quantum(&envelope, "carol"));
+        for reader in [&alice, &bob, &carol] {
+            let plain = decrypt_message(reader, "c1", "m1", &members[0], &envelope, &[]).unwrap();
+            assert_eq!(&plain[..], b"{}");
+        }
+        // The ML-KEM part is needed: without the key (or with another ciphertext) it fails.
+        let mut no_kem = bob.clone();
+        no_kem.drop_kem();
+        assert!(decrypt_message(&no_kem, "c1", "m1", &members[0], &envelope, &[]).is_err());
+        let mut swapped = envelope.clone();
+        let other = encrypt_message(&alice, "c1", "m2", b"{}", &members).unwrap();
+        swapped.kem.insert("bob".into(), other.kem["bob"].clone());
+        assert!(decrypt_message(&bob, "c1", "m1", &members[0], &swapped, &[]).is_err());
+        // A key with a wrong signature is not used (classic wrap instead).
+        let mut forged = keys_of(&bob, true);
+        forged.kem_sig = Some(keys_of(&carol, true).kem_sig.unwrap());
+        let classic = encrypt_message(&alice, "c1", "m3", b"{}", &[forged]).unwrap();
+        assert!(!is_post_quantum(&classic, "bob"));
+        // The envelope still parses without "kem" (old senders) and leaves it out when empty.
+        let json = serde_json::to_value(&classic).unwrap();
+        assert!(json.get("kem").is_none());
+    }
+
+    #[test]
+    fn kem_seed_travels_in_enc_private_storage_and_links() {
+        let alice = generate_identity("alice").unwrap();
+        let public = alice.kem().unwrap().public.clone();
+        let wrap = random_bytes::<32>();
+        let enc = encrypt_private_keys(&alice, &wrap).unwrap();
+        let unlocked =
+            unlock_identity("alice", &enc, &wrap, &alice.pub_ecdh, &alice.pub_sign).unwrap();
+        assert_eq!(unlocked.kem().unwrap().public, public);
+        let stored = Identity::from_stored(&alice.to_stored()).unwrap();
+        assert_eq!(stored.kem().unwrap().public, public);
+        let device = LinkKeyPair::generate().unwrap();
+        let sealed = seal_identity(&alice, &device.public, false).unwrap();
+        let opened =
+            open_sealed_identity("alice", &device, &sealed, &alice.pub_ecdh, &alice.pub_sign)
+                .unwrap();
+        assert_eq!(opened.kem().unwrap().public, public);
+        // Format 1 (for the apps) carries no ML-KEM key.
+        let legacy = seal_identity(&alice, &device.public, true).unwrap();
+        let opened =
+            open_sealed_identity("alice", &device, &legacy, &alice.pub_ecdh, &alice.pub_sign)
+                .unwrap();
+        assert!(opened.kem().is_none());
+
+        // Keys stored without the seed (older app): the login adds one, or
+        // reuses the one this device still has for the published key.
+        let mut old = alice.clone();
+        old.drop_kem();
+        let enc_old = encrypt_private_keys(&old, &wrap).unwrap();
+        let (fresh, updated) = unlock_identity_with_kem(
+            "alice",
+            &enc_old,
+            &wrap,
+            &alice.pub_ecdh,
+            &alice.pub_sign,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_ne!(fresh.kem().unwrap().public, public);
+        let updated = updated.unwrap();
+        let again =
+            unlock_identity("alice", &updated, &wrap, &alice.pub_ecdh, &alice.pub_sign).unwrap();
+        assert_eq!(again.kem().unwrap().public, fresh.kem().unwrap().public);
+        let (reused, _) = unlock_identity_with_kem(
+            "alice",
+            &enc_old,
+            &wrap,
+            &alice.pub_ecdh,
+            &alice.pub_sign,
+            Some(&public),
+            Some(&alice),
+        )
+        .unwrap();
+        assert_eq!(reused.kem().unwrap().public, public);
+        let (_, nothing) = unlock_identity_with_kem(
+            "alice",
+            &enc,
+            &wrap,
+            &alice.pub_ecdh,
+            &alice.pub_sign,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(nothing.is_none());
     }
 
     #[test]
