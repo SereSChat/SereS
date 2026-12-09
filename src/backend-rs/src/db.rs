@@ -40,6 +40,10 @@ const COLUMN_UPGRADES: &[(&str, &[(&str, &str)])] = &[
             ("password_setup_until", "TEXT"),
             // When the e-mail address was confirmed with a code (registration).
             ("email_verified_at", "TEXT"),
+            // Post-quantum (ML-KEM-768) public key and its signature by the
+            // account's signing key. The seed is inside enc_private.
+            ("pub_kem", "TEXT"),
+            ("kem_sig", "TEXT"),
         ],
     ),
     // Per device: when it was last used and which browser / system it is.
@@ -50,6 +54,8 @@ const COLUMN_UPGRADES: &[(&str, &[(&str, &str)])] = &[
             ("user_agent", "TEXT"),
             // 0 while a new device waits for the main device to allow it.
             ("approved", "INTEGER NOT NULL DEFAULT 1"),
+            // 1 once the device holds the account's ML-KEM key (see keys.rs).
+            ("kem_ready", "INTEGER NOT NULL DEFAULT 0"),
         ],
     ),
     // Invite link of a group (only the owner sees and changes it).
@@ -83,6 +89,8 @@ const COLUMN_UPGRADES: &[(&str, &[(&str, &str)])] = &[
     // Servers that ran #63 created group_bans without banned_at.
     ("group_bans", &[("banned_at", "TEXT")]),
     ("scheduled_messages", &[("member_keys", "TEXT")]),
+    // ML-KEM ciphertext of a key shared post-quantum.
+    ("message_key_shares", &[("kem", "TEXT")]),
 ];
 
 /// Statements of a MariaDB migration file (separated by "$$" lines).
@@ -168,10 +176,54 @@ pub async fn create_mariadb_triggers(db: &Db) -> Result<()> {
             .await
             .with_context(|| format!("create MariaDB trigger: {}", first_line(statement)))?;
     }
+    ensure_mariadb_unique_names(db).await;
     Ok(())
 }
 
+/// Unique indexes (case-insensitive) on usernames and e-mail addresses.
+/// The triggers alone can't stop two sign-ups at the same moment: each one
+/// checks before the other has committed, so both get in. A unique index is
+/// checked by the database itself. It needs a generated column with a
+/// case-insensitive collation, because the table compares case-sensitively.
+/// An old installation that already has duplicates keeps only the triggers
+/// (a warning is logged); nothing else changes for it.
+const UNIQUE_NAME_INDEXES: &[(&str, &str)] = &[
+    ("uq_users_username_ci", "username_ci"),
+    ("uq_users_email_ci", "email_ci"),
+];
+
+async fn ensure_mariadb_unique_names(db: &Db) {
+    let columns = crate::database::raw_sql(
+        "ALTER TABLE users
+           ADD COLUMN IF NOT EXISTS username_ci VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_nopad_ci AS (username) VIRTUAL,
+           ADD COLUMN IF NOT EXISTS email_ci VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_nopad_ci AS (email) VIRTUAL",
+    )
+    .execute(db)
+    .await;
+    if let Err(error) = columns {
+        tracing::warn!(%error, "could not add the columns for unique usernames/e-mails; the triggers still check them");
+        return;
+    }
+    for (index, column) in UNIQUE_NAME_INDEXES {
+        if let Err(error) = crate::database::raw_sql(&format!(
+            "CREATE UNIQUE INDEX IF NOT EXISTS {index} ON users({column})"
+        ))
+        .execute(db)
+        .await
+        {
+            tracing::warn!(%error, index, "unique index not created (existing duplicates?); the triggers still refuse new ones");
+        }
+    }
+}
+
 pub async fn drop_mariadb_triggers(db: &Db) -> Result<()> {
+    // Copying old data may bring duplicates the indexes would refuse; they
+    // come back with the triggers afterwards.
+    for (index, _) in UNIQUE_NAME_INDEXES {
+        crate::database::raw_sql(&format!("DROP INDEX IF EXISTS {index} ON users"))
+            .execute(db)
+            .await?;
+    }
     for statement in mariadb_statements(MARIADB_TRIGGERS) {
         if let Some(name) = statement
             .split_whitespace()
@@ -416,6 +468,7 @@ async fn migrate_message_key_shares(pool: &Db) -> Result<()> {
             iv TEXT NOT NULL,
             k TEXT NOT NULL,
             created_at TEXT NOT NULL,
+            kem TEXT,
             PRIMARY KEY (message_id, recipient_id, sharer_id)
         );
         INSERT OR IGNORE INTO message_key_shares_new (message_id, recipient_id, sharer_id, sharer_pub_ecdh, iv, k, created_at)

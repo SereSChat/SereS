@@ -127,6 +127,8 @@ pub struct Client {
     user_keys: HashMap<String, KnownKeys>,
     shown: HashMap<String, Shown>,
     pending_wrap: Option<Zeroizing<[u8; 32]>>,
+    /// Password proof of the pending login (to store the post-quantum key).
+    pending_auth: Option<Zeroizing<String>>,
     pending_name: String,
 }
 
@@ -156,6 +158,7 @@ impl Client {
             user_keys: HashMap::new(),
             shown: HashMap::new(),
             pending_wrap: None,
+            pending_auth: None,
             pending_name: String::new(),
         }
     }
@@ -175,6 +178,7 @@ impl Client {
         self.user_keys.clear();
         self.shown.clear();
         self.pending_wrap = None;
+        self.pending_auth = None;
     }
 
     fn save_session(&self) {
@@ -187,12 +191,56 @@ impl Client {
         }
     }
 
-    fn become_ready(&mut self, me: Me, identity: Identity) {
+    fn become_ready(&mut self, mut me: Me, identity: Identity) {
+        // Tell the server this device holds the account's ML-KEM key, so
+        // others wrap post-quantum once all devices of the account can read it.
+        if let Some(kem) = identity.kem() {
+            if !me.kem_ready && me.pub_kem.as_deref() == Some(kem.public.as_str()) {
+                let body = json!({ "pub_kem": kem.public, "kem_sig": kem.sig });
+                if self.api.post("/api/keys/kem", &body).is_ok() {
+                    me.kem_ready = true;
+                }
+            }
+        }
         self.trust = self.storage.load_trust(&me.id);
         self.me = Some(me);
         self.identity = Some(identity);
         self.pin_own_keys();
         self.save_session();
+    }
+
+    /// Publishes the ML-KEM key after a password login (a new key or a new
+    /// enc_private needs the password proof). False when it was not stored.
+    fn publish_kem(
+        &mut self,
+        identity: &Identity,
+        me: &mut Me,
+        enc_private: Option<&str>,
+        auth_hash: Option<&str>,
+    ) -> bool {
+        let Some(kem) = identity.kem() else {
+            return false;
+        };
+        let changed = me.pub_kem.as_deref() != Some(kem.public.as_str());
+        let mut body = json!({ "pub_kem": kem.public, "kem_sig": kem.sig });
+        if changed || enc_private.is_some() {
+            let Some(auth) = auth_hash else {
+                return false;
+            };
+            body["auth_hash"] = json!(auth);
+        }
+        if let Some(enc) = enc_private {
+            body["enc_private"] = json!(enc);
+        }
+        if self.api.post("/api/keys/kem", &body).is_err() {
+            return false;
+        }
+        me.pub_kem = Some(kem.public.clone());
+        me.kem_ready = true;
+        if let Some(enc) = enc_private {
+            me.enc_private = enc.to_string();
+        }
+        true
     }
 
     /// At start: is there a stored login and do its keys still belong to the account?
@@ -258,6 +306,7 @@ impl Client {
         };
         self.pending_name = nameomail.to_string();
         self.pending_wrap = Some(keys.wrap_key);
+        self.pending_auth = Some(Zeroizing::new(keys.auth_hash.clone()));
         if let Some(two) = data.get("two_factor").filter(|v| v.is_object()) {
             return Ok(LoginStep::TwoFactor {
                 token: two["token"].as_str().unwrap_or_default().to_string(),
@@ -348,6 +397,7 @@ impl Client {
             })?;
         self.pending_name = username.to_string();
         self.pending_wrap = Some(keys.wrap_key);
+        self.pending_auth = Some(Zeroizing::new(keys.auth_hash.clone()));
         self.unlock_with_pending(&data)?;
         Ok(if data["recovery_codes_saved"].as_bool() == Some(true) {
             codes
@@ -374,8 +424,32 @@ impl Client {
             .pending_wrap
             .take()
             .ok_or_else(|| t("login.unlockFailed"))?;
-        match crypto::unlock_identity(&me.id, &me.enc_private, &*wrap, &me.pub_ecdh, &me.pub_sign) {
-            Ok(identity) => {
+        let auth = self.pending_auth.take();
+        // The ML-KEM key this device had, in case an older app stored the
+        // keys without it (password change).
+        let previous = self
+            .storage
+            .load_session()
+            .and_then(|s| Identity::from_stored(&s.identity).ok());
+        match crypto::unlock_identity_with_kem(
+            &me.id,
+            &me.enc_private,
+            &*wrap,
+            &me.pub_ecdh,
+            &me.pub_sign,
+            me.pub_kem.as_deref(),
+            previous.as_ref(),
+        ) {
+            Ok((mut identity, updated)) => {
+                if !self.publish_kem(
+                    &identity,
+                    &mut me,
+                    updated.as_deref(),
+                    auth.as_deref().map(|a| a.as_str()),
+                ) {
+                    // Not stored on the server: this device stays classic.
+                    identity.drop_kem();
+                }
                 self.become_ready(me, identity);
                 Ok(())
             }
@@ -438,6 +512,7 @@ impl Client {
 
     pub fn cancel_login(&mut self) {
         self.pending_wrap = None;
+        self.pending_auth = None;
         let _ = self.api.try_post("/api/logout", &json!({}));
         self.api.clear_cookies();
     }
@@ -760,6 +835,7 @@ impl Client {
                         id: user.id.clone(),
                         pub_ecdh: old.pub_ecdh.clone(),
                         pub_sign: old.pub_sign.clone(),
+                        ..Default::default()
                     }));
                 }
                 _ => untrusted = true,
@@ -795,6 +871,7 @@ impl Client {
             id: user.id.clone(),
             pub_ecdh: ecdh.clone(),
             pub_sign: sign.clone(),
+            ..Default::default()
         }))
     }
 
@@ -1200,6 +1277,8 @@ impl Client {
                         id: m.id.clone(),
                         pub_ecdh: m.pub_ecdh.clone()?,
                         pub_sign: m.pub_sign.clone()?,
+                        pub_kem: m.pub_kem.clone(),
+                        kem_sig: m.kem_sig.clone(),
                     })
                 })
                 .collect();

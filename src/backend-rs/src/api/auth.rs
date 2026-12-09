@@ -54,7 +54,7 @@ pub(crate) async fn current_user(state: &AppState, headers: &HeaderMap) -> Optio
     let token = cookie_value(headers, SESSION_COOKIE)?;
     let token_hash = hash_token(&token);
     let row = crate::database::query(
-        "SELECT u.*, s.last_seen AS session_seen FROM user_sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>? AND s.approved=1 AND u.banned_at IS NULL",
+        "SELECT u.*, s.last_seen AS session_seen, s.kem_ready AS session_kem_ready FROM user_sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>? AND s.approved=1 AND u.banned_at IS NULL",
     )
     .bind(&token_hash)
     .bind(now_iso())
@@ -337,7 +337,14 @@ fn public_user(row: &SqliteRow) -> Value {
 
 fn own_user(row: &SqliteRow) -> Value {
     let mut user = public_user(row).as_object().cloned().unwrap_or_default();
-    for column in ["email", "pub_ecdh", "pub_sign", "enc_private"] {
+    for column in [
+        "email",
+        "pub_ecdh",
+        "pub_sign",
+        "enc_private",
+        "pub_kem",
+        "kem_sig",
+    ] {
         user.insert(
             column.into(),
             row.try_get::<Option<String>, _>(column)
@@ -354,6 +361,10 @@ fn own_user(row: &SqliteRow) -> Value {
             .flatten()
             .map(Value::String)
             .unwrap_or(Value::Null),
+    );
+    user.insert(
+        "kem_ready".into(),
+        Value::Bool(row.try_get::<i64, _>("session_kem_ready").unwrap_or(0) != 0),
     );
     user.insert(
         "show_last_seen".into(),
@@ -785,7 +796,7 @@ async fn login(
     }
     if let Some((hashed, ecdh, sign, enc)) = pending_upgrade {
         match crate::database::query(
-            "UPDATE users SET passwd=?,auth_version=1,pub_ecdh=?,pub_sign=?,enc_private=? WHERE id=? AND auth_version=0",
+            "UPDATE users SET passwd=?,auth_version=1,pub_ecdh=?,pub_sign=?,enc_private=?,pub_kem=NULL,kem_sig=NULL WHERE id=? AND auth_version=0",
         )
         .bind(hashed)
         .bind(ecdh)
@@ -923,7 +934,7 @@ async fn login_setup(
         Err(_) => return error("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR),
     };
     let updated = crate::database::query(
-        "UPDATE users SET passwd=?1,auth_version=1,kdf_salt=?2,kdf_iterations=?3,pub_ecdh=?4,pub_sign=?5,enc_private=?6,password_setup_until=NULL
+        "UPDATE users SET passwd=?1,auth_version=1,kdf_salt=?2,kdf_iterations=?3,pub_ecdh=?4,pub_sign=?5,enc_private=?6,pub_kem=NULL,kem_sig=NULL,password_setup_until=NULL
          WHERE id=?7 AND password_setup_until IS NOT NULL AND password_setup_until>?8 AND banned_at IS NULL",
     )
     .bind(hashed)

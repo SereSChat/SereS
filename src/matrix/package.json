@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@matrix-org/matrix-sdk-crypto-wasm": "18.9.2",
+    "@noble/post-quantum": "0.7.1",
     "matrix-js-sdk": "45.2.0"
   },
   "devDependencies": {
