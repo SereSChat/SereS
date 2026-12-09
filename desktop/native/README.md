@@ -1,0 +1,84 @@
+# SereS für Windows – native App
+
+Die Windows-App ohne Web-Ansicht: komplett in Rust geschrieben (Oberfläche
+mit [egui](https://github.com/emilk/egui)), die Verschlüsselung läuft in der
+App selbst. Sie spricht mit demselben Server wie die Website und die
+Handy-App und ist mit beiden voll kompatibel.
+
+Die bisherige App in `desktop/src-tauri` (lädt die Website in einem Fenster)
+bleibt vorerst bestehen. Diese App installiert sich daneben als
+**SereS Native**, bis sie die alte ablöst.
+
+## Was sie kann
+
+- Anmelden (Passwort, Authenticator-Code, Backup-Code), registrieren
+- Warten auf die Erlaubnis des Hauptgeräts oder per QR-Code / Code koppeln
+- Als Hauptgerät: neue Anmeldungen erlauben/ablehnen, Geräte koppeln, abmelden
+- Chats und Gruppen lesen und schreiben, antworten, bearbeiten, löschen,
+  reagieren, Dateien senden (auch per Drag & Drop) und speichern, Bilder ansehen
+- Sicherheitscodes vergleichen, als verifiziert markieren, Schlüsselwechsel
+  erkennen und bestätigen (Trust on first use wie im Web)
+- Lesebestätigungen, „schreibt…“, ungelesene Nachrichten
+- Windows-Benachrichtigungen (Klick öffnet den Chat), Tray-Symbol, läuft beim
+  Schließen im Hintergrund weiter, Autostart mit Windows
+- Deutsch, Englisch, Französisch (die Texte kommen aus
+  `src/public/language/*.js`, also dieselben wie auf der Website)
+- Pflicht-Update über `desktop/version.json` (Teil `native`, siehe unten)
+
+Noch nicht (dafür Browser oder Handy-App): Anrufe, Umfragen anlegen,
+Standort, Sprachnachrichten, Matrix, Einstellungen wie Passwort/2FA ändern.
+
+## Sicherheit
+
+- Gleiche Kryptografie wie `src/frontend/crypto.ts` (P-256, AES-256-GCM,
+  PBKDF2/HKDF). `tests/web_compat.rs` öffnet Daten, die der Web-Client
+  geschrieben hat (dieselbe Datei testet auch die iOS-App).
+- Die entsperrten Schlüssel und die Anmeldung liegen in
+  `%LOCALAPPDATA%\seres-chat\SereS Native\data\session.bin`, mit Windows
+  DPAPI verschlüsselt (nur dieser Windows-Benutzer kann sie öffnen). Die
+  gemerkten Kontakt-Schlüssel ebenso (`trust-*.bin`).
+- Abmelden löscht beides.
+
+## Bauen und testen
+
+```sh
+cd desktop/native
+cargo test                 # Krypto-Kompatibilität, Einheitentests
+cargo run                  # startet die App (auch unter Linux/macOS zum Entwickeln)
+cargo build --release      # target/release/seres-native.exe
+```
+
+Ende-zu-Ende-Test gegen einen echten Server (zwei Konten schreiben sich,
+Datei, zweites Gerät erlauben, drittes Gerät koppeln, Neustart):
+
+```sh
+# im Repo-Hauptordner
+cargo build --release --manifest-path src/backend-rs/Cargo.toml
+SERES_DATA_DIR=$(mktemp -d) SERES_PUBLIC_DIR=src/public PORT=5055 \
+  SERES_DISABLE_RATE_LIMIT=1 src/backend-rs/target/release/seres-backend &
+SERES_TEST_SERVER=<Adresse dieses Servers> cargo test --release \
+  --manifest-path desktop/native/Cargo.toml --test live_server
+```
+
+Die CI (`.github/workflows/desktop-native.yml`) macht das alles, baut auf
+Windows die `.exe` und den Installer (NSIS, `installer/seres.nsi`) und lädt
+beides als Artefakt **SereS-Native-Windows** hoch.
+
+## Pflicht-Update
+
+Die App liest `/desktop/version.json` vom Server, aber nur den Teil
+`native` – die Versionsnummer der alten App sperrt sie nie:
+
+```json
+{
+  "version": "1.6.1",
+  "windows": { "url": "…", "sha256": "…" },
+  "native": {
+    "version": "2.0.0",
+    "windows": { "url": "https://github.com/…/SereS-Native-Setup-2.0.0.exe", "sha256": "…" }
+  }
+}
+```
+
+Weicht `native.version` von der App ab, ist sie gesperrt, bis der Installer
+geladen, seine SHA-256 geprüft und er (still) gestartet wurde.

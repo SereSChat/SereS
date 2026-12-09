@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="de">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="robots" content="noindex, nofollow" />
+    <meta name="theme-color" content="#121718" />
+    <title>SereS Admin</title>
+    <link rel="icon" type="image/png" href="favicon.png" />
+    <link rel="stylesheet" href="admin.css" />
+    <script src="admin.js" defer></script>
+  </head>
+  <body>
+    <main id="login-view" class="login" hidden>
+      <div class="login-card">
+        <img src="favicon.png" alt="" width="64" height="64" class="login-logo" />
+        <h1>SereS Admin</h1>
+        <p class="muted">Nur für Administratoren mit Organisationskonto.</p>
+        <p id="login-error" class="alert" hidden></p>
+        <a id="login-button" class="btn primary big" href="/api/admin/auth/login"><span class="icon">login</span> Mit Microsoft anmelden</a>
+        <p class="tiny muted"><span class="icon">lock</span> Geschützt durch Microsoft Entra ID</p>
+      </div>
+    </main>
+
+    <div id="app-view" class="shell" hidden>
+      <aside class="sidebar">
+        <div class="brand"><img src="favicon.png" alt="" width="34" height="34" /><div><strong>SereS</strong><span>Admin</span></div></div>
+        <nav id="nav">
+          <button type="button" data-tab="overview" class="active"><span class="icon">space_dashboard</span><span>Übersicht</span></button>
+          <button type="button" data-tab="users"><span class="icon">group</span><span>Nutzer</span></button>
+          <button type="button" data-tab="reports"><span class="icon">flag</span><span>Meldungen</span><span class="nav-count" id="nav-reports" hidden></span></button>
+          <button type="button" data-tab="groups"><span class="icon">forum</span><span>Gruppen</span></button>
+          <button type="button" data-tab="system"><span class="icon">dns</span><span>System</span></button>
+          <button type="button" data-tab="admins"><span class="icon">shield_person</span><span>Admins</span></button>
+          <button type="button" data-tab="audit"><span class="icon">receipt_long</span><span>Protokoll</span></button>
+        </nav>
+        <div class="me">
+          <div class="avatar small" id="me-avatar"></div>
+          <div class="me-text"><strong id="admin-name"></strong><span id="admin-upn" class="muted"></span></div>
+          <button type="button" id="logout-button" class="icon-btn" title="Abmelden" aria-label="Abmelden"><span class="icon">logout</span></button>
+        </div>
+      </aside>
+
+      <div class="main">
+        <header class="topbar">
+          <h1 id="page-title">Übersicht</h1>
+          <span class="spacer"></span>
+          <span id="session-timer" class="chip" title="Admin-Sitzung"><span class="icon">timer</span><span id="session-left"></span></span>
+          <button type="button" id="refresh" class="icon-btn" title="Neu laden" aria-label="Neu laden"><span class="icon">refresh</span></button>
+          <button type="button" id="logout-mobile" class="icon-btn mobile-only" title="Abmelden" aria-label="Abmelden"><span class="icon">logout</span></button>
+        </header>
+
+        <section id="tab-overview" class="page">
+          <div id="stats" class="stats"></div>
+          <div class="grid-2">
+            <div class="card"><div class="card-head"><h2>Registrierungen</h2><span class="muted tiny">letzte 14 Tage</span></div><div id="chart-signups" class="chart"></div></div>
+            <div class="card"><div class="card-head"><h2>Nachrichten</h2><span class="muted tiny">letzte 14 Tage</span></div><div id="chart-messages" class="chart"></div></div>
+            <div class="card"><div class="card-head"><h2>Neueste Nutzer</h2></div><div id="newest-users" class="list"></div></div>
+            <div class="card"><div class="card-head"><h2>Aktivste Gruppen</h2><span class="muted tiny">14 Tage</span></div><div id="top-groups" class="list"></div></div>
+          </div>
+        </section>
+
+        <section id="tab-users" class="page" hidden>
+          <div class="toolbar">
+            <label class="search"><span class="icon">search</span><input id="user-search" type="search" placeholder="Name, E-Mail oder ID" autocomplete="off" /></label>
+            <select id="user-sort" aria-label="Sortierung">
+              <option value="">Neueste zuerst</option>
+              <option value="oldest">Älteste zuerst</option>
+              <option value="last_seen">Zuletzt online</option>
+              <option value="username">Name A–Z</option>
+            </select>
+            <button type="button" id="create-user" class="btn primary"><span class="icon">person_add</span> Nutzer anlegen</button>
+          </div>
+          <div class="chips" id="user-filters">
+            <button type="button" data-filter="" class="chip-btn active">Alle</button>
+            <button type="button" data-filter="online" class="chip-btn">Online</button>
+            <button type="button" data-filter="new" class="chip-btn">Neu (7 Tage)</button>
+            <button type="button" data-filter="twofa" class="chip-btn">Mit 2FA</button>
+            <button type="button" data-filter="nofa" class="chip-btn">Ohne 2FA</button>
+            <button type="button" data-filter="reported" class="chip-btn">Gemeldet</button>
+            <button type="button" data-filter="banned" class="chip-btn">Gesperrt</button>
+          </div>
+          <div class="split">
+            <div class="card flush"><div id="user-list" class="rows"></div><div class="pager" id="user-pager"></div></div>
+            <div class="detail" id="user-detail"><div class="empty"><span class="icon">person_search</span><p>Nutzer auswählen</p></div></div>
+          </div>
+        </section>
+
+        <section id="tab-reports" class="page" hidden>
+          <div class="toolbar">
+            <label class="search"><span class="icon">search</span><input id="report-search" type="search" placeholder="Nutzer, Grund, Text oder Notiz" autocomplete="off" /></label>
+          </div>
+          <div class="chips" id="report-filters">
+            <button type="button" data-filter="open" class="chip-btn active">Offen</button>
+            <button type="button" data-filter="done" class="chip-btn">Erledigt</button>
+            <button type="button" data-filter="all" class="chip-btn">Alle</button>
+          </div>
+          <div class="split">
+            <div class="card flush"><div id="report-list" class="rows"></div><div class="pager" id="report-pager"></div></div>
+            <div class="detail" id="report-detail"><div class="empty"><span class="icon">flag</span><p>Meldung auswählen</p></div></div>
+          </div>
+        </section>
+
+        <section id="tab-groups" class="page" hidden>
+          <div class="toolbar">
+            <label class="search"><span class="icon">search</span><input id="group-search" type="search" placeholder="Gruppenname oder Besitzer" autocomplete="off" /></label>
+          </div>
+          <div class="split">
+            <div class="card flush"><div id="group-list" class="rows"></div><div class="pager" id="group-pager"></div></div>
+            <div class="detail" id="group-detail"><div class="empty"><span class="icon">forum</span><p>Gruppe auswählen</p></div></div>
+          </div>
+        </section>
+
+        <section id="tab-system" class="page" hidden>
+          <div id="system" class="grid-2"></div>
+        </section>
+
+        <section id="tab-admins" class="page" hidden>
+          <div class="card">
+            <div class="card-head"><h2>Aktive Admin-Sitzungen</h2><button type="button" id="revoke-admins" class="btn danger"><span class="icon">block</span> Alle beenden</button></div>
+            <div id="admin-sessions" class="list"></div>
+          </div>
+          <div class="card">
+            <h2>Sicherheit</h2>
+            <ul class="facts-list">
+              <li><span class="icon ok">verified_user</span> Anmeldung nur mit Microsoft-Konto deiner Organisation, keine Gäste.</li>
+              <li><span class="icon ok">timer</span> Sitzungen enden nach 2 Stunden, nach 30 Minuten ohne Aktivität schon früher.</li>
+              <li><span class="icon ok">password</span> Löschen und 2FA-Zurücksetzen nur innerhalb von 15 Minuten nach der Anmeldung.</li>
+              <li><span class="icon ok">lock</span> Nachrichten sind Ende-zu-Ende-verschlüsselt und hier nicht lesbar. Nur bei Meldungen siehst du den Text, den der Melder freiwillig mitgeschickt hat.</li>
+            </ul>
+          </div>
+        </section>
+
+        <section id="tab-audit" class="page" hidden>
+          <div class="toolbar">
+            <label class="search"><span class="icon">search</span><input id="audit-search" type="search" placeholder="Admin, Ziel, Details oder IP" autocomplete="off" /></label>
+            <select id="audit-action" aria-label="Aktion"></select>
+          </div>
+          <div class="card flush"><div id="audit-list" class="rows"></div><div class="pager" id="audit-pager"></div></div>
+        </section>
+      </div>
+
+      <nav class="bottom-nav" id="bottom-nav"></nav>
+      <div class="more-menu" id="more-menu" hidden></div>
+    </div>
+
+    <dialog id="dialog">
+      <form method="dialog" id="dialog-form">
+        <h3 id="dialog-title"></h3>
+        <p id="dialog-text"></p>
+        <input id="dialog-input" autocomplete="off" />
+        <div class="dialog-buttons">
+          <button type="button" id="dialog-cancel" class="btn">Abbrechen</button>
+          <button type="submit" id="dialog-ok" class="btn danger">OK</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="create-dialog" aria-labelledby="create-title"><div id="create-body"></div></dialog>
+
+    <div id="tooltip" class="tooltip" hidden></div>
+    <div id="toast" class="toast" hidden></div>
+  </body>
+</html>

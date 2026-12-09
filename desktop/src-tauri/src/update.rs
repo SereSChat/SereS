@@ -97,6 +97,18 @@ pub struct Updates {
     pub required: Mutex<Option<Release>>,
     downloaded: AtomicU64,
     total: AtomicU64,
+    /// Language of the SereS account ("en", "de", "fr"), for the update page.
+    pub lang: Mutex<String>,
+}
+
+/// Only languages the update page knows; everything else becomes English.
+pub fn clean_lang(lang: &str) -> String {
+    let lang = lang.trim().to_ascii_lowercase();
+    let short = lang.split(['-', '_']).next().unwrap_or("");
+    match short {
+        "de" | "fr" => short.to_string(),
+        _ => "en".to_string(),
+    }
 }
 
 impl Updates {
@@ -128,7 +140,10 @@ pub async fn check(server: &str, current: &str) -> Result<Option<Release>, Strin
     }
     let response = response.error_for_status().map_err(|e| e.to_string())?;
     let body = response.bytes().await.map_err(|e| e.to_string())?;
-    let release: Release = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&body);
+    // Editors on Windows sometimes save a byte order mark in front.
+    let release: Release = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("invalid version.json: {e}"))?;
     Ok(needs_update(current, &release, cfg!(feature = "store")).then_some(release))
 }
 
@@ -175,6 +190,7 @@ pub struct UpdateInfo {
     /// Store build: the update comes from the Microsoft Store.
     store: bool,
     release: Option<Release>,
+    lang: String,
 }
 
 #[tauri::command]
@@ -183,6 +199,11 @@ pub fn update_info(app: AppHandle, updates: State<'_, Updates>) -> UpdateInfo {
         current: app.package_info().version.to_string(),
         store: cfg!(feature = "store"),
         release: updates.required.lock().ok().and_then(|r| r.clone()),
+        lang: updates
+            .lang
+            .lock()
+            .map(|l| clean_lang(&l))
+            .unwrap_or_else(|_| "en".into()),
     }
 }
 
@@ -204,6 +225,15 @@ pub fn update_progress(updates: State<'_, Updates>) -> Progress {
 /// the installer replaces it and starts the new version.
 #[tauri::command]
 pub async fn install_update(app: AppHandle) -> Result<(), String> {
+    let result = install(&app).await;
+    if let Err(error) = &result {
+        crate::log_update(&app, &format!("install failed: {error}"));
+    }
+    result
+}
+
+async fn install(app: &AppHandle) -> Result<(), String> {
+    let app = app.clone();
     let release = app
         .state::<Updates>()
         .required
@@ -341,6 +371,14 @@ mod tests {
             url: Some("https://evil.example/x".into()),
         });
         assert!(r.store_link().is_err());
+    }
+
+    #[test]
+    fn languages() {
+        assert_eq!(clean_lang("de"), "de");
+        assert_eq!(clean_lang("fr-FR"), "fr");
+        assert_eq!(clean_lang(""), "en");
+        assert_eq!(clean_lang("es"), "en");
     }
 
     #[test]

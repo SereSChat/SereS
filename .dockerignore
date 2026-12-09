@@ -18,3 +18,7 @@ src/frontend/
 node_modules
 tests/
 deploy/
+
+# Admin panel: only the built page goes into the image, never its settings.
+admin.env
+src/admin-ui/*.ts

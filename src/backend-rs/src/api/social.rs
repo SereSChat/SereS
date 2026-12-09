@@ -1,4 +1,5 @@
 use super::{ApiError, ApiResult, error, json_ok};
+use crate::database::Db as SqlitePool;
 use crate::{api::auth::require_user, state::AppState};
 use axum::{
     Json, Router,
@@ -8,7 +9,6 @@ use axum::{
 };
 use rand::{Rng, distributions::Alphanumeric};
 use serde_json::{Value, json};
-use sqlx::{Row, SqlitePool};
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -40,7 +40,7 @@ async fn pending_friends_legacy(
         Ok(v) => v,
         Err(e) => return axum::response::IntoResponse::into_response(e),
     };
-    match sqlx::query("SELECT u.username FROM friend_requests r JOIN users u ON u.id=r.from_id WHERE r.to_id=?").bind(me).fetch_all(&state.db).await{Ok(rows)=>json_ok(json!({"pending_friends":rows.iter().filter_map(|r|r.try_get::<String,_>("username").ok()).collect::<Vec<_>>()})).into_response(),Err(_)=>db_error()}
+    match crate::database::query("SELECT u.username FROM friend_requests r JOIN users u ON u.id=r.from_id WHERE r.to_id=?").bind(me).fetch_all(&state.db).await{Ok(rows)=>json_ok(json!({"pending_friends":rows.iter().filter_map(|r|r.try_get::<String,_>("username").ok()).collect::<Vec<_>>()})).into_response(),Err(_)=>db_error()}
 }
 
 async fn list_friends(
@@ -51,13 +51,13 @@ async fn list_friends(
         Ok(v) => v,
         Err(e) => return axum::response::IntoResponse::into_response(e),
     };
-    let friends = sqlx::query("SELECT u.id,u.username,u.display_name,u.status_text FROM friendships f JOIN users u ON u.id=CASE WHEN f.user_a=? THEN f.user_b ELSE f.user_a END WHERE f.user_a=? OR f.user_b=? ORDER BY COALESCE(u.display_name,u.username) COLLATE NOCASE")
+    let friends = crate::database::query("SELECT u.id,u.username,u.display_name,u.status_text FROM friendships f JOIN users u ON u.id=CASE WHEN f.user_a=? THEN f.user_b ELSE f.user_a END WHERE f.user_a=? OR f.user_b=? ORDER BY COALESCE(u.display_name,u.username) COLLATE NOCASE")
         .bind(&me).bind(&me).bind(&me).fetch_all(&state.db).await;
-    let incoming = sqlx::query("SELECT u.id,u.username,u.display_name FROM friend_requests r JOIN users u ON u.id=r.from_id WHERE r.to_id=? ORDER BY r.created_at")
+    let incoming = crate::database::query("SELECT u.id,u.username,u.display_name FROM friend_requests r JOIN users u ON u.id=r.from_id WHERE r.to_id=? ORDER BY r.created_at")
         .bind(&me).fetch_all(&state.db).await;
-    let outgoing = sqlx::query("SELECT u.id,u.username,u.display_name FROM friend_requests r JOIN users u ON u.id=r.to_id WHERE r.from_id=? ORDER BY r.created_at")
+    let outgoing = crate::database::query("SELECT u.id,u.username,u.display_name FROM friend_requests r JOIN users u ON u.id=r.to_id WHERE r.from_id=? ORDER BY r.created_at")
         .bind(&me).fetch_all(&state.db).await;
-    let blocked = sqlx::query("SELECT u.id,u.username,u.display_name FROM blocks b JOIN users u ON u.id=b.blocked_id WHERE b.blocker_id=? ORDER BY u.username COLLATE NOCASE")
+    let blocked = crate::database::query("SELECT u.id,u.username,u.display_name FROM blocks b JOIN users u ON u.id=b.blocked_id WHERE b.blocker_id=? ORDER BY u.username COLLATE NOCASE")
         .bind(&me).fetch_all(&state.db).await;
     match (friends, incoming, outgoing, blocked) {
         (Ok(f), Ok(i), Ok(o), Ok(b)) => json_ok(
@@ -68,10 +68,8 @@ async fn list_friends(
     }
 }
 
-async fn begin_immediate(
-    pool: &SqlitePool,
-) -> Result<sqlx::Transaction<'_, sqlx::Sqlite>, sqlx::Error> {
-    pool.begin_with("BEGIN IMMEDIATE").await
+async fn begin_immediate(pool: &SqlitePool) -> Result<crate::database::Tx, sqlx::Error> {
+    pool.begin_write().await
 }
 
 async fn request_friend(
@@ -116,15 +114,16 @@ async fn send_friend_request(state: &AppState, me: &str, other: &str) -> axum::r
         Ok(false) => {}
         _ => return error("Friend request could not be sent", StatusCode::BAD_REQUEST),
     }
-    let incoming = sqlx::query("SELECT 1 FROM friend_requests WHERE from_id=? AND to_id=?")
-        .bind(other)
-        .bind(me)
-        .fetch_optional(&mut *tx)
-        .await;
+    let incoming =
+        crate::database::query("SELECT 1 FROM friend_requests WHERE from_id=? AND to_id=?")
+            .bind(other)
+            .bind(me)
+            .fetch_optional(&mut *tx)
+            .await;
     match incoming {
         Ok(Some(_)) => {
             let (a, b) = pair(me, other);
-            if sqlx::query(
+            if crate::database::query(
                 "INSERT OR IGNORE INTO friendships(user_a,user_b,created_at) VALUES(?,?,?)",
             )
             .bind(a)
@@ -133,7 +132,7 @@ async fn send_friend_request(state: &AppState, me: &str, other: &str) -> axum::r
             .execute(&mut *tx)
             .await
             .is_err()
-                || sqlx::query(
+                || crate::database::query(
                     "DELETE FROM friend_requests WHERE (from_id=? AND to_id=?) OR (from_id=? AND to_id=?)",
                 )
                 .bind(me)
@@ -153,17 +152,18 @@ async fn send_friend_request(state: &AppState, me: &str, other: &str) -> axum::r
         Ok(None) => {}
         Err(_) => return db_error(),
     }
-    let outgoing = sqlx::query("SELECT 1 FROM friend_requests WHERE from_id=? AND to_id=?")
-        .bind(me)
-        .bind(other)
-        .fetch_optional(&mut *tx)
-        .await;
+    let outgoing =
+        crate::database::query("SELECT 1 FROM friend_requests WHERE from_id=? AND to_id=?")
+            .bind(me)
+            .bind(other)
+            .fetch_optional(&mut *tx)
+            .await;
     match outgoing {
         Ok(Some(_)) => return error("Already pending request", StatusCode::BAD_REQUEST),
         Ok(None) => {}
         Err(_) => return db_error(),
     }
-    if sqlx::query("INSERT INTO friend_requests(from_id,to_id,created_at) VALUES(?,?,?)")
+    if crate::database::query("INSERT INTO friend_requests(from_id,to_id,created_at) VALUES(?,?,?)")
         .bind(me)
         .bind(other)
         .bind(now())
@@ -196,11 +196,12 @@ async fn invite_response(
         Err(e) => return axum::response::IntoResponse::into_response(e),
     };
     if !renew
-        && let Ok(Some(token)) =
-            sqlx::query_scalar::<_, String>("SELECT token FROM friend_invites WHERE user_id=?")
-                .bind(&me)
-                .fetch_optional(&state.db)
-                .await
+        && let Ok(Some(token)) = crate::database::query_scalar::<String>(
+            "SELECT token FROM friend_invites WHERE user_id=?",
+        )
+        .bind(&me)
+        .fetch_optional(&state.db)
+        .await
     {
         return json_ok(json!({"token":token})).into_response();
     }
@@ -209,7 +210,7 @@ async fn invite_response(
         .take(22)
         .map(char::from)
         .collect();
-    match sqlx::query("INSERT INTO friend_invites(token,user_id,created_at) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET token=excluded.token,created_at=excluded.created_at").bind(&token).bind(me).bind(now()).execute(&state.db).await{
+    match crate::database::query("INSERT INTO friend_invites(token,user_id,created_at) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET token=excluded.token,created_at=excluded.created_at").bind(&token).bind(me).bind(now()).execute(&state.db).await{
         Ok(_)=>json_ok(json!({"token":token})).into_response(),Err(_)=>db_error()
     }
 }
@@ -264,7 +265,7 @@ async fn accept_invite(
     send_friend_request(&state, &me, &owner.0).await
 }
 async fn invite_owner(state: &AppState, token: &str) -> ApiResult<(String, Value)> {
-    let row=sqlx::query("SELECT u.id,u.username,u.display_name FROM friend_invites i JOIN users u ON u.id=i.user_id WHERE i.token=?").bind(token.chars().take(64).collect::<String>()).fetch_optional(&state.db).await.map_err(|_|ApiError::new("Database unavailable",StatusCode::INTERNAL_SERVER_ERROR))?.ok_or_else(||ApiError::new("This invite link is invalid or expired",StatusCode::NOT_FOUND))?;
+    let row=crate::database::query("SELECT u.id,u.username,u.display_name FROM friend_invites i JOIN users u ON u.id=i.user_id WHERE i.token=?").bind(token.chars().take(64).collect::<String>()).fetch_optional(&state.db).await.map_err(|_|ApiError::new("Database unavailable",StatusCode::INTERNAL_SERVER_ERROR))?.ok_or_else(||ApiError::new("This invite link is invalid or expired",StatusCode::NOT_FOUND))?;
     let id: String = row.try_get("id").unwrap_or_default();
     Ok((id, public_user(&row)))
 }
@@ -293,7 +294,7 @@ async fn accept_friend(
         }
         Err(_) => return db_error(),
     }
-    let deleted = sqlx::query("DELETE FROM friend_requests WHERE from_id=? AND to_id=?")
+    let deleted = crate::database::query("DELETE FROM friend_requests WHERE from_id=? AND to_id=?")
         .bind(&other)
         .bind(&me)
         .execute(&mut *tx)
@@ -304,19 +305,21 @@ async fn accept_friend(
         Err(_) => return db_error(),
     }
     let (x, y) = pair(&me, &other);
-    if sqlx::query("DELETE FROM friend_requests WHERE from_id=? AND to_id=?")
+    if crate::database::query("DELETE FROM friend_requests WHERE from_id=? AND to_id=?")
         .bind(&me)
         .bind(&other)
         .execute(&mut *tx)
         .await
         .is_err()
-        || sqlx::query("INSERT OR IGNORE INTO friendships(user_a,user_b,created_at) VALUES(?,?,?)")
-            .bind(x)
-            .bind(y)
-            .bind(now())
-            .execute(&mut *tx)
-            .await
-            .is_err()
+        || crate::database::query(
+            "INSERT OR IGNORE INTO friendships(user_a,user_b,created_at) VALUES(?,?,?)",
+        )
+        .bind(x)
+        .bind(y)
+        .bind(now())
+        .execute(&mut *tx)
+        .await
+        .is_err()
         || tx.commit().await.is_err()
     {
         return db_error();
@@ -336,7 +339,7 @@ async fn decline_friend(
         Ok(v) => v,
         Err(e) => return axum::response::IntoResponse::into_response(e),
     };
-    match sqlx::query("DELETE FROM friend_requests WHERE from_id=? AND to_id=?")
+    match crate::database::query("DELETE FROM friend_requests WHERE from_id=? AND to_id=?")
         .bind(&other)
         .bind(&me)
         .execute(&state.db)
@@ -362,7 +365,7 @@ async fn cancel_friend_request(
         Ok(v) => v,
         Err(e) => return axum::response::IntoResponse::into_response(e),
     };
-    match sqlx::query("DELETE FROM friend_requests WHERE from_id=? AND to_id=?")
+    match crate::database::query("DELETE FROM friend_requests WHERE from_id=? AND to_id=?")
         .bind(&me)
         .bind(other)
         .execute(&state.db)
@@ -386,7 +389,7 @@ async fn remove_friend(
         Err(e) => return axum::response::IntoResponse::into_response(e),
     };
     let (a, b) = pair(&me, &other);
-    match sqlx::query("DELETE FROM friendships WHERE user_a=? AND user_b=?")
+    match crate::database::query("DELETE FROM friendships WHERE user_a=? AND user_b=?")
         .bind(a)
         .bind(b)
         .execute(&state.db)
@@ -413,11 +416,11 @@ async fn block_user(
         return error("Cannot block yourself", StatusCode::BAD_REQUEST);
     }
     let was_friend = are_friends(&state.db, &me, &other).await.unwrap_or(false) as i64;
-    let mut tx = match state.db.begin_with("BEGIN IMMEDIATE").await {
+    let mut tx = match state.db.begin_write().await {
         Ok(v) => v,
         Err(_) => return db_error(),
     };
-    if sqlx::query(
+    if crate::database::query(
         "INSERT OR IGNORE INTO blocks(blocker_id,blocked_id,created_at,was_friend) VALUES(?,?,?,?)",
     )
     .bind(&me)
@@ -431,13 +434,13 @@ async fn block_user(
         return db_error();
     }
     let (a, b) = pair(&me, &other);
-    if sqlx::query("DELETE FROM friendships WHERE user_a=? AND user_b=?")
+    if crate::database::query("DELETE FROM friendships WHERE user_a=? AND user_b=?")
         .bind(a)
         .bind(b)
         .execute(&mut *tx)
         .await
         .is_err()
-        || sqlx::query(
+        || crate::database::query(
             "DELETE FROM friend_requests WHERE (from_id=? AND to_id=?) OR (from_id=? AND to_id=?)",
         )
         .bind(&me)
@@ -470,7 +473,7 @@ async fn unblock_user(
         Ok(v) => v,
         Err(_) => return db_error(),
     };
-    if sqlx::query("DELETE FROM blocks WHERE blocker_id=? AND blocked_id=?")
+    if crate::database::query("DELETE FROM blocks WHERE blocker_id=? AND blocked_id=?")
         .bind(&me)
         .bind(&other)
         .execute(&mut *tx)
@@ -501,7 +504,7 @@ async fn mute_user(
     } else {
         "DELETE FROM muted_users WHERE user_id=? AND muted_id=?"
     };
-    let mut q = sqlx::query(query).bind(&me).bind(&other);
+    let mut q = crate::database::query(query).bind(&me).bind(&other);
     if muted {
         q = q.bind(now())
     }
@@ -525,7 +528,7 @@ async fn user_profile(
             StatusCode::TOO_MANY_REQUESTS,
         );
     }
-    let other = sqlx::query("SELECT * FROM users WHERE username=? COLLATE NOCASE")
+    let other = crate::database::query("SELECT * FROM users WHERE username=? COLLATE NOCASE")
         .bind(username.trim())
         .fetch_optional(&state.db)
         .await;
@@ -536,7 +539,7 @@ async fn user_profile(
     };
     let oid: String = other.try_get("id").unwrap_or_default();
     let is_me = oid == me;
-    let req=sqlx::query("SELECT from_id FROM friend_requests WHERE (from_id=? AND to_id=?) OR (from_id=? AND to_id=?)").bind(&me).bind(&oid).bind(&oid).bind(&me).fetch_optional(&state.db).await;
+    let req=crate::database::query("SELECT from_id FROM friend_requests WHERE (from_id=? AND to_id=?) OR (from_id=? AND to_id=?)").bind(&me).bind(&oid).bind(&oid).bind(&me).fetch_optional(&state.db).await;
     let request = match req {
         Ok(Some(r)) => Some(
             if r.try_get::<String, _>("from_id").ok().as_deref() == Some(me.as_str()) {
@@ -578,7 +581,7 @@ async fn user_profile(
             )
             .await);
     let presence = if !is_me && can_see {
-        let visibility=sqlx::query("SELECT v.show_last_seen viewer_show,o.show_last_seen other_show,o.last_seen FROM users v JOIN users o ON o.id=? WHERE v.id=?").bind(&oid).bind(&me).fetch_optional(&state.db).await;
+        let visibility=crate::database::query("SELECT v.show_last_seen viewer_show,o.show_last_seen other_show,o.last_seen FROM users v JOIN users o ON o.id=? WHERE v.id=?").bind(&oid).bind(&me).fetch_optional(&state.db).await;
         match visibility {
             Ok(Some(r)) => {
                 let show = r.try_get::<i64, _>("viewer_show").unwrap_or(1) != 0
@@ -619,7 +622,7 @@ async fn lookup_target_user(state: &AppState, body: &Value) -> ApiResult<Option<
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| ApiError::new("Missing or invalid 'username'", StatusCode::BAD_REQUEST))?;
-    sqlx::query_scalar("SELECT id FROM users WHERE username=? COLLATE NOCASE")
+    crate::database::query_scalar("SELECT id FROM users WHERE username=? COLLATE NOCASE")
         .bind(name.trim())
         .fetch_optional(&state.db)
         .await
@@ -630,10 +633,10 @@ async fn target_user(state: &AppState, body: &Value) -> ApiResult<String> {
         .await?
         .ok_or_else(|| ApiError::new("User not found", StatusCode::NOT_FOUND))
 }
-fn users(rows: Vec<sqlx::sqlite::SqliteRow>) -> Vec<Value> {
+fn users(rows: Vec<crate::database::Row>) -> Vec<Value> {
     rows.iter().map(public_user).collect()
 }
-fn public_user(row: &sqlx::sqlite::SqliteRow) -> Value {
+fn public_user(row: &crate::database::Row) -> Value {
     let mut user = json!({"id":row.try_get::<String,_>("id").unwrap_or_default(),"username":row.try_get::<String,_>("username").unwrap_or_default(),"display_name":display_name(row)});
     // Friends see each other's status (the query selects it only for them).
     if let Ok(Some(status)) = row.try_get::<Option<String>, _>("status_text") {
@@ -641,7 +644,7 @@ fn public_user(row: &sqlx::sqlite::SqliteRow) -> Value {
     }
     user
 }
-fn display_name(row: &sqlx::sqlite::SqliteRow) -> String {
+fn display_name(row: &crate::database::Row) -> String {
     row.try_get::<Option<String>, _>("display_name")
         .ok()
         .flatten()
@@ -664,7 +667,7 @@ fn online(last: &str) -> bool {
     .is_some_and(|d| (chrono::Utc::now() - d.with_timezone(&chrono::Utc)).num_seconds() < 45)
 }
 async fn exists(pool: &SqlitePool, sql: &str, a: &str, b: &str) -> bool {
-    sqlx::query(sql)
+    crate::database::query(sql)
         .bind(a)
         .bind(b)
         .fetch_optional(pool)
@@ -675,11 +678,11 @@ async fn exists(pool: &SqlitePool, sql: &str, a: &str, b: &str) -> bool {
 }
 async fn are_friends_conn<'e, E>(exec: E, a: &str, b: &str) -> Result<bool, sqlx::Error>
 where
-    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    E: Into<crate::database::Ex<'e>>,
 {
     let (x, y) = pair(a, b);
     Ok(
-        sqlx::query("SELECT 1 FROM friendships WHERE user_a=? AND user_b=?")
+        crate::database::query("SELECT 1 FROM friendships WHERE user_a=? AND user_b=?")
             .bind(x)
             .bind(y)
             .fetch_optional(exec)
@@ -692,9 +695,9 @@ async fn are_friends(pool: &SqlitePool, a: &str, b: &str) -> Result<bool, sqlx::
 }
 async fn is_blocked_conn<'e, E>(exec: E, a: &str, b: &str) -> Result<bool, sqlx::Error>
 where
-    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    E: Into<crate::database::Ex<'e>>,
 {
-    Ok(sqlx::query(
+    Ok(crate::database::query(
         "SELECT 1 FROM blocks WHERE (blocker_id=? AND blocked_id=?) OR (blocker_id=? AND blocked_id=?)",
     )
     .bind(a)
@@ -738,7 +741,7 @@ mod tests {
     async fn auth_headers(pool: &SqlitePool, user_id: &str) -> HeaderMap {
         let token = format!("tok-{user_id}");
         let hash = crate::api::auth::hash_token(&token);
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,?,'2999-01-01T00:00:00Z','now',1)",
         )
         .bind(hash)
@@ -759,7 +762,7 @@ mod tests {
         let (_fix, state) = Fixture::new().await;
         let seen = now();
         for id in ["alice", "bob"] {
-            sqlx::query(
+            crate::database::query(
                 "INSERT INTO users(id,username,status_text,last_seen,show_last_seen) VALUES(?,?,'hello',?,1)",
             )
             .bind(id)
@@ -769,18 +772,20 @@ mod tests {
             .await
             .unwrap();
         }
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO chats(id,type,created_at,last_activity) VALUES('g1','group','now','now')",
         )
         .execute(&state.db)
         .await
         .unwrap();
         for id in ["alice", "bob"] {
-            sqlx::query("INSERT INTO chat_members(chat_id,user_id,joined_at) VALUES('g1',?,'now')")
-                .bind(id)
-                .execute(&state.db)
-                .await
-                .unwrap();
+            crate::database::query(
+                "INSERT INTO chat_members(chat_id,user_id,joined_at) VALUES('g1',?,'now')",
+            )
+            .bind(id)
+            .execute(&state.db)
+            .await
+            .unwrap();
         }
         let alice_headers = auth_headers(&state.db, "alice").await;
         let bob_headers = auth_headers(&state.db, "bob").await;
@@ -798,7 +803,7 @@ mod tests {
         assert!(body["presence"].is_object());
 
         // Bob blocks Alice -> Alice sees neither status nor presence
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO blocks(blocker_id,blocked_id,created_at) VALUES('bob','alice','now')",
         )
         .execute(&state.db)
@@ -840,14 +845,14 @@ mod tests {
     async fn request_friend_rate_limits_before_lookup_and_hides_blocked_vs_missing() {
         let (_fix, state) = Fixture::new().await;
         for id in ["alice", "bob"] {
-            sqlx::query("INSERT INTO users(id,username) VALUES(?,?)")
+            crate::database::query("INSERT INTO users(id,username) VALUES(?,?)")
                 .bind(id)
                 .bind(id)
                 .execute(&state.db)
                 .await
                 .unwrap();
         }
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO blocks(blocker_id,blocked_id,created_at) VALUES('bob','alice','now')",
         )
         .execute(&state.db)
@@ -911,14 +916,14 @@ mod tests {
     async fn invite_endpoints_are_rate_limited() {
         let (_fix, state) = Fixture::new().await;
         for id in ["alice", "bob"] {
-            sqlx::query("INSERT INTO users(id,username) VALUES(?,?)")
+            crate::database::query("INSERT INTO users(id,username) VALUES(?,?)")
                 .bind(id)
                 .bind(id)
                 .execute(&state.db)
                 .await
                 .unwrap();
         }
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO friend_invites(token,user_id,created_at) VALUES('tok-bob','bob','now')",
         )
         .execute(&state.db)
@@ -961,7 +966,7 @@ mod tests {
     async fn accept_friend_rejects_blocked_and_unblock_does_not_refriend() {
         let (_fix, state) = Fixture::new().await;
         for id in ["alice", "bob"] {
-            sqlx::query("INSERT INTO users(id,username) VALUES(?,?)")
+            crate::database::query("INSERT INTO users(id,username) VALUES(?,?)")
                 .bind(id)
                 .bind(id)
                 .execute(&state.db)
@@ -972,13 +977,13 @@ mod tests {
         let bob_headers = auth_headers(&state.db, "bob").await;
 
         // Pending friend request + block -> accept_friend must reject and not insert friendship.
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO friend_requests(from_id,to_id,created_at) VALUES('alice','bob','now')",
         )
         .execute(&state.db)
         .await
         .unwrap();
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO blocks(blocker_id,blocked_id,created_at) VALUES('alice','bob','now')",
         )
         .execute(&state.db)
@@ -994,15 +999,15 @@ mod tests {
         assert!(!are_friends(&state.db, "alice", "bob").await.unwrap());
 
         // Clear block/requests, make them friends, block, then unblock -> must NOT re-friend.
-        sqlx::query("DELETE FROM blocks")
+        crate::database::query("DELETE FROM blocks")
             .execute(&state.db)
             .await
             .unwrap();
-        sqlx::query("DELETE FROM friend_requests")
+        crate::database::query("DELETE FROM friend_requests")
             .execute(&state.db)
             .await
             .unwrap();
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO friendships(user_a,user_b,created_at) VALUES('alice','bob','now')",
         )
         .execute(&state.db)
@@ -1035,7 +1040,7 @@ mod tests {
         let (_fix, state) = Fixture::new().await;
         let seen = now();
         for id in ["alice", "bob"] {
-            sqlx::query(
+            crate::database::query(
                 "INSERT INTO users(id,username,status_text,last_seen,show_last_seen) VALUES(?,?,'secret-status',?,1)",
             )
             .bind(id)
@@ -1045,13 +1050,13 @@ mod tests {
             .await
             .unwrap();
         }
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO chats(id,type,dm_key,created_at,last_activity) VALUES('dm1','dm','alice:bob','now','now')",
         )
         .execute(&state.db)
         .await
         .unwrap();
-        sqlx::query(
+        crate::database::query(
             "INSERT INTO chat_members(chat_id,user_id,role,joined_at,hidden) VALUES('dm1','alice','member','now',1),('dm1','bob','member','now',0)",
         )
         .execute(&state.db)

@@ -12,6 +12,8 @@ RUN cargo build --release --locked && mkdir /data
 FROM gcr.io/distroless/cc-debian12
 COPY --from=build /build/target/release/seres-backend /usr/local/bin/seres-backend
 COPY src/public/ /app/public/
+# Admin page, served only by the separate admin container (SERES_MODE=admin).
+COPY src/admin-ui/ /app/admin-ui/
 COPY --from=build --chown=1000:1000 /data /data
 
 # Doesn't run as root. UID 1000 so files in ./data belong to the usual first
@@ -20,6 +22,7 @@ USER 1000:1000
 # HOST, PORT and SERES_EXTRA_HOST (e.g. ::1) can be changed in .env.
 ENV SERES_DATA_DIR=/data \
     SERES_PUBLIC_DIR=/app/public \
+    SERES_ADMIN_UI_DIR=/app/admin-ui \
     HOST=127.0.0.1 \
     PORT=2222
 

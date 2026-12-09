@@ -1,0 +1,73 @@
+[package]
+name = "seres-native"
+version = "2.0.0"
+description = "SereS for Windows, a native app (no web view)"
+authors = ["SereS"]
+license = "MIT"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+
+[[bin]]
+name = "seres-native"
+path = "src/main.rs"
+
+[dependencies]
+# User interface
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "persistence", "system_fonts", "wayland", "x11"] }
+egui = { version = "0.38", features = ["monochrome_emoji_fonts"] }
+# Colour emoji (Segoe UI Emoji on Windows).
+epaint = { version = "0.38", features = ["color_fonts"] }
+egui_extras = { version = "0.38", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+qrcode = { version = "0.14", default-features = false }
+rfd = "0.15"
+
+# End-to-end encryption, the same algorithms as the web client (WebCrypto)
+p256 = { version = "0.13", features = ["ecdh", "ecdsa", "pkcs8"] }
+aes-gcm = "0.10"
+hkdf = "0.12"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha2 = "0.10"
+rand_core = { version = "0.6", features = ["getrandom"] }
+zeroize = "1"
+base64 = "0.22"
+
+# Server
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+directories = "6"
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = { version = "0.21", default-features = false }
+raw-window-handle = "0.6"
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Security_Cryptography",
+  "Win32_System_Memory",
+  "Win32_System_Registry",
+  "Win32_System_Threading",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+  "Globalization",
+  "Foundation_Collections",
+  "Data_Xml_Dom",
+  "UI_Notifications",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true

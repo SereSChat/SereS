@@ -15,6 +15,7 @@
   },
   "files": [
     "src/frontend/i18n.ts",
+    "src/frontend/tooltip.ts",
     "src/frontend/consent.ts",
     "src/frontend/qr.ts",
     "src/frontend/format.ts",

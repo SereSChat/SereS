@@ -126,6 +126,39 @@ including profile pictures and attachments, is kept in `./data`, the settings an
 - The container uses the host's network (`network_mode: host`, Linux), so a mail server and the
   TURN server on the same machine are reached at `localhost` as before.
 
+## 🛠️ Admin panel (own container, Microsoft sign-in)
+
+The admin panel runs as its own container (`seres-admin`) on its own address, e.g.
+`https://admin.example.com`. The chat server never serves it. Sign-in works only with a Microsoft
+account of your organization (Microsoft Entra ID, single tenant), and only for the accounts you
+give the app role `SeresAdmin` in Microsoft (Enterprise applications → Users and groups,
+with "Assignment required" on). An extra list of object IDs is optional.
+
+```bash
+./deploy/setup-admin.sh
+```
+
+The script explains the app registration in Entra, asks for tenant ID, client ID, client secret
+and the app role, writes `admin.env` (never committed) and starts the container on
+`localhost:2323`. Publish that port under the admin domain (Cloudflare tunnel or reverse proxy).
+
+What it can do: overview numbers and charts, search users, create users with a temporary password,
+sign a user out (everywhere or one device), suspend and unsuspend, send a password reset link by
+e-mail, change e-mail or display name, export a user's data, reset 2FA, reset profile picture / name
+/ status, delete accounts, view and delete groups, view and handle reports, clean up expired
+entries, end admin sessions, and an audit log of every admin action. Messages stay end-to-end
+encrypted and can't be read there.
+
+New users: the panel shows the temporary password once (valid 1–30 days, default 7). At the first
+sign-in on the website the person must choose their own password; only then are their encryption
+keys created, in their browser. Until then they get no session at all.
+
+Security: ID token signature, issuer, audience, tenant, nonce and expiry are checked; guest
+accounts are refused; Microsoft always asks for the password again. Admin sessions last at most
+2 hours (30 minutes idle), changes need a CSRF token and the panel's own origin, and deleting or
+resetting 2FA needs a sign-in from the last 15 minutes. Optional: `ADMIN_ALLOWED_IPS`. Recommended
+in Entra: "Assignment required" for the app and a Conditional Access policy that requires MFA.
+
 ## 📞 Voice calls (browser)
 
 - The 📞 button in a chat calls everyone in it; the others get a ringing card with *Answer* and
@@ -210,7 +243,7 @@ not possible while 2FA is on (the mailbox alone must not be enough); use a backu
 Passkeys need HTTPS (or `localhost`) and are bound to the domain. Set `PUBLIC_URL` (or
 `WEBAUTHN_RP_ID`) in `.env` when SereS runs behind a reverse proxy.
 
-## ✉️ E-mail setup (for password reset links)
+## ✉️ E-mail setup (password reset links and sign-up codes)
 
 SereS sends mails through any SMTP server, configured in `src/backend/.env`:
 
@@ -223,7 +256,12 @@ SMTP_PASSWORD=               # optional
 MAIL_FROM="SereS <no-reply@example.com>"
 PUBLIC_URL=https://chat.example.com   # used for the links in the mails
 # MAIL_DEBUG=1               # development: print mails to the console instead
+# SERES_EMAIL_VERIFICATION=off  # don't ask new accounts for the e-mail code
 ```
+
+With e-mail set up, new accounts confirm their address: SereS mails a
+10-character code (letters and numbers, valid for 15 minutes, 5 tries) that
+has to be typed in before the account is created.
 
 To run your own send-only mail server on Ubuntu (Postfix + DKIM, no open ports):
 

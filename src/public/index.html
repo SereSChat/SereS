@@ -12,8 +12,8 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-title" content="SereS" />
-    <link rel="stylesheet" href="style.css?v=20261205.2" />
-    <link rel="stylesheet" href="mobile.css?v=20261205.2" />
+    <link rel="stylesheet" href="style.css?v=2026120902" />
+    <link rel="stylesheet" href="mobile.css?v=2026120902" />
   </head>
   <body>
     <!-- Shown from the first paint until the chats are decrypted (index.ts: splashStep). -->
@@ -45,12 +45,12 @@
       </div>
     </div>
     <nav class="app-rail" aria-label="Main navigation">
-      <button class="rail-nav active" type="button" data-rail-view="chats" aria-label="Chats"><span class="material-symbols-rounded">chat_bubble</span><span class="rail-label" data-i18n="app.tabChats">Chats</span><span class="rail-badge" id="rail-chats-badge"></span></button>
-      <button class="rail-nav" type="button" data-rail-view="friends" aria-label="Friends"><span class="material-symbols-rounded">group</span><span class="rail-label" data-i18n="app.tabFriends">Friends</span></button>
-      <button class="rail-nav" type="button" data-rail-view="requests" aria-label="Requests"><span class="material-symbols-rounded">person_add</span><span class="rail-label" data-i18n="app.tabRequests">Requests</span><span class="rail-badge" id="rail-requests-badge"></span></button>
+      <button class="rail-nav active" type="button" data-rail-view="chats" aria-label="Chats" data-i18n-aria-label="app.tabChats"><span class="material-symbols-rounded">chat_bubble</span><span class="rail-label" data-i18n="app.tabChats">Chats</span><span class="rail-badge" id="rail-chats-badge"></span></button>
+      <button class="rail-nav" type="button" data-rail-view="friends" aria-label="Friends" data-i18n-aria-label="app.tabFriends"><span class="material-symbols-rounded">group</span><span class="rail-label" data-i18n="app.tabFriends">Friends</span></button>
+      <button class="rail-nav" type="button" data-rail-view="requests" aria-label="Requests" data-i18n-aria-label="app.tabRequests"><span class="material-symbols-rounded">person_add</span><span class="rail-label" data-i18n="app.tabRequests">Requests</span><span class="rail-badge" id="rail-requests-badge"></span></button>
       <button class="rail-nav" type="button" data-rail-view="matrix" aria-label="Matrix" title="Matrix"><span class="material-symbols-rounded" aria-hidden="true">hub</span><span class="rail-label">Matrix</span></button>
       <span class="rail-spacer"></span>
-      <button class="rail-nav" id="rail-settings" type="button" aria-label="Settings"><span class="material-symbols-rounded">settings</span><span class="rail-label" data-i18n="settings.title">Settings</span></button>
+      <button class="rail-nav" id="rail-settings" type="button" aria-label="Settings" data-i18n-aria-label="settings.title"><span class="material-symbols-rounded">settings</span><span class="rail-label" data-i18n="settings.title">Settings</span></button>
     </nav>
     <div class="sidebar">
       <div class="mobile-welcome">
@@ -77,7 +77,7 @@
         </div>
         <div class="section-title chat-section-header friends-section-header" id="friends-header">
           <span data-i18n="app.tabFriends">Friends</span>
-          <button class="add-dm-button" type="button" id="btn-add-friend" title="Add friend" aria-label="Add friend"><span class="material-symbols-rounded">person_add</span></button>
+          <button class="add-dm-button" type="button" id="btn-add-friend" title="Add friend" aria-label="Add friend" data-i18n-title="app.addFriend" data-i18n-aria-label="app.addFriend"><span class="material-symbols-rounded">person_add</span></button>
         </div>
         <div class="section-title chat-section-header" id="requests-header">
           <span data-i18n="app.tabRequests">Requests</span>
@@ -536,7 +536,7 @@
     <div class="modal-overlay modal-hidden sub-modal" id="delete-account-modal">
       <form class="modal-box" id="delete-account-form" autocomplete="on">
         <h3 data-i18n="account.deleteTitle">Delete your account?</h3>
-        <p class="settings-hint" data-i18n="account.deleteWarning">This deletes your account, your direct chats, your messages and files in groups, your friends list, devices and push registrations. It can't be undone.</p>
+        <p class="settings-hint" data-i18n="account.deleteWarning">This deletes your account, your friends list, devices and push registrations, and removes you from all chats. It can't be undone.</p>
         <input type="text" id="delete-account-username" class="visually-hidden" autocomplete="username" tabindex="-1" aria-hidden="true" readonly />
         <input type="text" id="delete-account-confirm" placeholder="Your username" data-i18n-placeholder="account.deleteConfirm" autocomplete="off" data-autofocus />
         <input type="password" id="delete-account-password" placeholder="Current password" data-i18n-placeholder="settings.oldPassword" autocomplete="current-password" />
@@ -665,20 +665,21 @@
       </div>
     </div>
 
-    <script src="language/en.js?v=20261205.2"></script>
-    <script src="language/de.js?v=20261205.2"></script>
-    <script src="language/fr.js?v=20261205.2"></script>
-    <script src="i18n.js?v=20261205.2"></script>
-    <script src="consent.js?v=20261205.2"></script>
-    <script src="qr.js?v=20261205.2"></script>
-    <script src="emoji.js?v=20261205.2"></script>
-    <script src="format.js?v=20261205.2"></script>
-    <script src="crypto.js?v=20261205.2"></script>
-    <script src="codes.js?v=20261205.2"></script>
-    <script src="passkeys.js?v=20261205.2"></script>
-    <script src="devices.js?v=20261205.2"></script>
-    <script src="calls.js?v=20261205.2"></script>
-    <script type="module" src="matrix.js?v=20261205.2"></script>
-    <script src="index.js?v=20261205.2"></script>
+    <script src="language/en.js?v=2026120902"></script>
+    <script src="language/de.js?v=2026120902"></script>
+    <script src="language/fr.js?v=2026120902"></script>
+    <script src="i18n.js?v=2026120902"></script>
+    <script src="tooltip.js?v=2026120902"></script>
+    <script src="consent.js?v=2026120902"></script>
+    <script src="qr.js?v=2026120902"></script>
+    <script src="emoji.js?v=2026120902"></script>
+    <script src="format.js?v=2026120902"></script>
+    <script src="crypto.js?v=2026120902"></script>
+    <script src="codes.js?v=2026120902"></script>
+    <script src="passkeys.js?v=2026120902"></script>
+    <script src="devices.js?v=2026120902"></script>
+    <script src="calls.js?v=2026120902"></script>
+    <script type="module" src="matrix.js?v=2026120902"></script>
+    <script src="index.js?v=2026120902"></script>
   </body>
 </html>
