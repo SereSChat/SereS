@@ -18,6 +18,7 @@
     "src/frontend/tooltip.ts",
     "src/frontend/consent.ts",
     "src/frontend/qr.ts",
+    "src/frontend/qrscan.ts",
     "src/frontend/format.ts",
     "src/frontend/emoji.ts",
     "src/frontend/codes.ts",
