@@ -232,6 +232,25 @@ impl Api {
         Ok((status.as_u16(), data))
     }
 
+    pub fn delete(&self, path: &str) -> ApiResult<Value> {
+        let (status, data) = self.send(self.client.delete(self.url(path)))?;
+        Self::check(status, data)
+    }
+
+    /// Uploads one file as a form field (profile picture).
+    pub fn upload_form(
+        &self,
+        path: &str,
+        field: &str,
+        file_name: &str,
+        data: Vec<u8>,
+    ) -> ApiResult<Value> {
+        let part = reqwest::blocking::multipart::Part::bytes(data).file_name(file_name.to_string());
+        let form = reqwest::blocking::multipart::Form::new().part(field.to_string(), part);
+        let (status, value) = self.send(self.client.post(self.url(path)).multipart(form))?;
+        Self::check(status, value)
+    }
+
     pub fn try_get(&self, path: &str) -> ApiResult<(u16, Value)> {
         let (status, data) = self.send(self.client.get(self.url(path)))?;
         Ok((status.as_u16(), data))

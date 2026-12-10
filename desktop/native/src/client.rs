@@ -17,6 +17,10 @@ use crate::{
     storage::{PinHistoryEntry, PinKeyRecord, Storage, StoredSession, Trust},
 };
 
+#[path = "client_extra.rs"]
+mod extra;
+pub use extra::{Scheduled, Social, TwofaStatus};
+
 pub const MESSAGE_LIMIT: usize = 4000;
 pub const MAX_FILE_SIZE: usize = 16 * 1024 * 1024;
 

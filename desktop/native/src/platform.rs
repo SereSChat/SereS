@@ -317,6 +317,37 @@ pub use other::{
     single_instance,
 };
 
+/// The device's position (latitude, longitude, accuracy in metres) from the
+/// Windows location service.
+#[cfg(windows)]
+pub fn current_location() -> Result<(f64, f64, f64), String> {
+    use windows::Devices::Geolocation::{GeolocationAccessStatus, Geolocator};
+    let failed = |_| crate::i18n::t("location.failed");
+    let access = Geolocator::RequestAccessAsync()
+        .and_then(|op| op.join())
+        .map_err(failed)?;
+    if access != GeolocationAccessStatus::Allowed {
+        return Err(crate::i18n::t("native.locationDenied"));
+    }
+    let locator = Geolocator::new().map_err(failed)?;
+    let position = locator
+        .GetGeopositionAsync()
+        .and_then(|op| op.join())
+        .map_err(failed)?;
+    let coordinate = position.Coordinate().map_err(failed)?;
+    let point = coordinate
+        .Point()
+        .and_then(|p| p.Position())
+        .map_err(failed)?;
+    let accuracy = coordinate.Accuracy().unwrap_or(0.0);
+    Ok((point.Latitude, point.Longitude, accuracy))
+}
+
+#[cfg(not(windows))]
+pub fn current_location() -> Result<(f64, f64, f64), String> {
+    Err(crate::i18n::t("location.unsupported"))
+}
+
 /// The number of unread chats, shown in the tray tooltip.
 pub fn set_badge(count: i64) {
     if let Ok(mut b) = badge().lock() {

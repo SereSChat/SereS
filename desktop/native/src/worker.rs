@@ -12,7 +12,7 @@ use crate::{
     api::Api,
     client::{
         content_preview, ApprovalState, Client, LinkRequest, LinkStart, LinkState, LoginStep,
-        Shown, ShownKind,
+        Scheduled, Shown, ShownKind, Social, TwofaStatus,
     },
     i18n::{t, tf},
     models::{ChatSummary, Content, DeviceInfo, FileRef, Me, Member, Message, Receipts, UserRef},
@@ -102,6 +102,104 @@ pub enum Cmd {
     Focus(bool),
     Settings(Settings),
     Update(Release),
+    LoadSocial,
+    Friend {
+        action: String,
+        username: String,
+    },
+    MuteUser {
+        username: String,
+        muted: bool,
+    },
+    CreateGroup {
+        name: String,
+        usernames: Vec<String>,
+    },
+    /// `/api/chats/{id}/{what}`: prefs, rename, members, leave, delete, pins, …
+    ChatPost {
+        chat_id: String,
+        what: String,
+        body: serde_json::Value,
+        done: Option<String>,
+    },
+    SendContent {
+        chat_id: String,
+        content: Content,
+    },
+    Forward {
+        content: Content,
+        chat_ids: Vec<String>,
+    },
+    Schedule {
+        chat_id: String,
+        content: Content,
+        send_at: String,
+    },
+    LoadScheduled(String),
+    CancelScheduled {
+        chat_id: String,
+        id: String,
+    },
+    LoadInvite {
+        renew: bool,
+    },
+    Profile {
+        what: String,
+        body: serde_json::Value,
+        done: String,
+    },
+    UploadAvatar(std::path::PathBuf),
+    LoadAvatar(String),
+    LoadSecurity,
+    TotpSetup {
+        password: String,
+    },
+    TotpEnable {
+        code: String,
+    },
+    TwofaRemove {
+        passkey: Option<String>,
+        password: String,
+        code: String,
+    },
+    GenerateCodes {
+        password: String,
+    },
+    ChangePassword {
+        old: String,
+        new: String,
+    },
+    DeleteAccount {
+        password: String,
+        code: String,
+    },
+    Report {
+        username: String,
+        reason: String,
+        details: String,
+        message: Option<(String, String, Option<String>)>,
+        block: bool,
+    },
+    ShareLocation {
+        chat_id: String,
+    },
+}
+
+/// Which form a result belongs to (its message is shown there).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Form {
+    AddFriend,
+    NewChat,
+    Profile,
+    Avatar,
+    Password,
+    DeleteAccount,
+    Twofa,
+    Codes,
+    Report,
+    Schedule,
+    Location,
+    ChatInfo,
 }
 
 #[derive(Clone)]
@@ -119,8 +217,12 @@ pub struct MsgRow {
     pub mine: bool,
     pub created_at: String,
     pub edited: bool,
+    pub sender_username: String,
     pub shown: Shown,
     pub reactions: Vec<(String, usize, bool)>,
+    /// Poll votes: latest choices per member.
+    pub votes: Vec<(String, Vec<i64>)>,
+    pub expires_at: Option<String>,
 }
 
 pub struct OpenedChat {
@@ -184,6 +286,28 @@ pub enum Event {
     UpdateRequired(Release),
     UpdateProgress(u8),
     UpdateFailed(String),
+    Social(Social),
+    Me(Me),
+    Invite(String),
+    Scheduled {
+        chat_id: String,
+        list: Vec<Scheduled>,
+    },
+    Avatar {
+        username: String,
+        bytes: Option<Vec<u8>>,
+    },
+    Twofa(TwofaStatus),
+    Codes(i64, i64),
+    TotpSetup {
+        uri: String,
+        secret: String,
+    },
+    FormResult {
+        form: Form,
+        result: Result<String, String>,
+    },
+    ChatGone(String),
 }
 
 struct Current {
@@ -573,6 +697,332 @@ impl Worker {
                 }
             }
             Cmd::Settings(settings) => self.settings = settings,
+            Cmd::LoadSocial => self.load_social(),
+            Cmd::Friend { action, username } => {
+                let result = self.client.friend_action(&action, &username);
+                match result {
+                    Ok(data) => {
+                        let message = match action.as_str() {
+                            "request" => data["message"]
+                                .as_str()
+                                .map(str::to_string)
+                                .unwrap_or_else(|| {
+                                    tf("friends.requestSent", &[("name", &username)])
+                                }),
+                            "accept" => tf("friends.nowFriends", &[("name", &username)]),
+                            "unblock" => tf("profile.unblocked", &[("name", &username)]),
+                            _ => String::new(),
+                        };
+                        if action == "request" {
+                            self.emit(Event::FormResult {
+                                form: Form::AddFriend,
+                                result: Ok(message),
+                            });
+                        } else if !message.is_empty() {
+                            self.emit(Event::Toast(message));
+                        }
+                    }
+                    Err(e) => {
+                        if action == "request" {
+                            self.emit(Event::FormResult {
+                                form: Form::AddFriend,
+                                result: Err(e.message),
+                            });
+                        } else {
+                            self.emit(Event::Toast(e.message));
+                        }
+                    }
+                }
+                self.load_social();
+                self.refresh_chats();
+                if let Some(id) = self.current.as_ref().map(|c| c.id.clone()) {
+                    self.send_details(&id);
+                }
+            }
+            Cmd::MuteUser { username, muted } => {
+                match self.client.mute_user(&username, muted) {
+                    Ok(_) => self.emit(Event::Toast(tf(
+                        if muted { "profile.muted" } else { "profile.unmuted" },
+                        &[("name", &username)],
+                    ))),
+                    Err(e) => self.emit(Event::Toast(e.message)),
+                }
+                self.refresh_chats();
+            }
+            Cmd::CreateGroup { name, usernames } => {
+                let result = if usernames.len() == 1 && name.trim().is_empty() {
+                    self.client.open_dm(&usernames[0])
+                } else {
+                    self.client.create_group(&name, &usernames)
+                };
+                match result {
+                    Ok(id) if !id.is_empty() => {
+                        self.emit(Event::FormResult {
+                            form: Form::NewChat,
+                            result: Ok(String::new()),
+                        });
+                        self.refresh_chats();
+                        self.emit(Event::OpenChat(id));
+                    }
+                    Ok(_) => {}
+                    Err(e) => self.emit(Event::FormResult {
+                        form: Form::NewChat,
+                        result: Err(e.message),
+                    }),
+                }
+            }
+            Cmd::ChatPost {
+                chat_id,
+                what,
+                body,
+                done,
+            } => {
+                match self.client.chat_post(&chat_id, &what, body) {
+                    Ok(_) => {
+                        if let Some(key) = done {
+                            self.emit(Event::Toast(t(&key)));
+                        }
+                        if what == "leave" || what == "delete" {
+                            if self.current.as_ref().is_some_and(|c| c.id == chat_id) {
+                                self.current = None;
+                            }
+                            self.emit(Event::ChatGone(chat_id.clone()));
+                        } else if self.current.as_ref().is_some_and(|c| c.id == chat_id) {
+                            self.send_details(&chat_id);
+                            self.sync_current();
+                        }
+                    }
+                    Err(e) => self.emit(Event::Toast(e.message)),
+                }
+                self.refresh_chats();
+            }
+            Cmd::SendContent { chat_id, content } => {
+                self.send(&chat_id, content, Vec::new(), None);
+            }
+            Cmd::Forward { content, chat_ids } => {
+                let mut sent = 0;
+                for chat_id in &chat_ids {
+                    let files: Vec<String> = content
+                        .file
+                        .as_ref()
+                        .map(|f| vec![f.id.clone()])
+                        .unwrap_or_default();
+                    match self.client.send(chat_id, &content, &files, None) {
+                        Ok(_) => sent += 1,
+                        Err(e) => self.emit(Event::Toast(e)),
+                    }
+                }
+                if sent > 0 {
+                    self.emit(Event::Toast(tf(
+                        "forward.done",
+                        &[("count", &sent.to_string())],
+                    )));
+                }
+                self.refresh_chats();
+                self.sync_current();
+            }
+            Cmd::Schedule {
+                chat_id,
+                content,
+                send_at,
+            } => {
+                let result = self.client.schedule(&chat_id, &content, &send_at);
+                let ok = result.is_ok();
+                self.emit(Event::FormResult {
+                    form: Form::Schedule,
+                    result: result.map(|_| String::new()),
+                });
+                if ok {
+                    self.load_scheduled(&chat_id);
+                }
+            }
+            Cmd::LoadScheduled(chat_id) => self.load_scheduled(&chat_id),
+            Cmd::CancelScheduled { chat_id, id } => {
+                if let Err(e) = self.client.cancel_scheduled(&chat_id, &id) {
+                    self.emit(Event::Toast(e.message));
+                }
+                self.load_scheduled(&chat_id);
+            }
+            Cmd::LoadInvite { renew } => match self.client.invite_token(renew) {
+                Ok(token) => {
+                    let url = format!("{}/?invite={}", self.client.api.base(), crate::api::enc(&token));
+                    self.emit(Event::Invite(url));
+                }
+                Err(e) => self.emit(Event::Toast(e.message)),
+            },
+            Cmd::Profile { what, body, done } => {
+                let result = self.client.set_profile(&what, body);
+                match result {
+                    Ok(_) => {
+                        if let Ok(me) = self.client.refresh_me() {
+                            self.emit(Event::Me(me));
+                        }
+                        self.emit(Event::FormResult {
+                            form: Form::Profile,
+                            result: Ok(t(&done)),
+                        });
+                    }
+                    Err(e) => self.emit(Event::FormResult {
+                        form: Form::Profile,
+                        result: Err(e.message),
+                    }),
+                }
+            }
+            Cmd::UploadAvatar(path) => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "avatar.png".into());
+                let result = match std::fs::read(&path) {
+                    Ok(data) if data.len() > 2 * 1024 * 1024 => Err(t("settings.fileTooLarge")),
+                    Ok(data) => self
+                        .client
+                        .upload_avatar(&name, data)
+                        .map(|_| t("settings.avatarUpdated"))
+                        .map_err(|e| e.message),
+                    Err(e) => Err(e.to_string()),
+                };
+                if result.is_ok() {
+                    if let Some(username) = self.client.me().map(|m| m.username.clone()) {
+                        let bytes = self.client.avatar(&username);
+                        self.emit(Event::Avatar { username, bytes });
+                    }
+                }
+                self.emit(Event::FormResult {
+                    form: Form::Avatar,
+                    result,
+                });
+            }
+            Cmd::LoadAvatar(username) => {
+                let bytes = self.client.avatar(&username);
+                self.emit(Event::Avatar { username, bytes });
+            }
+            Cmd::LoadSecurity => {
+                if let Ok(status) = self.client.twofa_status() {
+                    self.emit(Event::Twofa(status));
+                }
+                if let Ok((unused, total)) = self.client.codes_status() {
+                    self.emit(Event::Codes(unused, total));
+                }
+                self.check_devices();
+            }
+            Cmd::TotpSetup { password } => match self.client.totp_setup(&password) {
+                Ok((uri, secret)) => self.emit(Event::TotpSetup { uri, secret }),
+                Err(e) => self.emit(Event::FormResult {
+                    form: Form::Twofa,
+                    result: Err(e),
+                }),
+            },
+            Cmd::TotpEnable { code } => {
+                let result = self.client.totp_enable(&code);
+                self.emit(Event::FormResult {
+                    form: Form::Twofa,
+                    result: result.map(|_| t("twofa.totpEnabled")),
+                });
+                if let Ok(status) = self.client.twofa_status() {
+                    self.emit(Event::Twofa(status));
+                }
+            }
+            Cmd::TwofaRemove {
+                passkey,
+                password,
+                code,
+            } => {
+                let result = self.client.twofa_remove(passkey.as_deref(), &password, &code);
+                self.emit(Event::FormResult {
+                    form: Form::Twofa,
+                    result: result.map(|_| t("twofa.removed")),
+                });
+                if let Ok(status) = self.client.twofa_status() {
+                    self.emit(Event::Twofa(status));
+                }
+            }
+            Cmd::GenerateCodes { password } => {
+                match self.client.generate_codes(&password) {
+                    Ok(codes) => {
+                        self.emit(Event::FormResult {
+                            form: Form::Codes,
+                            result: Ok(String::new()),
+                        });
+                        self.emit(Event::BackupCodes(codes));
+                    }
+                    Err(e) => self.emit(Event::FormResult {
+                        form: Form::Codes,
+                        result: Err(e),
+                    }),
+                }
+                if let Ok((unused, total)) = self.client.codes_status() {
+                    self.emit(Event::Codes(unused, total));
+                }
+            }
+            Cmd::ChangePassword { old, new } => {
+                let result = self.client.change_password(&old, &new);
+                self.emit(Event::FormResult {
+                    form: Form::Password,
+                    result: result.map(|_| t("settings.passwordChanged")),
+                });
+            }
+            Cmd::DeleteAccount { password, code } => {
+                match self.client.delete_account(&password, &code) {
+                    Ok(()) => {
+                        self.reset();
+                        self.emit(Event::LoggedOut {
+                            reason: Some(t("account.deleted")),
+                        });
+                    }
+                    Err(e) => self.emit(Event::FormResult {
+                        form: Form::DeleteAccount,
+                        result: Err(e),
+                    }),
+                }
+            }
+            Cmd::Report {
+                username,
+                reason,
+                details,
+                message,
+                block,
+            } => {
+                let result = self
+                    .client
+                    .report(&username, &reason, &details, message)
+                    .map_err(|e| e.message);
+                let result = match result {
+                    Ok(_) if block => {
+                        let _ = self.client.friend_action("block", &username);
+                        self.load_social();
+                        self.refresh_chats();
+                        Ok(tf("report.sentBlocked", &[("name", &username)]))
+                    }
+                    Ok(_) => Ok(tf("report.sent", &[("name", &username)])),
+                    Err(e) => Err(e),
+                };
+                self.emit(Event::FormResult {
+                    form: Form::Report,
+                    result,
+                });
+            }
+            Cmd::ShareLocation { chat_id } => match platform::current_location() {
+                Ok((lat, lng, acc)) => {
+                    let content = Content {
+                        location: Some(serde_json::json!({
+                            "lat": (lat * 1e6).round() / 1e6,
+                            "lng": (lng * 1e6).round() / 1e6,
+                            "acc": acc.round(),
+                        })),
+                        ..Default::default()
+                    };
+                    self.emit(Event::FormResult {
+                        form: Form::Location,
+                        result: Ok(String::new()),
+                    });
+                    self.send(&chat_id, content, Vec::new(), None);
+                }
+                Err(e) => self.emit(Event::FormResult {
+                    form: Form::Location,
+                    result: Err(e),
+                }),
+            },
             Cmd::Update(release) => {
                 let events = self.events.clone();
                 let progress = move |p: u8| {
@@ -582,6 +1032,24 @@ impl Worker {
                     self.emit(Event::UpdateFailed(e));
                 }
             }
+        }
+    }
+
+    fn load_social(&mut self) {
+        match self.client.social() {
+            Ok(social) => self.emit(Event::Social(social)),
+            Err(e) => {
+                self.session_lost(e.status);
+            }
+        }
+    }
+
+    fn load_scheduled(&mut self, chat_id: &str) {
+        if let Ok(list) = self.client.scheduled(chat_id) {
+            self.emit(Event::Scheduled {
+                chat_id: chat_id.to_string(),
+                list,
+            });
         }
     }
 
@@ -868,6 +1336,8 @@ impl Worker {
         ordered.sort_by_key(|m| m.seq);
         // Latest reaction per member and target message.
         let mut reactions: HashMap<String, HashMap<String, (String, i64)>> = HashMap::new();
+        // Latest vote per member and poll.
+        let mut votes: HashMap<String, HashMap<String, (Vec<i64>, i64)>> = HashMap::new();
         let mut rows = Vec::new();
         let mut max_seq = 0;
         for message in ordered {
@@ -880,6 +1350,17 @@ impl Worker {
                         let emoji = content.emoji.clone().unwrap_or_default();
                         if entry.get(sender).is_none_or(|(_, seq)| *seq < message.seq) {
                             entry.insert(sender.clone(), (emoji, message.seq));
+                        }
+                    }
+                    continue;
+                }
+                if content.kind.as_deref() == Some("vote") {
+                    if let (Some(target), Some(sender), Some(choices)) =
+                        (&content.target, &message.sender_id, &content.choices)
+                    {
+                        let entry = votes.entry(target.clone()).or_default();
+                        if entry.get(sender).is_none_or(|(_, seq)| *seq < message.seq) {
+                            entry.insert(sender.clone(), (choices.clone(), message.seq));
                         }
                     }
                     continue;
@@ -910,11 +1391,20 @@ impl Worker {
                 mine,
                 created_at: message.created_at.clone(),
                 edited: message.edited_at.is_some(),
+                sender_username: message.sender.clone().unwrap_or_default(),
                 shown,
                 reactions: Vec::new(),
+                votes: Vec::new(),
+                expires_at: message.expires_at.clone(),
             });
         }
         for row in &mut rows {
+            if let Some(map) = votes.get(&row.id) {
+                row.votes = map
+                    .iter()
+                    .map(|(sender, (choices, _))| (sender.clone(), choices.clone()))
+                    .collect();
+            }
             if let Some(map) = reactions.get(&row.id) {
                 let mut counts: BTreeMap<String, (usize, bool)> = BTreeMap::new();
                 for (sender, (emoji, _)) in map {

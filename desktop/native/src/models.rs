@@ -49,6 +49,9 @@ pub struct Me {
     /// This device already said it holds that key.
     #[serde(default)]
     pub kem_ready: bool,
+    /// Others may see when this account was last online.
+    #[serde(default)]
+    pub show_last_seen: Option<bool>,
 }
 
 impl Me {
@@ -67,6 +70,8 @@ pub struct UserRef {
     pub id: String,
     pub username: String,
     pub display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_text: Option<String>,
 }
 
 impl UserRef {
@@ -182,6 +187,17 @@ pub struct ChatSummary {
     pub archived: Option<bool>,
     #[serde(deserialize_with = "lossy")]
     pub presence: Option<Presence>,
+    pub owner_id: Option<String>,
+    pub disappear_seconds: Option<i64>,
+    #[serde(deserialize_with = "lossy_vec")]
+    pub pins: Vec<Pin>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Pin {
+    pub message_id: String,
+    pub seq: i64,
 }
 
 impl ChatSummary {
