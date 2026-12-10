@@ -32,14 +32,21 @@ Fenster) ab, siehe „Umstieg von der alten App“ unten.
 - Standort senden (einmalig oder live), Karte von OpenStreetMap
 - Sprachnachrichten aufnehmen und abspielen (`src/audio.rs`)
 - Anrufe mit Ton, Kamera und Bildschirm, auch in Gruppen und mit der Website
-  und der Handy-App (`src/calls.rs`, WebRTC; Video nur H.264; keine
-  Echo-Unterdrückung, deshalb am besten mit Kopfhörern)
+  und der Handy-App (`src/calls.rs`, WebRTC; Video nur H.264). Das Mikrofon
+  wird wie im Browser bereinigt: Echo-Unterdrückung, Rauschfilter,
+  Lautstärke-Ausgleich (`src/echo.rs`)
 - Matrix: mit einem Matrix-Konto anmelden (Passwort oder im Browser), Räume,
   Einladungen, verschlüsselt schreiben, Dateien, Wiederherstellungsschlüssel
-  (`src/matrix.rs`, matrix-sdk)
+  (`src/matrix.rs`, matrix-sdk). Anrufe zu zweit mit Ton und Video
+  (`src/matrix_call.rs`); Element Call und Jitsi öffnen wie auf der Website
+  den Browser
+- Passwort vergessen: neues Passwort mit einem Backup-Code setzen (alle
+  Chats bleiben lesbar) oder den Link per E-Mail anfordern
+- Passkeys (Windows Hello, Sicherheitsschlüssel, Handy) anlegen und beim
+  Anmelden als zweiten Faktor nutzen (`src/passkey.rs`, über Windows)
 
-Noch nicht: Passkeys anlegen, Passwort zurücksetzen (geht auf der Website),
-Matrix-Anrufe und Matrix-Threads.
+Noch nicht: Matrix-Threads und Matrix-Geräteverifizierung per Emoji (dafür
+gibt es den Wiederherstellungsschlüssel).
 
 ## Sicherheit
 

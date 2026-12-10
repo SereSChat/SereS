@@ -22,6 +22,7 @@ use crate::{
 #[derive(Clone)]
 enum Purpose {
     TotpSetup,
+    PasskeyAdd,
     TotpRemove,
     PasskeyRemove(String),
     Codes,
@@ -573,7 +574,23 @@ impl SeresApp {
                                             code: String::new(),
                                         });
                                     }
-                                    theme::hint(ui, &t("native.passkeySettings"));
+                                    if crate::passkey::supported() {
+                                        if theme::icon_text_button(
+                                            ui,
+                                            icon::PASSKEY,
+                                            &t("twofa.addPasskey"),
+                                        )
+                                        .clicked()
+                                        {
+                                            open_sub = Some(Sub::AskPassword {
+                                                purpose: Purpose::PasskeyAdd,
+                                                password: String::new(),
+                                                code: String::new(),
+                                            });
+                                        }
+                                    } else {
+                                        theme::hint(ui, &t("native.passkeySettings"));
+                                    }
                                 }
                             }
                             if let Some((qr, secret)) = &state.totp {
@@ -941,6 +958,10 @@ impl SeresApp {
                                     code.chars().filter(|c| !c.is_whitespace()).collect();
                                 cmds.push(match purpose.clone() {
                                     Purpose::TotpSetup => Cmd::TotpSetup { password },
+                                    Purpose::PasskeyAdd => Cmd::PasskeyAdd {
+                                        password,
+                                        name: t("twofa.passkeyDefault"),
+                                    },
                                     Purpose::TotpRemove => Cmd::TwofaRemove {
                                         passkey: None,
                                         password,

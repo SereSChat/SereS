@@ -625,7 +625,7 @@ mod tests {
         let mut encoder = OpusEncoder::new(1).expect("encoder");
         let mut decoder = OpusDecoder::new(1).expect("decoder");
         let mut out = Vec::new();
-        for frame in sound.chunks_exact(OpusEncoder::FRAME) {
+        for frame in sound.as_chunks::<{ OpusEncoder::FRAME }>().0 {
             let packet = encoder.encode(frame).expect("encode");
             assert!(!packet.is_empty() && packet.len() < 400);
             out.extend(decoder.decode(&packet).expect("decode"));

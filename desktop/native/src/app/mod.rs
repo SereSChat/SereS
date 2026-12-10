@@ -32,8 +32,10 @@ use crate::{
 mod call;
 mod chat;
 mod dialogs;
+mod matrix_call_ui;
 mod matrix_ui;
 mod nav;
+mod recover;
 mod settings;
 pub mod theme;
 
@@ -49,6 +51,8 @@ enum Screen {
     Loading,
     Offline(String),
     Login,
+    /// Forgot the password.
+    Recover,
     TwoFactor {
         token: String,
         methods: Vec<String>,
@@ -86,6 +90,10 @@ struct LoginForm {
     awaiting_email_code: bool,
     email_code: String,
     use_backup: bool,
+    recover_mail: bool,
+    recover_code: String,
+    recover_new: String,
+    recover_repeat: String,
     error: String,
     busy: bool,
 }
@@ -969,6 +977,7 @@ impl SeresApp {
     fn login_screen(&mut self, ui: &mut egui::Ui) {
         let mut action: Option<Cmd> = None;
         let mut start_link = false;
+        let mut forgot = false;
         let form = &mut self.form;
         let settings = &mut self.settings;
         Self::centered(ui, 420.0, |ui| {
@@ -1090,8 +1099,8 @@ impl SeresApp {
                     form.awaiting_email_code = false;
                     form.error.clear();
                 }
-                if !form.register && ui.link(t("native.forgot")).clicked() {
-                    platform::open_url(&format!("{}/login.html", settings.server));
+                if !form.register && ui.link(t("recover.forgot")).clicked() {
+                    forgot = true;
                 }
             });
             if form.register {
@@ -1124,6 +1133,10 @@ impl SeresApp {
         if let Some(cmd) = action {
             self.send(cmd);
         }
+        if forgot {
+            self.form.error.clear();
+            self.screen = Screen::Recover;
+        }
         if start_link {
             self.form.error.clear();
             self.send(Cmd::StartLink);
@@ -1150,7 +1163,24 @@ impl SeresApp {
             Self::brand(ui);
             ui.heading(t("twofa.loginTitle"));
             if only_passkey || methods.iter().any(|m| m == "passkey") {
-                ui.label(RichText::new(t("native.passkeyHint")).weak());
+                if crate::passkey::supported() {
+                    if ui
+                        .add_enabled(
+                            !form.busy,
+                            egui::Button::new(t("twofa.usePasskey").trim())
+                                .min_size(Vec2::new(ui.available_width(), 32.0)),
+                        )
+                        .clicked()
+                    {
+                        form.busy = true;
+                        form.error = t("login.loggingIn");
+                        action = Some(Cmd::Passkey {
+                            token: token.clone(),
+                        });
+                    }
+                } else {
+                    ui.label(RichText::new(t("native.passkeyHint")).weak());
+                }
             }
             if !only_passkey {
                 let hint = if form.use_backup {
@@ -1527,6 +1557,7 @@ impl eframe::App for SeresApp {
             Screen::TwoFactor { .. } => self.twofa_screen(ui),
             Screen::Approval { .. } => self.approval_screen(ui),
             Screen::Link { .. } => self.link_screen(ui),
+            Screen::Recover => self.recover_screen(ui),
             Screen::Main => {
                 if self.last_social.elapsed() > Duration::from_secs(20) {
                     self.last_social = Instant::now();
@@ -1542,6 +1573,7 @@ impl eframe::App for SeresApp {
                 }
                 self.dialogs(&ctx);
                 self.matrix_dialogs(&ctx);
+                self.matrix_call_window(&ctx);
                 self.settings_window(&ctx);
                 self.link_confirm(&ctx);
                 self.lightbox_window(&ctx);

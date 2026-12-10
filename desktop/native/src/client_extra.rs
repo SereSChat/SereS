@@ -337,6 +337,27 @@ impl Client {
             .map_err(|e| e.message)
     }
 
+    /// Adds a passkey (Windows Hello, a security key, a phone) as a second
+    /// factor. Blocks while the Windows dialog is open.
+    pub fn passkey_add(&mut self, password: &str, name: &str) -> Result<(), String> {
+        let keys = self.password_proof(password)?;
+        let start = self
+            .api
+            .post(
+                "/api/2fa/passkeys/options",
+                &json!({ "old_auth_hash": keys.auth_hash }),
+            )
+            .map_err(|e| e.message)?;
+        let credential = crate::passkey::create(&start["options"], &self.api.base())?;
+        self.api
+            .post(
+                "/api/2fa/passkeys/register",
+                &json!({ "token": start["token"], "credential": credential, "name": name }),
+            )
+            .map(|_| ())
+            .map_err(|e| e.message)
+    }
+
     /// Removes the authenticator app (`passkey` = None) or a passkey.
     pub fn twofa_remove(
         &mut self,

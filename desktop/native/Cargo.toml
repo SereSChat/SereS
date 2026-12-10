@@ -59,6 +59,7 @@ async-trait = "0.1.92"
 bytes = "1.12.2"
 matrix-sdk = { version = "0.20", default-features = false, features = ["e2e-encryption", "sqlite", "bundled-sqlite", "automatic-room-key-forwarding", "sso-login"] }
 mime = "0.3.18"
+sonora = "0.3"
 # The Matrix library speaks TLS with rustls and needs a crypto provider chosen.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 
@@ -67,6 +68,7 @@ tray-icon = { version = "0.21", default-features = false }
 raw-window-handle = "0.6"
 windows = { version = "0.62", features = [
   "Win32_Foundation",
+  "Win32_Networking_WindowsWebServices",
   "Win32_Security_Cryptography",
   "Win32_System_Memory",
   "Win32_System_Registry",

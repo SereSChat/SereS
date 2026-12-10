@@ -336,6 +336,79 @@ impl Client {
         self.after_login(&data)
     }
 
+    /// Forgot the password: a backup code opens the keys, which are then
+    /// locked with the new password. All chats stay readable.
+    pub fn reset_with_code(
+        &mut self,
+        nameomail: &str,
+        code: &str,
+        password: &str,
+    ) -> Result<LoginStep, String> {
+        let (slot, code) = crypto::normalize_code(code).ok_or_else(|| t("recover.invalidCode"))?;
+        let failed = |e: crate::api::ApiError| {
+            if e.status == 429 || e.is_offline() {
+                e.message
+            } else {
+                t("recover.failed")
+            }
+        };
+        let pre = self
+            .api
+            .post(
+                "/api/recovery/prelogin",
+                &json!({ "nameomail": nameomail, "slot": slot }),
+            )
+            .map_err(failed)?;
+        let code_keys =
+            crypto::derive_code_keys(&code, pre["kdf_salt"].as_str().unwrap_or_default())
+                .map_err(|_| t("recover.failed"))?;
+        let check =
+            json!({ "nameomail": nameomail, "slot": slot, "auth_hash": code_keys.auth_hash });
+        let unlocked = self
+            .api
+            .post("/api/recovery/unlock", &check)
+            .map_err(failed)?;
+        let enc_private = crypto::rewrap_private_keys(
+            unlocked["enc_private"].as_str().unwrap_or_default(),
+            &*code_keys.wrap_key,
+            unlocked["pub_ecdh"].as_str().unwrap_or_default(),
+            unlocked["pub_sign"].as_str().unwrap_or_default(),
+            |identity| {
+                let salt = crypto::new_salt();
+                let keys =
+                    crypto::derive_account_keys(password, &salt, crypto::DEFAULT_ITERATIONS)?;
+                let sealed = crypto::encrypt_private_keys(identity, &*keys.wrap_key)?;
+                Ok((sealed, (salt, keys)))
+            },
+        )
+        .map_err(|_| t("recover.failed"))?;
+        let (enc_private, (salt, keys)) = enc_private;
+        let mut body = check;
+        body["new_auth_hash"] = json!(keys.auth_hash);
+        body["kdf_salt"] = json!(salt);
+        body["kdf_iterations"] = json!(crypto::DEFAULT_ITERATIONS);
+        body["enc_private"] = json!(enc_private);
+        let data = self
+            .api
+            .post("/api/recovery/reset", &body)
+            .map_err(failed)?;
+        self.pending_name = nameomail.to_string();
+        self.pending_wrap = Some(keys.wrap_key);
+        self.pending_auth = Some(Zeroizing::new(keys.auth_hash.clone()));
+        self.after_login(&data)
+    }
+
+    /// Forgot the password and no backup code: the server mails a link.
+    /// Returns the text to show.
+    pub fn request_reset_mail(&self, nameomail: &str) -> String {
+        let body = json!({ "nameomail": nameomail, "lang": crate::i18n::lang().code() });
+        match self.api.post("/api/password_reset/request", &body) {
+            Ok(_) => t("recover.mailSent"),
+            Err(e) if e.status == 503 => t("recover.mailDisabled"),
+            Err(e) => e.message,
+        }
+    }
+
     /// Asks the server to mail a code that confirms the e-mail address.
     /// `false`: this server needs no code, register right away.
     pub fn request_email_code(&self, username: &str, email: &str) -> Result<bool, String> {
@@ -568,6 +641,20 @@ impl Client {
         self.second_factor(
             token,
             json!({ "method": "backup", "slot": slot, "auth_hash": keys.auth_hash }),
+        )
+    }
+
+    /// Second step of the login with a passkey. Blocks while the Windows
+    /// dialog is open.
+    pub fn second_factor_passkey(&mut self, token: &str) -> Result<LoginStep, String> {
+        let data = self
+            .api
+            .post("/api/login/2fa/options", &json!({ "token": token }))
+            .map_err(|_| t("twofa.expired"))?;
+        let credential = crate::passkey::get(&data["options"], &self.api.base())?;
+        self.second_factor(
+            token,
+            json!({ "method": "passkey", "credential": credential }),
         )
     }
 

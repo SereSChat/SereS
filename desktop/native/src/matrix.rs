@@ -64,6 +64,21 @@ pub enum MatrixCmd {
     },
     Leave(String),
     AcceptInvite(String),
+    /// Asks for what a call needs (the server's relays); answered with `CallReady`.
+    CallPrepare {
+        room: String,
+    },
+    /// Sends a call event ("m.call.invite", …) into the room.
+    CallSend {
+        room: String,
+        kind: String,
+        content: serde_json::Value,
+    },
+    /// Adds a Jitsi meeting to the room (a widget other Matrix apps show too).
+    Widget {
+        room: String,
+        url: String,
+    },
     /// Unlock older encrypted messages with the recovery key of the account.
     Recover(String),
     Stop,
@@ -101,6 +116,21 @@ pub enum MatrixEvent {
     Connecting,
     Ready {
         user: String,
+        device: String,
+    },
+    /// Relays for a call in this room, and how many people are in it.
+    CallReady {
+        room: String,
+        ice: Vec<crate::calls::IceServer>,
+        members: u64,
+    },
+    /// A fresh call event from someone in the room (also my other devices).
+    Call {
+        room: String,
+        sender: String,
+        mine: bool,
+        kind: String,
+        content: serde_json::Value,
     },
     Rooms(Vec<MatrixRoom>),
     Messages {
@@ -271,6 +301,7 @@ async fn run(storage: Storage, mut commands: UnboundedReceiver<MatrixCmd>, emit:
                             Ok(response) => {
                                 first_sync = false;
                                 emit.send(MatrixEvent::Rooms(rooms(active).await));
+                                call_events(active, &response, &emit);
                                 if let Some(room) = &open {
                                     if response.rooms.joined.contains_key(room) {
                                         show_room(active, room, &emit).await;
@@ -354,7 +385,11 @@ async fn run(storage: Storage, mut commands: UnboundedReceiver<MatrixCmd>, emit:
 
 fn announce(client: &Client, emit: &Emit) {
     let user = client.user_id().map(|u| u.to_string()).unwrap_or_default();
-    emit.send(MatrixEvent::Ready { user });
+    let device = client
+        .device_id()
+        .map(|d| d.to_string())
+        .unwrap_or_default();
+    emit.send(MatrixEvent::Ready { user, device });
 }
 
 async fn login(
@@ -390,6 +425,45 @@ async fn login(
     }
     save_login(storage, &client, &server, &passphrase);
     Ok(client)
+}
+
+/// Call events are only good for a short time: an old invitation must not ring.
+const CALL_EVENT_MAX_AGE_MS: u64 = 60_000;
+
+fn is_call_event(kind: &str) -> bool {
+    kind.starts_with("m.call.") || kind.starts_with("org.matrix.call.")
+}
+
+/// Hands the fresh call events of this sync to the window.
+fn call_events(client: &Client, response: &matrix_sdk::sync::SyncResponse, emit: &Emit) {
+    let me = client.user_id().map(|u| u.to_string()).unwrap_or_default();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    for (room, update) in &response.rooms.joined {
+        for event in &update.timeline.events {
+            let Ok(value) = event.raw().deserialize_as_unchecked::<serde_json::Value>() else {
+                continue;
+            };
+            let kind = value["type"].as_str().unwrap_or_default();
+            if !is_call_event(kind) {
+                continue;
+            }
+            let sent = value["origin_server_ts"].as_u64().unwrap_or(0);
+            if now.saturating_sub(sent) > CALL_EVENT_MAX_AGE_MS {
+                continue;
+            }
+            let sender = value["sender"].as_str().unwrap_or_default().to_string();
+            emit.send(MatrixEvent::Call {
+                room: room.to_string(),
+                mine: sender == me,
+                sender,
+                kind: kind.to_string(),
+                content: value["content"].clone(),
+            });
+        }
+    }
 }
 
 async fn rooms(client: &Client) -> Vec<MatrixRoom> {
@@ -622,6 +696,57 @@ async fn handle(
                 *open = None;
             }
             emit.send(MatrixEvent::Rooms(rooms(client).await));
+        }
+        MatrixCmd::CallPrepare { room } => {
+            let target = room_of(client, &room)?;
+            use matrix_sdk::ruma::api::client::voip::get_turn_server_info::v3::Request;
+            let ice = match client.send(Request::new()).await {
+                Ok(turn) => vec![crate::calls::IceServer {
+                    urls: turn.uris,
+                    username: turn.username,
+                    credential: turn.password,
+                }],
+                // A server without relays: the call still works in the same network.
+                Err(_) => Vec::new(),
+            };
+            // Asked from the server when not known yet: the room's own count can lag.
+            let members = match target.members(matrix_sdk::RoomMemberships::JOIN).await {
+                Ok(list) => list.len() as u64,
+                Err(_) => target.joined_members_count(),
+            };
+            emit.send(MatrixEvent::CallReady { room, ice, members });
+        }
+        MatrixCmd::CallSend {
+            room,
+            kind,
+            content,
+        } => {
+            if !is_call_event(&kind) {
+                return Ok(());
+            }
+            let target = room_of(client, &room)?;
+            target.send_raw(&kind, content).await.map_err(error_text)?;
+        }
+        MatrixCmd::Widget { room, url } => {
+            let target = room_of(client, &room)?;
+            let id = format!(
+                "seres-jitsi-{}",
+                new_passphrase().get(..24).unwrap_or_default()
+            );
+            let content = serde_json::json!({
+                "creator": client.user_id().map(|u| u.to_string()),
+                "id": id,
+                "name": "Jitsi video call",
+                "type": "jitsi",
+                "url": url,
+                "roomId": room,
+                "data": {},
+                "waitForIframeLoad": true,
+            });
+            target
+                .send_state_event_raw("im.vector.modular.widgets", &id, content)
+                .await
+                .map_err(error_text)?;
         }
         MatrixCmd::Recover(key) => {
             client

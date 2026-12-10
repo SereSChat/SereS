@@ -217,3 +217,41 @@ fn replacing_the_old_app_takes_over_its_main_device_role() {
     let (status, _) = old.api.try_get("/api/me").unwrap();
     assert_eq!(status, 401);
 }
+
+#[test]
+fn forgotten_password_is_reset_with_a_backup_code() {
+    let Some(server) = server() else {
+        eprintln!("SERES_TEST_SERVER not set, skipped");
+        return;
+    };
+    let name = format!("dora{}", std::process::id() % 100_000);
+    let old_owned = format!("pw-{}", uuid::Uuid::new_v4());
+    let new_owned = format!("pw-{}", uuid::Uuid::new_v4());
+
+    let (mut first, _first_dir) = new_client(&server);
+    let codes = first
+        .register(&name, &format!("{name}@example.com"), &old_owned, None)
+        .unwrap();
+    let fingerprint = first.identity().unwrap().fingerprint();
+
+    // A wrong code is refused, a real one sets the new password and signs in.
+    let (mut second, _second_dir) = new_client(&server);
+    assert!(second
+        .reset_with_code(&name, "AAAA-BBBB-CCCC-DDDD", &new_owned)
+        .is_err());
+    let step = second
+        .reset_with_code(&name, &codes[0], &new_owned)
+        .unwrap();
+    assert!(matches!(step, LoginStep::Done), "signed in after the reset");
+    assert_eq!(
+        second.identity().unwrap().fingerprint(),
+        fingerprint,
+        "the keys stay the same"
+    );
+
+    // The code is used up, the old password is gone, the new one works.
+    let (mut third, _third_dir) = new_client(&server);
+    assert!(third.reset_with_code(&name, &codes[0], &old_owned).is_err());
+    assert!(third.login(&name, &old_owned).is_err());
+    assert!(third.login(&name, &new_owned).is_ok());
+}

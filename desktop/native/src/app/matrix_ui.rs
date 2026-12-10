@@ -13,6 +13,7 @@ use super::{
 use crate::{
     i18n::{t, tf},
     matrix::{Matrix, MatrixCmd, MatrixEvent, MatrixMessage, MatrixRoom},
+    matrix_call::MatrixCalls,
 };
 
 #[derive(Default, PartialEq)]
@@ -28,6 +29,7 @@ enum MatrixDialog {
     Join(String),
     Invite(String),
     Recover(String),
+    Jitsi(String),
 }
 
 #[derive(Default)]
@@ -45,6 +47,10 @@ pub(super) struct MatrixUi {
     loading: bool,
     draft: String,
     dialog: Option<MatrixDialog>,
+    pub(super) calls: Option<MatrixCalls>,
+    /// Pictures of the call: number of the picture, texture, when it changed.
+    pub(super) call_textures:
+        std::collections::HashMap<String, (u64, egui::TextureHandle, std::time::Instant)>,
 }
 
 impl MatrixUi {
@@ -86,12 +92,24 @@ impl SeresApp {
             return;
         }
         let ctx = ctx.clone();
+        let wake = ctx.clone();
+        self.matrix.calls = Some(MatrixCalls::new(std::sync::Arc::new(move || {
+            wake.request_repaint()
+        })));
         self.matrix.handle = Some(Matrix::start(self.storage.clone(), move || {
             ctx.request_repaint()
         }));
     }
 
-    fn matrix_send(&self, command: MatrixCmd) {
+    pub(super) fn matrix_room_name(&self, id: &str) -> Option<String> {
+        self.matrix
+            .rooms
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| r.name.clone())
+    }
+
+    pub(super) fn matrix_send(&self, command: MatrixCmd) {
         if let Some(handle) = &self.matrix.handle {
             handle.send(command);
         }
@@ -103,8 +121,13 @@ impl SeresApp {
             self.matrix_send(MatrixCmd::Logout);
         }
         let handle = self.matrix.handle.take();
+        let calls = self.matrix.calls.take().map(|mut calls| {
+            calls.call = None;
+            calls
+        });
         self.matrix = MatrixUi {
             handle,
+            calls,
             ..Default::default()
         };
     }
@@ -115,6 +138,21 @@ impl SeresApp {
             while let Ok(event) = handle.events.try_recv() {
                 events.push(event);
             }
+        }
+        let mut commands = Vec::new();
+        let mut notices = Vec::new();
+        if let Some(calls) = self.matrix.calls.as_mut() {
+            for event in &events {
+                commands.extend(calls.on_event(event));
+            }
+            commands.extend(calls.tick());
+            notices.append(&mut calls.notices);
+        }
+        for command in commands {
+            self.matrix_send(command);
+        }
+        for notice in notices {
+            self.toast(notice);
         }
         for event in events {
             match event {
@@ -129,7 +167,8 @@ impl SeresApp {
                     m.dialog = None;
                 }
                 MatrixEvent::Connecting => self.matrix.phase = Phase::Connecting,
-                MatrixEvent::Ready { user } => {
+                MatrixEvent::CallReady { .. } | MatrixEvent::Call { .. } => {}
+                MatrixEvent::Ready { user, .. } => {
                     let m = &mut self.matrix;
                     m.phase = Phase::Ready;
                     m.user = user;
@@ -412,6 +451,7 @@ impl SeresApp {
                 });
             return;
         };
+        let mut call = None;
         egui::Panel::top("matrix-header")
             .show_separator_line(false)
             .frame(
@@ -434,8 +474,27 @@ impl SeresApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let more =
                             theme::icon_button(ui, icon::MORE_VERT, 22.0, &t("native.matrixMenu"));
+                        for (video, glyph, hint) in [
+                            (true, icon::VIDEOCAM, "native.matrixVideoCall"),
+                            (false, icon::CALL, "native.matrixVoiceCall"),
+                        ] {
+                            if theme::icon_button(ui, glyph, 22.0, &t(hint)).clicked() {
+                                call = Some(video);
+                            }
+                        }
                         egui::Popup::menu(&more).show(|ui| {
-                            ui.set_max_width(260.0);
+                            ui.set_max_width(300.0);
+                            if theme::menu_item(ui, icon::VIDEOCAM, &t("native.matrixRtc"), None)
+                                .clicked()
+                            {
+                                crate::platform::open_url(&matrix_rtc_url(&room.id, &room.name));
+                            }
+                            if theme::menu_item(ui, icon::GROUP, &t("native.matrixJitsi"), None)
+                                .clicked()
+                            {
+                                self.matrix.dialog =
+                                    Some(MatrixDialog::Jitsi(jitsi_suggestion(&room.id)));
+                            }
                             if theme::menu_item(
                                 ui,
                                 icon::PERSON_ADD,
@@ -471,6 +530,15 @@ impl SeresApp {
                     });
                 });
             });
+        if let Some(video) = call {
+            let commands = match self.matrix.calls.as_mut() {
+                Some(calls) => calls.start(&room.id, video),
+                None => Vec::new(),
+            };
+            for command in commands {
+                self.matrix_send(command);
+            }
+        }
         egui::Panel::bottom("matrix-composer")
             .show_separator_line(false)
             .frame(egui::Frame::new().fill(p.main).inner_margin(Margin {
@@ -733,6 +801,32 @@ impl SeresApp {
                 }
                 !(cancel || confirm || response.should_close())
             }
+            MatrixDialog::Jitsi(url) => {
+                let response = modal(ctx, "matrix-jitsi", 460.0, |ui| {
+                    title(ui, icon::GROUP, &t("native.matrixJitsi"));
+                    theme::hint(ui, &t("native.matrixJitsiHint"));
+                    theme::input(ui, url, "https://meet.jit.si/…");
+                    buttons(
+                        ui,
+                        &t("common.cancel"),
+                        Some(&t("native.matrixJitsiAdd")),
+                        !url.trim().is_empty(),
+                    )
+                });
+                let (cancel, confirm) = response.inner;
+                let mut done = false;
+                if confirm {
+                    match (clean_jitsi_url(url), self.matrix.open.clone()) {
+                        (Some(url), Some(room)) => {
+                            crate::platform::open_url(&url);
+                            command = Some(MatrixCmd::Widget { room, url });
+                            done = true;
+                        }
+                        _ => self.toast(t("native.matrixJitsiInvalid")),
+                    }
+                }
+                !(cancel || done || response.should_close())
+            }
             MatrixDialog::Recover(key) => {
                 let response = modal(ctx, "matrix-recover", 440.0, |ui| {
                     title(ui, icon::KEY, &t("native.matrixRecovery"));
@@ -758,5 +852,69 @@ impl SeresApp {
         if keep {
             self.matrix.dialog = Some(dialog);
         }
+    }
+}
+
+/// Element Call for this room, as the website opens it.
+fn matrix_rtc_url(room_id: &str, name: &str) -> String {
+    let server = room_id
+        .split_once(':')
+        .map(|(_, server)| server)
+        .unwrap_or_default();
+    let encode = |value: &str| -> String {
+        value
+            .bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    (b as char).to_string()
+                }
+                other => format!("%{other:02X}"),
+            })
+            .collect()
+    };
+    let name = if name.is_empty() { "call" } else { name };
+    format!(
+        "https://call.element.io/room/#/{}?roomId={}&viaServers={}&intent=start_call&confineToRoom=true",
+        encode(name),
+        encode(room_id),
+        encode(server),
+    )
+}
+
+fn jitsi_suggestion(room_id: &str) -> String {
+    let name: String = room_id
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(36)
+        .collect();
+    format!("https://meet.jit.si/{name}")
+}
+
+/// Only secure addresses without a name and password in them.
+fn clean_jitsi_url(input: &str) -> Option<String> {
+    let value = input.trim();
+    let rest = value.strip_prefix("https://")?;
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    (!host.is_empty() && !host.contains('@') && !value.contains(char::is_whitespace))
+        .then(|| value.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links_for_calls_outside_the_app() {
+        assert_eq!(
+            matrix_rtc_url("!abc:example.org", "My room"),
+            "https://call.element.io/room/#/My%20room?roomId=%21abc%3Aexample.org&viaServers=example.org&intent=start_call&confineToRoom=true"
+        );
+        assert_eq!(
+            jitsi_suggestion("!aB-c:example.org"),
+            "https://meet.jit.si/aBcexampleorg"
+        );
+        assert!(clean_jitsi_url(" https://meet.jit.si/room ").is_some());
+        assert!(clean_jitsi_url("http://meet.jit.si/room").is_none());
+        assert!(clean_jitsi_url("https://user:pw@meet.jit.si/room").is_none());
     }
 }

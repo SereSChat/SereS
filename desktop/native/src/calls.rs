@@ -152,9 +152,29 @@ enum Command {
         peer: String,
         sdp: String,
     },
+    /// Addresses the member can be reached at, sent after the description.
+    Candidates {
+        peer: String,
+        candidates: Vec<Candidate>,
+    },
+    /// The member changed what it sends: answer on the running connection.
+    Renegotiate {
+        peer: String,
+        sdp: String,
+    },
     ClosePeer(String),
     SetVideo(Option<VideoKind>),
     Stop,
+}
+
+/// An ICE candidate as it is sent in signalling.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Candidate {
+    pub candidate: String,
+    #[serde(rename = "sdpMid", default)]
+    pub mid: Option<String>,
+    #[serde(rename = "sdpMLineIndex", default)]
+    pub index: Option<u16>,
 }
 
 /// One running call. Dropping it ends everything.
@@ -220,6 +240,22 @@ impl Engine {
         });
     }
 
+    /// Addresses of a member that arrive after its description (Matrix).
+    pub fn remote_candidates(&self, peer: &str, candidates: Vec<Candidate>) {
+        let _ = self.commands.send(Command::Candidates {
+            peer: peer.into(),
+            candidates,
+        });
+    }
+
+    /// A new offer on a connection that already runs (Matrix).
+    pub fn renegotiate(&self, peer: &str, sdp: String) {
+        let _ = self.commands.send(Command::Renegotiate {
+            peer: peer.into(),
+            sdp,
+        });
+    }
+
     pub fn close_peer(&self, peer: &str) {
         let _ = self.commands.send(Command::ClosePeer(peer.into()));
     }
@@ -267,6 +303,10 @@ struct Context {
     /// Sound of the others, waiting to be played (48 kHz mono per member).
     playback: Arc<Mutex<HashMap<String, PlayBuffer>>>,
     video: Mutex<Option<VideoKind>>,
+    /// Takes the echo of the speakers out of the microphone.
+    cleaner: Mutex<crate::echo::Cleaner>,
+    /// Addresses that arrived before the member's description was set.
+    early: Mutex<HashMap<String, Vec<Candidate>>>,
 }
 
 impl Context {
@@ -297,6 +337,8 @@ async fn run(
         shared,
         playback: Arc::default(),
         video: Mutex::new(None),
+        cleaner: Mutex::default(),
+        early: Mutex::default(),
     });
 
     // Microphone → Opus packets → every member.
@@ -376,9 +418,32 @@ async fn run(
                             if let Err(e) = found.pc.set_remote_description(description).await {
                                 crate::log::warn(&format!("call: answer not accepted: {e}"));
                             }
+                            add_early_candidates(&context, &peer, &found).await;
                         }
                         Err(e) => crate::log::warn(&format!("call: bad answer: {e}")),
                     }
+                }
+            }
+            Command::Candidates { peer, candidates } => {
+                if let Ok(mut early) = context.early.lock() {
+                    early.entry(peer.clone()).or_default().extend(candidates);
+                }
+                let found = context.peers.lock().await.get(&peer).cloned();
+                if let Some(found) = found {
+                    if found.pc.remote_description().await.is_some() {
+                        add_early_candidates(&context, &peer, &found).await;
+                    }
+                }
+            }
+            Command::Renegotiate { peer, sdp } => {
+                let found = context.peers.lock().await.get(&peer).cloned();
+                if let Some(found) = found {
+                    let context = context.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = answer_on(&context, &peer, &found, sdp).await {
+                            crate::log::warn(&format!("call renegotiation: {e}"));
+                        }
+                    });
                 }
             }
             Command::ClosePeer(peer) => close_peer(&context, &peer).await,
@@ -730,11 +795,46 @@ async fn answer(
     ice: Vec<IceServer>,
 ) -> Result<(), String> {
     let peer = new_peer(context, peer_id, ice, false).await?;
+    answer_on(context, peer_id, &peer, sdp).await
+}
+
+/// Takes the queued addresses of a member whose description is set now.
+async fn add_early_candidates(context: &Arc<Context>, peer_id: &str, peer: &Peer) {
+    let waiting = context
+        .early
+        .lock()
+        .ok()
+        .and_then(|mut early| early.remove(peer_id))
+        .unwrap_or_default();
+    for candidate in waiting {
+        // An empty candidate only says "that was all".
+        if candidate.candidate.trim().is_empty() {
+            continue;
+        }
+        let init = rtc::peer_connection::transport::RTCIceCandidateInit {
+            candidate: candidate.candidate,
+            sdp_mid: candidate.mid,
+            sdp_mline_index: candidate.index,
+            ..Default::default()
+        };
+        if let Err(e) = peer.pc.add_ice_candidate(init).await {
+            crate::log::warn(&format!("call: candidate not accepted: {e}"));
+        }
+    }
+}
+
+async fn answer_on(
+    context: &Arc<Context>,
+    peer_id: &str,
+    peer: &Peer,
+    sdp: String,
+) -> Result<(), String> {
     let offer = RTCSessionDescription::offer(sdp).map_err(|e| e.to_string())?;
     peer.pc
         .set_remote_description(offer)
         .await
         .map_err(|e| e.to_string())?;
+    add_early_candidates(context, peer_id, peer).await;
     let answer = peer
         .pc
         .create_answer(None)
@@ -744,7 +844,7 @@ async fn answer(
         .set_local_description(answer)
         .await
         .map_err(|e| e.to_string())?;
-    let sdp = local_sdp(&peer).await?;
+    let sdp = local_sdp(peer).await?;
     context.emit(EngineEvent::Local {
         peer: peer_id.to_string(),
         kind: "answer",
@@ -757,6 +857,9 @@ async fn close_peer(context: &Arc<Context>, peer_id: &str) {
     let peer = context.peers.lock().await.remove(peer_id);
     if let Some(peer) = peer {
         let _ = peer.pc.close().await;
+    }
+    if let Ok(mut early) = context.early.lock() {
+        early.remove(peer_id);
     }
     if let Ok(mut playback) = context.playback.lock() {
         playback.remove(peer_id);
@@ -832,6 +935,9 @@ fn microphone(
         pending.extend(audio::resample(mono, rate, AUDIO_RATE));
         while pending.len() >= OpusEncoder::FRAME {
             let mut frame: Vec<f32> = pending.drain(..OpusEncoder::FRAME).collect();
+            if let Ok(mut cleaner) = context.cleaner.lock() {
+                cleaner.recorded(&mut frame);
+            }
             let muted = context.shared.muted.load(Ordering::Relaxed);
             if muted {
                 frame.fill(0.0);
@@ -889,6 +995,9 @@ fn speakers(context: Arc<Context>) -> Result<cpal::Stream, String> {
                     }
                 }
             }
+        }
+        if let Ok(mut cleaner) = context.cleaner.lock() {
+            cleaner.played(&mix);
         }
         let sound = audio::resample(&mix, AUDIO_RATE, device_rate);
         for (frame, sample) in out.chunks_mut(channels).zip(sound.iter()) {

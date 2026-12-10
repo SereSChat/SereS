@@ -28,6 +28,14 @@ pub enum Cmd {
         name: String,
         password: String,
     },
+    /// Forgot the password: set a new one with a backup code.
+    Recover {
+        name: String,
+        code: String,
+        password: String,
+    },
+    /// Forgot the password: ask for the link by e-mail.
+    ResetMail(String),
     /// Without `email_code` the server is first asked to mail one.
     Register {
         username: String,
@@ -42,6 +50,14 @@ pub enum Cmd {
     Totp {
         token: String,
         code: String,
+    },
+    /// Second step of the login with a passkey.
+    Passkey {
+        token: String,
+    },
+    PasskeyAdd {
+        password: String,
+        name: String,
     },
     Backup {
         token: String,
@@ -594,6 +610,21 @@ impl Worker {
                 Ok(step) => self.login_step(step),
                 Err(e) => self.emit(Event::LoginError(e)),
             },
+            Cmd::Recover {
+                name,
+                code,
+                password,
+            } => match self.client.reset_with_code(&name, &code, &password) {
+                Ok(step) => {
+                    self.emit(Event::Toast(t("recover.doneCode")));
+                    self.login_step(step)
+                }
+                Err(e) => self.emit(Event::LoginError(e)),
+            },
+            Cmd::ResetMail(name) => {
+                let text = self.client.request_reset_mail(&name);
+                self.emit(Event::LoginError(text));
+            }
             Cmd::Register {
                 username,
                 email,
@@ -630,6 +661,20 @@ impl Worker {
                 Ok(step) => self.login_step(step),
                 Err(e) => self.emit(Event::LoginError(e)),
             },
+            Cmd::Passkey { token } => match self.client.second_factor_passkey(&token) {
+                Ok(step) => self.login_step(step),
+                Err(e) => self.emit(Event::LoginError(e)),
+            },
+            Cmd::PasskeyAdd { password, name } => {
+                let result = self.client.passkey_add(&password, &name);
+                self.emit(Event::FormResult {
+                    form: Form::Twofa,
+                    result: result.map(|_| t("twofa.passkeyAdded")),
+                });
+                if let Ok(status) = self.client.twofa_status() {
+                    self.emit(Event::Twofa(status));
+                }
+            }
             Cmd::Backup { token, code } => match self.client.second_factor_backup(&token, &code) {
                 Ok(step) => self.login_step(step),
                 Err(e) => self.emit(Event::LoginError(e)),

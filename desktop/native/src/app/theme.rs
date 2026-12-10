@@ -344,15 +344,23 @@ pub fn menu_item(ui: &mut egui::Ui, glyph: &str, text: &str, color: Option<Color
 
 /// Text field in the website's style (rounded, control surface).
 pub fn input(ui: &mut egui::Ui, value: &mut String, hint: &str) -> Response {
-    input_ex(ui, value, hint, false)
+    input_ex(ui, value, hint, Field::Plain)
 }
 
 pub fn password_input(ui: &mut egui::Ui, value: &mut String, hint: &str) -> Response {
-    input_ex(ui, value, hint, true)
+    input_ex(ui, value, hint, Field::Hidden)
 }
 
-fn input_ex(ui: &mut egui::Ui, value: &mut String, hint: &str, password: bool) -> Response {
+/// Whether the typed characters are shown or replaced by dots.
+#[derive(Clone, Copy, PartialEq)]
+enum Field {
+    Plain,
+    Hidden,
+}
+
+fn input_ex(ui: &mut egui::Ui, value: &mut String, hint: &str, field: Field) -> Response {
     let p = pal();
+    let dots = field == Field::Hidden;
     egui::Frame::new()
         .fill(p.control)
         .stroke(Stroke::new(1.0, p.border))
@@ -361,7 +369,7 @@ fn input_ex(ui: &mut egui::Ui, value: &mut String, hint: &str, password: bool) -
         .show(ui, |ui| {
             ui.add(
                 TextEdit::singleline(value)
-                    .password(password)
+                    .password(dots)
                     .frame(egui::Frame::NONE)
                     .hint_text(RichText::new(hint).color(p.muted))
                     .text_color(p.text)

@@ -62,7 +62,7 @@ impl SeresApp {
         } else if outgoing {
             Some("out")
         } else {
-            None
+            self.matrix_ring()
         };
         if self.ring.as_ref().map(|(kind, _)| *kind) == wanted {
             return;
