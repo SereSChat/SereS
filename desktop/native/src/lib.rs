@@ -13,6 +13,7 @@ pub mod legacy;
 pub mod log;
 pub mod matrix;
 pub mod matrix_call;
+pub mod matrix_verify;
 pub mod models;
 pub mod passkey;
 pub mod platform;

@@ -39,14 +39,13 @@ Fenster) ab, siehe „Umstieg von der alten App“ unten.
   Einladungen, verschlüsselt schreiben, Dateien, Wiederherstellungsschlüssel
   (`src/matrix.rs`, matrix-sdk). Anrufe zu zweit mit Ton und Video
   (`src/matrix_call.rs`); Element Call und Jitsi öffnen wie auf der Website
-  den Browser
+  den Browser. Threads: in einem Thread antworten und ihn lesen. Geräte und
+  Personen bestätigen, indem beide Seiten sieben Emojis vergleichen
+  (`src/matrix_verify.rs`)
 - Passwort vergessen: neues Passwort mit einem Backup-Code setzen (alle
   Chats bleiben lesbar) oder den Link per E-Mail anfordern
 - Passkeys (Windows Hello, Sicherheitsschlüssel, Handy) anlegen und beim
   Anmelden als zweiten Faktor nutzen (`src/passkey.rs`, über Windows)
-
-Noch nicht: Matrix-Threads und Matrix-Geräteverifizierung per Emoji (dafür
-gibt es den Wiederherstellungsschlüssel).
 
 ## Sicherheit
 
@@ -86,7 +85,8 @@ Weitere Tests:
   selben Programm (Ton, Bild, Steuerkanal). Braucht ein Tongerät; ohne wird
   der Test übersprungen.
 - `cargo test --test matrix_live`: zwei Matrix-Konten schreiben sich
-  verschlüsselt. Läuft nur mit `SERES_TEST_MATRIX` (Adresse eines
+  verschlüsselt (auch in einem Thread), rufen sich an, und zwei Geräte
+  vergleichen Emojis. Läuft nur mit `SERES_TEST_MATRIX` (Adresse eines
   Test-Servers, z. B. ein lokales Synapse) und `SERES_TEST_MATRIX_USERS`
   (`name:passwort,name:passwort`).
 - Unter Linux braucht der Bau `libasound2-dev`.

@@ -7,21 +7,27 @@ use std::{path::PathBuf, sync::mpsc, time::Duration};
 use matrix_sdk::{
     authentication::matrix::MatrixSession,
     config::SyncSettings,
-    room::MessagesOptions,
+    deserialized_responses::TimelineEvent,
+    room::{IncludeRelations, MessagesOptions, RelationsOptions},
     ruma::{
         api::client::room::create_room::v3::Request as CreateRoomRequest,
         events::{
-            room::message::{MessageType, RoomMessageEventContent, SyncRoomMessageEvent},
+            relation::{RelationType, Thread},
+            room::{
+                encrypted::{Relation as HiddenRelation, SyncRoomEncryptedEvent},
+                message::{MessageType, Relation, RoomMessageEventContent, SyncRoomMessageEvent},
+            },
             AnySyncMessageLikeEvent, AnySyncTimelineEvent,
         },
-        OwnedRoomId, OwnedRoomOrAliasId, OwnedUserId, UInt,
+        OwnedEventId, OwnedRoomId, OwnedRoomOrAliasId, OwnedUserId, UInt, UserId,
     },
     store::RoomLoadSettings,
     Client, Room, RoomState,
 };
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
-use crate::{i18n::t, storage::Storage};
+pub use crate::matrix_verify::{VerifyStep, VerifyUpdate};
+use crate::{i18n::t, matrix_verify, storage::Storage};
 
 #[derive(Debug)]
 pub enum MatrixCmd {
@@ -38,13 +44,22 @@ pub enum MatrixCmd {
     Logout,
     OpenRoom(String),
     CloseRoom,
+    /// Shows a thread: the message it began with and the answers to it.
+    OpenThread {
+        room: String,
+        root: String,
+    },
+    CloseThread,
+    /// `thread` is the message a thread began with, when the text belongs there.
     Send {
         room: String,
         text: String,
+        thread: Option<String>,
     },
     SendFile {
         room: String,
         path: PathBuf,
+        thread: Option<String>,
     },
     /// Save an attachment (mxc address of an unencrypted file is not enough
     /// for encrypted ones, so the event is looked up again).
@@ -81,6 +96,24 @@ pub enum MatrixCmd {
     },
     /// Unlock older encrypted messages with the recovery key of the account.
     Recover(String),
+    /// Compare emojis with another device of mine (no user) or with a person.
+    VerifyStart {
+        user: Option<String>,
+    },
+    VerifyAccept {
+        user: String,
+        flow: String,
+    },
+    /// The emojis are the same on both screens, or not.
+    VerifyConfirm {
+        user: String,
+        flow: String,
+        same: bool,
+    },
+    VerifyCancel {
+        user: String,
+        flow: String,
+    },
     Stop,
 }
 
@@ -92,6 +125,8 @@ pub struct MatrixRoom {
     pub encrypted: bool,
     pub unread: u64,
     pub direct: bool,
+    /// The other person of a direct chat.
+    pub peer: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -107,6 +142,10 @@ pub struct MatrixMessage {
     pub file: Option<String>,
     /// The message could not be decrypted on this device.
     pub locked: bool,
+    /// The message a thread began with, when this one is an answer in it.
+    pub thread: Option<String>,
+    /// Answers in the thread that began with this message.
+    pub replies: u64,
 }
 
 #[derive(Debug)]
@@ -137,6 +176,16 @@ pub enum MatrixEvent {
         room: String,
         messages: Vec<MatrixMessage>,
     },
+    /// A thread: the message it began with, then the answers.
+    Thread {
+        room: String,
+        root: String,
+        messages: Vec<MatrixMessage>,
+    },
+    /// Whether this device is confirmed as mine (signed by my account).
+    Verified(bool),
+    /// Where a comparison of emojis stands.
+    Verify(VerifyUpdate),
     Notice(String),
     Opened(String),
 }
@@ -186,13 +235,13 @@ impl Drop for Matrix {
 }
 
 #[derive(Clone)]
-struct Emit {
+pub(crate) struct Emit {
     events: mpsc::Sender<MatrixEvent>,
     wake: std::sync::Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Emit {
-    fn send(&self, event: MatrixEvent) {
+    pub(crate) fn send(&self, event: MatrixEvent) {
         let _ = self.events.send(event);
         (self.wake)();
     }
@@ -267,7 +316,8 @@ async fn restore(storage: &Storage) -> Option<Client> {
 
 async fn run(storage: Storage, mut commands: UnboundedReceiver<MatrixCmd>, emit: Emit) {
     let mut client: Option<Client> = None;
-    let mut open: Option<OwnedRoomId> = None;
+    let mut open = Open::default();
+    let mut verified = None;
     if storage.load_matrix().is_some() {
         emit.send(MatrixEvent::Connecting);
         client = restore(&storage).await;
@@ -302,9 +352,18 @@ async fn run(storage: Storage, mut commands: UnboundedReceiver<MatrixCmd>, emit:
                                 first_sync = false;
                                 emit.send(MatrixEvent::Rooms(rooms(active).await));
                                 call_events(active, &response, &emit);
-                                if let Some(room) = &open {
+                                let now = active.encryption().verification_state().get()
+                                    == matrix_sdk::encryption::VerificationState::Verified;
+                                if verified != Some(now) {
+                                    verified = Some(now);
+                                    emit.send(MatrixEvent::Verified(now));
+                                }
+                                if let Some(room) = &open.room {
                                     if response.rooms.joined.contains_key(room) {
                                         show_room(active, room, &emit).await;
+                                        if let Some(root) = &open.thread {
+                                            show_thread(active, room, root, &emit).await;
+                                        }
                                     }
                                 }
                             }
@@ -315,7 +374,8 @@ async fn run(storage: Storage, mut commands: UnboundedReceiver<MatrixCmd>, emit:
                                 if gone {
                                     storage.clear_matrix();
                                     client = None;
-                                    open = None;
+                                    open = Open::default();
+                                    verified = None;
                                     emit.send(MatrixEvent::LoggedOut(Some(t("native.matrixSessionLost"))));
                                 } else {
                                     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -370,7 +430,8 @@ async fn run(storage: Storage, mut commands: UnboundedReceiver<MatrixCmd>, emit:
                     let _ = active.matrix_auth().logout().await;
                 }
                 storage.clear_matrix();
-                open = None;
+                open = Open::default();
+                verified = None;
                 emit.send(MatrixEvent::LoggedOut(None));
             }
             other => {
@@ -390,6 +451,37 @@ fn announce(client: &Client, emit: &Emit) {
         .map(|d| d.to_string())
         .unwrap_or_default();
     emit.send(MatrixEvent::Ready { user, device });
+    matrix_verify::listen(client, emit);
+}
+
+/// The room on the screen, and the thread when one is shown.
+#[derive(Default)]
+struct Open {
+    room: Option<OwnedRoomId>,
+    thread: Option<OwnedEventId>,
+}
+
+/// Gives the account its signing keys when it never had any (like other Matrix
+/// apps do at the first login), so that devices and people can be confirmed.
+/// An account that has them already is left alone.
+async fn prepare_signing(client: &Client, password: Option<&str>) {
+    use matrix_sdk::ruma::api::client::uiaa;
+    let encryption = client.encryption();
+    let Err(error) = encryption.bootstrap_cross_signing_if_needed(None).await else {
+        return;
+    };
+    // Some servers want the password once more for this.
+    let (Some(response), Some(password), Some(user)) =
+        (error.as_uiaa_response(), password, client.user_id())
+    else {
+        return;
+    };
+    let name = uiaa::MatrixUserIdentifier::new(user.to_string());
+    let mut auth = uiaa::Password::new(uiaa::UserIdentifier::Matrix(name), password.to_owned());
+    auth.session = response.session.clone();
+    let _ = encryption
+        .bootstrap_cross_signing(Some(uiaa::AuthData::Password(auth)))
+        .await;
 }
 
 async fn login(
@@ -411,6 +503,7 @@ async fn login(
                 .send()
                 .await
                 .map_err(error_text)?;
+            prepare_signing(&client, Some(password)).await;
         }
         None => {
             auth.login_sso(|url| async move {
@@ -421,6 +514,7 @@ async fn login(
             .send()
             .await
             .map_err(error_text)?;
+            prepare_signing(&client, None).await;
         }
     }
     save_login(storage, &client, &server, &passphrase);
@@ -489,6 +583,10 @@ async fn rooms(client: &Client) -> Vec<MatrixRoom> {
             encrypted: room.encryption_state().is_encrypted(),
             unread: room.unread_notification_counts().notification_count,
             direct: room.is_direct().await.unwrap_or(false),
+            peer: room
+                .direct_targets()
+                .iter()
+                .find_map(|target| target.as_user_id().map(|user| user.to_string())),
         });
     }
     list.sort_by(|a, b| {
@@ -518,48 +616,11 @@ async fn show_room(client: &Client, room_id: &OwnedRoomId, emit: &Emit) {
     let me = client.user_id().map(|u| u.to_owned());
     let mut messages = Vec::new();
     for event in page.chunk.iter().rev() {
-        let Ok(parsed) = event.raw().deserialize() else {
-            continue;
-        };
-        let AnySyncTimelineEvent::MessageLike(message) = parsed else {
-            continue;
-        };
-        let (id, sender, time) = (
-            message.event_id().to_string(),
-            message.sender().to_owned(),
-            u64::from(message.origin_server_ts().0),
-        );
-        let (text, file, locked) = match &message {
-            AnySyncMessageLikeEvent::RoomMessage(SyncRoomMessageEvent::Original(original)) => {
-                match &original.content.msgtype {
-                    MessageType::Text(text) => (text.body.clone(), None, false),
-                    MessageType::Notice(text) => (text.body.clone(), None, false),
-                    MessageType::Emote(text) => (format!("* {}", text.body), None, false),
-                    MessageType::Image(file) => (String::new(), Some(file.body.clone()), false),
-                    MessageType::File(file) => (String::new(), Some(file.body.clone()), false),
-                    MessageType::Audio(file) => (String::new(), Some(file.body.clone()), false),
-                    MessageType::Video(file) => (String::new(), Some(file.body.clone()), false),
-                    other => (other.body().to_string(), None, false),
-                }
-            }
-            AnySyncMessageLikeEvent::RoomEncrypted(_) => (String::new(), None, true),
-            _ => continue,
-        };
-        let sender_name = match room.get_member_no_sync(&sender).await {
-            Ok(Some(member)) => member.name().to_string(),
-            _ => sender.localpart().to_string(),
-        };
-        messages.push(MatrixMessage {
-            id,
-            mine: me.as_ref() == Some(&sender),
-            sender: sender.to_string(),
-            sender_name,
-            time,
-            text,
-            file,
-            locked,
-        });
+        if let Some(message) = to_message(&room, me.as_deref(), event).await {
+            messages.push(message);
+        }
     }
+    count_answers(&mut messages);
     // Mark as read up to the newest message.
     if let Some(last) = page.chunk.first().and_then(|e| e.event_id()) {
         use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
@@ -574,28 +635,205 @@ async fn show_room(client: &Client, room_id: &OwnedRoomId, emit: &Emit) {
     });
 }
 
+/// One message of a room as the window shows it.
+async fn to_message(
+    room: &Room,
+    me: Option<&UserId>,
+    event: &TimelineEvent,
+) -> Option<MatrixMessage> {
+    let parsed = event.raw().deserialize().ok()?;
+    let AnySyncTimelineEvent::MessageLike(message) = parsed else {
+        return None;
+    };
+    let sender = message.sender().to_owned();
+    let (mut text, mut file, mut locked, mut thread) = (String::new(), None, false, None);
+    match &message {
+        AnySyncMessageLikeEvent::RoomMessage(SyncRoomMessageEvent::Original(original)) => {
+            if let Some(Relation::Thread(relation)) = &original.content.relates_to {
+                thread = Some(relation.event_id.to_string());
+            }
+            match &original.content.msgtype {
+                MessageType::Text(content) => text = content.body.clone(),
+                MessageType::Notice(content) => text = content.body.clone(),
+                MessageType::Emote(content) => text = format!("* {}", content.body),
+                MessageType::Image(content) => file = Some(content.body.clone()),
+                MessageType::File(content) => file = Some(content.body.clone()),
+                MessageType::Audio(content) => file = Some(content.body.clone()),
+                MessageType::Video(content) => file = Some(content.body.clone()),
+                MessageType::VerificationRequest(_) => text = t("native.matrixVerifyAsked"),
+                other => text = other.body().to_string(),
+            }
+        }
+        AnySyncMessageLikeEvent::RoomEncrypted(hidden) => {
+            locked = true;
+            // Which thread it belongs to is readable without the key.
+            if let SyncRoomEncryptedEvent::Original(original) = hidden {
+                if let Some(HiddenRelation::Thread(relation)) = &original.content.relates_to {
+                    thread = Some(relation.event_id.to_string());
+                }
+            }
+        }
+        _ => return None,
+    }
+    let sender_name = match room.get_member_no_sync(&sender).await {
+        Ok(Some(member)) => member.name().to_string(),
+        _ => sender.localpart().to_string(),
+    };
+    // The server tells how many answers a message has, also older ones.
+    let replies = event
+        .raw()
+        .get_field::<serde_json::Value>("unsigned")
+        .ok()
+        .flatten()
+        .and_then(|unsigned| unsigned["m.relations"]["m.thread"]["count"].as_u64())
+        .unwrap_or(0);
+    Some(MatrixMessage {
+        id: message.event_id().to_string(),
+        mine: me == Some(&*sender),
+        sender: sender.to_string(),
+        sender_name,
+        time: u64::from(message.origin_server_ts().0),
+        text,
+        file,
+        locked,
+        thread,
+        replies,
+    })
+}
+
+/// Counts the answers on the page for each message a thread began with (the
+/// server's own number can be behind for the newest ones).
+fn count_answers(messages: &mut [MatrixMessage]) {
+    let mut seen = std::collections::HashMap::<String, u64>::new();
+    for message in messages.iter() {
+        if let Some(root) = &message.thread {
+            *seen.entry(root.clone()).or_default() += 1;
+        }
+    }
+    for message in messages.iter_mut() {
+        if let Some(count) = seen.get(&message.id) {
+            message.replies = message.replies.max(*count);
+        }
+    }
+}
+
+/// The answers of a thread, oldest first (at most `limit`, the newest ones).
+async fn thread_answers(
+    room: &Room,
+    root: &OwnedEventId,
+    limit: u32,
+) -> Result<Vec<TimelineEvent>, String> {
+    let options = RelationsOptions {
+        limit: Some(UInt::from(limit)),
+        include_relations: IncludeRelations::RelationsOfType(RelationType::Thread),
+        ..Default::default()
+    };
+    let mut page = room
+        .relations(root.clone(), options)
+        .await
+        .map_err(error_text)?
+        .chunk;
+    page.reverse();
+    Ok(page)
+}
+
+async fn show_thread(client: &Client, room_id: &OwnedRoomId, root: &OwnedEventId, emit: &Emit) {
+    let Some(room) = client.get_room(room_id) else {
+        return;
+    };
+    let me = client.user_id().map(|u| u.to_owned());
+    let mut messages = Vec::new();
+    if let Ok(first) = room.event(root, None).await {
+        if let Some(mut message) = to_message(&room, me.as_deref(), &first).await {
+            message.thread = None;
+            messages.push(message);
+        }
+    }
+    let Ok(answers) = thread_answers(&room, root, 100).await else {
+        return;
+    };
+    for event in &answers {
+        if let Some(message) = to_message(&room, me.as_deref(), event).await {
+            messages.push(message);
+        }
+    }
+    // Read up to the newest answer, in this thread only.
+    if let Some(last) = answers.last().and_then(|e| e.event_id()) {
+        use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
+        use matrix_sdk::ruma::events::receipt::ReceiptThread;
+        let _ = room
+            .send_single_receipt(
+                ReceiptType::Read,
+                ReceiptThread::Thread(root.clone()),
+                last.into(),
+            )
+            .await;
+    }
+    emit.send(MatrixEvent::Thread {
+        room: room_id.to_string(),
+        root: root.to_string(),
+        messages,
+    });
+}
+
+/// Shows again what is on the screen after something was sent.
+async fn refresh(client: &Client, room: &Room, thread: Option<&OwnedEventId>, emit: &Emit) {
+    let id = room.room_id().to_owned();
+    show_room(client, &id, emit).await;
+    if let Some(root) = thread {
+        show_thread(client, &id, root, emit).await;
+    }
+}
+
+fn event_id(id: &str) -> Result<OwnedEventId, String> {
+    OwnedEventId::try_from(id).map_err(error_text)
+}
+
 async fn handle(
     client: &Client,
     command: MatrixCmd,
-    open: &mut Option<OwnedRoomId>,
+    open: &mut Open,
     emit: &Emit,
 ) -> Result<(), String> {
     match command {
         MatrixCmd::OpenRoom(id) => {
             let id = OwnedRoomId::try_from(id.as_str()).map_err(error_text)?;
-            *open = Some(id.clone());
+            *open = Open {
+                room: Some(id.clone()),
+                thread: None,
+            };
             show_room(client, &id, emit).await;
         }
-        MatrixCmd::CloseRoom => *open = None,
-        MatrixCmd::Send { room, text } => {
-            let target = room_of(client, &room)?;
-            target
-                .send(RoomMessageEventContent::text_plain(text))
-                .await
-                .map_err(error_text)?;
-            show_room(client, &target.room_id().to_owned(), emit).await;
+        MatrixCmd::CloseRoom => *open = Open::default(),
+        MatrixCmd::OpenThread { room, root } => {
+            let id = OwnedRoomId::try_from(room.as_str()).map_err(error_text)?;
+            let root = event_id(&root)?;
+            open.thread = Some(root.clone());
+            show_thread(client, &id, &root, emit).await;
         }
-        MatrixCmd::SendFile { room, path } => {
+        MatrixCmd::CloseThread => open.thread = None,
+        MatrixCmd::Send { room, text, thread } => {
+            let target = room_of(client, &room)?;
+            let mut content = RoomMessageEventContent::text_plain(text);
+            let root = thread.as_deref().map(event_id).transpose()?;
+            if let Some(root) = &root {
+                // Apps without threads show it as an answer to the newest one.
+                let newest = thread_answers(&target, root, 1)
+                    .await
+                    .ok()
+                    .and_then(|answers| {
+                        answers
+                            .last()
+                            .and_then(|e| e.event_id())
+                            .map(|id| id.to_owned())
+                    })
+                    .unwrap_or_else(|| root.clone());
+                content.relates_to = Some(Relation::Thread(Thread::plain(root.clone(), newest)));
+            }
+            target.send(content).await.map_err(error_text)?;
+            refresh(client, &target, root.as_ref(), emit).await;
+        }
+        MatrixCmd::SendFile { room, path, thread } => {
             let target = room_of(client, &room)?;
             let data = std::fs::read(&path).map_err(|e| e.to_string())?;
             let name = path
@@ -605,16 +843,22 @@ async fn handle(
             let mime: mime::Mime = crate::client::mime_for(&name)
                 .parse()
                 .unwrap_or(mime::APPLICATION_OCTET_STREAM);
+            let root = thread.as_deref().map(event_id).transpose()?;
+            let mut config = matrix_sdk::attachment::AttachmentConfig::new();
+            if let Some(root) = &root {
+                use matrix_sdk::room::reply::{EnforceThread, Reply};
+                use matrix_sdk::ruma::events::room::message::{AddMentions, ReplyWithinThread};
+                config.reply = Some(Reply {
+                    event_id: root.clone(),
+                    enforce_thread: EnforceThread::Threaded(ReplyWithinThread::No),
+                    add_mentions: AddMentions::No,
+                });
+            }
             target
-                .send_attachment(
-                    name,
-                    &mime,
-                    data,
-                    matrix_sdk::attachment::AttachmentConfig::new(),
-                )
+                .send_attachment(name, &mime, data, config)
                 .await
                 .map_err(error_text)?;
-            show_room(client, &target.room_id().to_owned(), emit).await;
+            refresh(client, &target, root.as_ref(), emit).await;
         }
         MatrixCmd::SaveFile { room, event, path } => {
             let target = room_of(client, &room)?;
@@ -692,8 +936,8 @@ async fn handle(
         MatrixCmd::Leave(id) => {
             let room = room_of(client, &id)?;
             room.leave().await.map_err(error_text)?;
-            if open.as_ref().is_some_and(|o| o.as_str() == id) {
-                *open = None;
+            if open.room.as_ref().is_some_and(|o| o.as_str() == id) {
+                *open = Open::default();
             }
             emit.send(MatrixEvent::Rooms(rooms(client).await));
         }
@@ -756,9 +1000,22 @@ async fn handle(
                 .await
                 .map_err(|_| t("native.matrixRecoveryFailed"))?;
             emit.send(MatrixEvent::Notice(t("native.matrixRecovered")));
-            if let Some(room) = open.clone() {
+            if let Some(room) = open.room.clone() {
                 show_room(client, &room, emit).await;
+                if let Some(root) = &open.thread {
+                    show_thread(client, &room, root, emit).await;
+                }
             }
+        }
+        MatrixCmd::VerifyStart { user } => matrix_verify::start(client, user, emit).await?,
+        MatrixCmd::VerifyAccept { user, flow } => {
+            matrix_verify::accept(client, &user, &flow).await?
+        }
+        MatrixCmd::VerifyConfirm { user, flow, same } => {
+            matrix_verify::confirm(client, &user, &flow, same).await?
+        }
+        MatrixCmd::VerifyCancel { user, flow } => {
+            matrix_verify::cancel(client, &user, &flow).await?
         }
         MatrixCmd::Login { .. }
         | MatrixCmd::LoginSso { .. }
@@ -817,5 +1074,32 @@ mod tests {
         assert_eq!(clean_server("http://example.org"), None);
         assert!(clean_server("http://localhost:8008").is_some());
         assert_eq!(clean_server(""), None);
+    }
+}
+
+#[cfg(test)]
+mod thread_tests {
+    use super::*;
+
+    #[test]
+    fn answers_are_counted_for_the_first_message() {
+        let message = |id: &str, thread: Option<&str>, replies: u64| MatrixMessage {
+            id: id.into(),
+            thread: thread.map(str::to_string),
+            replies,
+            ..Default::default()
+        };
+        let mut messages = vec![
+            message("$a", None, 0),
+            message("$b", Some("$a"), 0),
+            message("$c", Some("$a"), 0),
+            // The server already knows of five answers, three of them older.
+            message("$d", None, 5),
+            message("$e", Some("$d"), 0),
+            message("$f", None, 0),
+        ];
+        count_answers(&mut messages);
+        let replies: Vec<u64> = messages.iter().map(|m| m.replies).collect();
+        assert_eq!(replies, [2, 0, 0, 5, 0, 0]);
     }
 }
