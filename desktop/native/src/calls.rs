@@ -33,7 +33,8 @@ use rtc::{
     },
     rtp::codec::h264::H264Packet,
     rtp_transceiver::rtp_sender::{
-        RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
+        RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
+        RtpCodecKind,
     },
 };
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
@@ -138,9 +139,19 @@ pub struct Shared {
 }
 
 enum Command {
-    Offer { peer: String, ice: Vec<IceServer> },
-    RemoteOffer { peer: String, sdp: String, ice: Vec<IceServer> },
-    RemoteAnswer { peer: String, sdp: String },
+    Offer {
+        peer: String,
+        ice: Vec<IceServer>,
+    },
+    RemoteOffer {
+        peer: String,
+        sdp: String,
+        ice: Vec<IceServer>,
+    },
+    RemoteAnswer {
+        peer: String,
+        sdp: String,
+    },
     ClosePeer(String),
     SetVideo(Option<VideoKind>),
     Stop,
@@ -187,16 +198,26 @@ impl Engine {
 
     /// Connect to a member (this side offers).
     pub fn offer(&self, peer: &str, ice: Vec<IceServer>) {
-        let _ = self.commands.send(Command::Offer { peer: peer.into(), ice });
+        let _ = self.commands.send(Command::Offer {
+            peer: peer.into(),
+            ice,
+        });
     }
 
     /// A member's offer arrived (already verified): answer it.
     pub fn remote_offer(&self, peer: &str, sdp: String, ice: Vec<IceServer>) {
-        let _ = self.commands.send(Command::RemoteOffer { peer: peer.into(), sdp, ice });
+        let _ = self.commands.send(Command::RemoteOffer {
+            peer: peer.into(),
+            sdp,
+            ice,
+        });
     }
 
     pub fn remote_answer(&self, peer: &str, sdp: String) {
-        let _ = self.commands.send(Command::RemoteAnswer { peer: peer.into(), sdp });
+        let _ = self.commands.send(Command::RemoteAnswer {
+            peer: peer.into(),
+            sdp,
+        });
     }
 
     pub fn close_peer(&self, peer: &str) {
@@ -293,7 +314,13 @@ async fn run(
                 let data = Bytes::from(packet);
                 let peers: Vec<Arc<Peer>> = context.peers.lock().await.values().cloned().collect();
                 for peer in peers {
-                    write_sample(&peer.audio, &peer.audio_sender, data.clone(), Duration::from_millis(20)).await;
+                    write_sample(
+                        &peer.audio,
+                        &peer.audio_sender,
+                        data.clone(),
+                        Duration::from_millis(20),
+                    )
+                    .await;
                 }
             }
         });
@@ -322,7 +349,10 @@ async fn run(
                 tokio::spawn(async move {
                     if let Err(e) = offer(&context, &peer, ice).await {
                         crate::log::warn(&format!("call offer: {e}"));
-                        context.emit(EngineEvent::State { peer, state: PeerState::Failed });
+                        context.emit(EngineEvent::State {
+                            peer,
+                            state: PeerState::Failed,
+                        });
                     }
                 });
             }
@@ -331,7 +361,10 @@ async fn run(
                 tokio::spawn(async move {
                     if let Err(e) = answer(&context, &peer, sdp, ice).await {
                         crate::log::warn(&format!("call answer: {e}"));
-                        context.emit(EngineEvent::State { peer, state: PeerState::Failed });
+                        context.emit(EngineEvent::State {
+                            peer,
+                            state: PeerState::Failed,
+                        });
                     }
                 });
             }
@@ -388,7 +421,12 @@ async fn run(
     }
 }
 
-async fn write_sample(track: &Arc<TrackLocalStaticSample>, sender: &Arc<dyn RtpSender>, data: Bytes, duration: Duration) {
+async fn write_sample(
+    track: &Arc<TrackLocalStaticSample>,
+    sender: &Arc<dyn RtpSender>,
+    data: Bytes,
+    duration: Duration,
+) {
     let Some(ssrc) = track.ssrcs().await.first().copied() else {
         return;
     };
@@ -421,7 +459,6 @@ fn audio_codec() -> RTCRtpCodecParameters {
             rtcp_feedback: vec![],
         },
         payload_type: 111,
-        ..Default::default()
     }
 }
 
@@ -431,16 +468,23 @@ fn video_codec() -> RTCRtpCodecParameters {
             mime_type: MIME_TYPE_H264.to_owned(),
             clock_rate: 90_000,
             channels: 0,
-            sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f".to_owned(),
+            sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
+                .to_owned(),
             rtcp_feedback: vec![],
         },
         payload_type: 102,
-        ..Default::default()
     }
 }
 
-fn local_track(kind: RtpCodecKind, codec: &RTCRtpCodecParameters) -> Result<Arc<TrackLocalStaticSample>, String> {
-    let name = if kind == RtpCodecKind::Audio { "audio" } else { "video" };
+fn local_track(
+    kind: RtpCodecKind,
+    codec: &RTCRtpCodecParameters,
+) -> Result<Arc<TrackLocalStaticSample>, String> {
+    let name = if kind == RtpCodecKind::Audio {
+        "audio"
+    } else {
+        "video"
+    };
     TrackLocalStaticSample::new(
         Instant::now(),
         MediaStreamTrack::new(
@@ -486,7 +530,9 @@ impl PeerConnectionEventHandler for Handler {
             RTCPeerConnectionState::Connected => PeerState::Connected,
             RTCPeerConnectionState::Disconnected => PeerState::Lost,
             RTCPeerConnectionState::Failed => PeerState::Failed,
-            RTCPeerConnectionState::Connecting | RTCPeerConnectionState::New => PeerState::Connecting,
+            RTCPeerConnectionState::Connecting | RTCPeerConnectionState::New => {
+                PeerState::Connecting
+            }
             _ => return,
         };
         self.context.emit(EngineEvent::State {
@@ -506,12 +552,21 @@ impl PeerConnectionEventHandler for Handler {
     }
 }
 
-async fn new_peer(context: &Arc<Context>, peer_id: &str, ice: Vec<IceServer>, offerer: bool) -> Result<Arc<Peer>, String> {
+async fn new_peer(
+    context: &Arc<Context>,
+    peer_id: &str,
+    ice: Vec<IceServer>,
+    offerer: bool,
+) -> Result<Arc<Peer>, String> {
     let fail = |e: webrtc::error::Error| e.to_string();
     let (audio_codec, video_codec) = (audio_codec(), video_codec());
     let mut media = MediaEngine::default();
-    media.register_codec(audio_codec.clone(), RtpCodecKind::Audio).map_err(fail)?;
-    media.register_codec(video_codec.clone(), RtpCodecKind::Video).map_err(fail)?;
+    media
+        .register_codec(audio_codec.clone(), RtpCodecKind::Audio)
+        .map_err(fail)?;
+    media
+        .register_codec(video_codec.clone(), RtpCodecKind::Video)
+        .map_err(fail)?;
     let registry = register_default_interceptors(Registry::new(), &mut media).map_err(fail)?;
     let config = RTCConfigurationBuilder::new()
         .with_ice_servers(
@@ -520,7 +575,6 @@ async fn new_peer(context: &Arc<Context>, peer_id: &str, ice: Vec<IceServer>, of
                     urls: s.urls,
                     username: s.username,
                     credential: s.credential,
-                    ..Default::default()
                 })
                 .collect(),
         )
@@ -544,8 +598,14 @@ async fn new_peer(context: &Arc<Context>, peer_id: &str, ice: Vec<IceServer>, of
 
     let audio = local_track(RtpCodecKind::Audio, &audio_codec)?;
     let video = local_track(RtpCodecKind::Video, &video_codec)?;
-    let audio_sender = pc.add_track(audio.clone() as Arc<dyn TrackLocal>).await.map_err(fail)?;
-    let video_sender = pc.add_track(video.clone() as Arc<dyn TrackLocal>).await.map_err(fail)?;
+    let audio_sender = pc
+        .add_track(audio.clone() as Arc<dyn TrackLocal>)
+        .await
+        .map_err(fail)?;
+    let video_sender = pc
+        .add_track(video.clone() as Arc<dyn TrackLocal>)
+        .await
+        .map_err(fail)?;
     let channel = pc
         .create_data_channel(
             "control",
@@ -566,7 +626,8 @@ async fn new_peer(context: &Arc<Context>, peer_id: &str, ice: Vec<IceServer>, of
                         send_video_state(&channel, shown).await;
                     }
                     DataChannelEvent::OnMessage(message) => {
-                        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&message.data) else {
+                        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&message.data)
+                        else {
                             continue;
                         };
                         if value["type"] == "video" {
@@ -576,7 +637,10 @@ async fn new_peer(context: &Arc<Context>, peer_id: &str, ice: Vec<IceServer>, of
                                     frames.remove(&peer);
                                 }
                             }
-                            context.emit(EngineEvent::RemoteVideo { peer: peer.clone(), video });
+                            context.emit(EngineEvent::RemoteVideo {
+                                peer: peer.clone(),
+                                video,
+                            });
                         }
                     }
                     DataChannelEvent::OnClose => break,
@@ -595,7 +659,11 @@ async fn new_peer(context: &Arc<Context>, peer_id: &str, ice: Vec<IceServer>, of
         offerer,
         gathered,
     });
-    let old = context.peers.lock().await.insert(peer_id.to_string(), peer.clone());
+    let old = context
+        .peers
+        .lock()
+        .await
+        .insert(peer_id.to_string(), peer.clone());
     if let Some(old) = old {
         let _ = old.pc.close().await;
     }
@@ -620,7 +688,8 @@ fn local_addresses() -> Vec<String> {
 }
 
 async fn send_video_state(channel: &Arc<dyn DataChannel>, video: Option<VideoKind>) {
-    let text = serde_json::json!({ "type": "video", "video": video.map(VideoKind::name) }).to_string();
+    let text =
+        serde_json::json!({ "type": "video", "video": video.map(VideoKind::name) }).to_string();
     let _ = channel.send_text(&text).await;
 }
 
@@ -636,8 +705,15 @@ async fn local_sdp(peer: &Peer) -> Result<String, String> {
 
 async fn offer(context: &Arc<Context>, peer_id: &str, ice: Vec<IceServer>) -> Result<(), String> {
     let peer = new_peer(context, peer_id, ice, true).await?;
-    let offer = peer.pc.create_offer(None).await.map_err(|e| e.to_string())?;
-    peer.pc.set_local_description(offer).await.map_err(|e| e.to_string())?;
+    let offer = peer
+        .pc
+        .create_offer(None)
+        .await
+        .map_err(|e| e.to_string())?;
+    peer.pc
+        .set_local_description(offer)
+        .await
+        .map_err(|e| e.to_string())?;
     let sdp = local_sdp(&peer).await?;
     context.emit(EngineEvent::Local {
         peer: peer_id.to_string(),
@@ -647,12 +723,27 @@ async fn offer(context: &Arc<Context>, peer_id: &str, ice: Vec<IceServer>) -> Re
     Ok(())
 }
 
-async fn answer(context: &Arc<Context>, peer_id: &str, sdp: String, ice: Vec<IceServer>) -> Result<(), String> {
+async fn answer(
+    context: &Arc<Context>,
+    peer_id: &str,
+    sdp: String,
+    ice: Vec<IceServer>,
+) -> Result<(), String> {
     let peer = new_peer(context, peer_id, ice, false).await?;
     let offer = RTCSessionDescription::offer(sdp).map_err(|e| e.to_string())?;
-    peer.pc.set_remote_description(offer).await.map_err(|e| e.to_string())?;
-    let answer = peer.pc.create_answer(None).await.map_err(|e| e.to_string())?;
-    peer.pc.set_local_description(answer).await.map_err(|e| e.to_string())?;
+    peer.pc
+        .set_remote_description(offer)
+        .await
+        .map_err(|e| e.to_string())?;
+    let answer = peer
+        .pc
+        .create_answer(None)
+        .await
+        .map_err(|e| e.to_string())?;
+    peer.pc
+        .set_local_description(answer)
+        .await
+        .map_err(|e| e.to_string())?;
     let sdp = local_sdp(&peer).await?;
     context.emit(EngineEvent::Local {
         peer: peer_id.to_string(),
@@ -684,12 +775,18 @@ fn level_of(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return 0.0;
     }
-    (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt().min(1.0)
+    (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32)
+        .sqrt()
+        .min(1.0)
 }
 
 /// Opens the microphone and the speakers; both run on their own thread
 /// until `stop` is set.
-fn start_sound(context: Arc<Context>, packets: UnboundedSender<Vec<u8>>, stop: Arc<AtomicBool>) -> Result<(), String> {
+fn start_sound(
+    context: Arc<Context>,
+    packets: UnboundedSender<Vec<u8>>,
+    stop: Arc<AtomicBool>,
+) -> Result<(), String> {
     let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
     std::thread::Builder::new()
         .name("seres-call-sound".into())
@@ -718,7 +815,10 @@ fn start_sound(context: Arc<Context>, packets: UnboundedSender<Vec<u8>>, stop: A
         .map_err(|_| crate::i18n::t("call.noMicrophone"))?
 }
 
-fn microphone(context: Arc<Context>, packets: UnboundedSender<Vec<u8>>) -> Result<cpal::Stream, String> {
+fn microphone(
+    context: Arc<Context>,
+    packets: UnboundedSender<Vec<u8>>,
+) -> Result<cpal::Stream, String> {
     let mut encoder = OpusEncoder::new(1)?;
     let mut pending: Vec<f32> = Vec::new();
     let mut rate = AUDIO_RATE;
@@ -761,7 +861,8 @@ fn speakers(context: Arc<Context>) -> Result<cpal::Stream, String> {
         out.fill(0.0);
         let frames = out.len() / channels;
         // So many samples at 48 kHz cover this buffer.
-        let needed = (frames as u64 * u64::from(AUDIO_RATE)).div_ceil(u64::from(device_rate)) as usize;
+        let needed =
+            (frames as u64 * u64::from(AUDIO_RATE)).div_ceil(u64::from(device_rate)) as usize;
         mix.clear();
         mix.resize(needed, 0.0);
         if let Ok(mut playback) = context.playback.lock() {
@@ -826,7 +927,11 @@ async fn receive_audio(track: Arc<dyn TrackRemote>, peer: String, context: Arc<C
             levels.insert(peer.clone(), level_of(&sound));
         }
         if let Ok(mut playback) = context.playback.lock() {
-            playback.entry(peer.clone()).or_default().samples.extend(sound);
+            playback
+                .entry(peer.clone())
+                .or_default()
+                .samples
+                .extend(sound);
         }
     }
 }
@@ -912,7 +1017,7 @@ async fn receive_video(track: Arc<dyn TrackRemote>, peer: String, context: Arc<C
 
 /// A source of pictures: each call gives the next one (RGBA) or None when
 /// there is no new one yet. An error ends the sharing.
-pub type FrameSource = Box<dyn FnMut() -> Result<Option<(usize, usize, Vec<u8>)>, String> + Send>;
+pub type FrameSource = Box<dyn FnMut() -> Result<Option<(usize, usize, Vec<u8>)>, String>>;
 
 /// Starts the camera or the screen capture on its own thread.
 fn start_capture(
@@ -946,17 +1051,38 @@ fn start_capture(
                 let started = Instant::now();
                 match source() {
                     Ok(Some((width, height, rgba))) => {
-                        let (width, height, rgba) = fit(width, height, rgba, if kind == VideoKind::Screen { 1600 } else { 1280 });
-                        if encoder.as_ref().is_none_or(|(_, w, h)| (*w, *h) != (width, height)) {
+                        let (width, height, rgba) = fit(
+                            width,
+                            height,
+                            rgba,
+                            if kind == VideoKind::Screen {
+                                1600
+                            } else {
+                                1280
+                            },
+                        );
+                        if encoder
+                            .as_ref()
+                            .is_none_or(|(_, w, h)| (*w, *h) != (width, height))
+                        {
                             let config = openh264::encoder::EncoderConfig::new()
-                                .bitrate(openh264::encoder::BitRate::from_bps(if kind == VideoKind::Screen { 2_500_000 } else { 1_500_000 }))
+                                .bitrate(openh264::encoder::BitRate::from_bps(
+                                    if kind == VideoKind::Screen {
+                                        2_500_000
+                                    } else {
+                                        1_500_000
+                                    },
+                                ))
                                 .max_frame_rate(openh264::encoder::FrameRate::from_hz(fps))
                                 .usage_type(if kind == VideoKind::Screen {
                                     openh264::encoder::UsageType::ScreenContentRealTime
                                 } else {
                                     openh264::encoder::UsageType::CameraVideoRealTime
                                 });
-                            match openh264::encoder::Encoder::with_api_config(openh264::OpenH264API::from_source(), config) {
+                            match openh264::encoder::Encoder::with_api_config(
+                                openh264::OpenH264API::from_source(),
+                                config,
+                            ) {
                                 Ok(new) => encoder = Some((new, width, height)),
                                 Err(e) => {
                                     context.emit(EngineEvent::VideoStopped(e.to_string()));
@@ -964,13 +1090,17 @@ fn start_capture(
                                 }
                             }
                         }
-                        let Some((encoder, _, _)) = &mut encoder else { continue };
+                        let Some((encoder, _, _)) = &mut encoder else {
+                            continue;
+                        };
                         // A full picture every two seconds, so people who join see something soon.
                         if last_key.elapsed() >= Duration::from_secs(2) {
                             encoder.force_intra_frame();
                             last_key = Instant::now();
                         }
-                        let yuv = openh264::formats::YUVBuffer::from_rgb_source(openh264::formats::RgbaSliceU8::new(&rgba, (width, height)));
+                        let yuv = openh264::formats::YUVBuffer::from_rgb_source(
+                            openh264::formats::RgbaSliceU8::new(&rgba, (width, height)),
+                        );
                         if let Ok(bits) = encoder.encode(&yuv) {
                             let data = bits.to_vec();
                             if !data.is_empty() {
@@ -1005,7 +1135,13 @@ fn start_capture(
         .map_err(|e| e.to_string())?;
     ready_rx
         .recv_timeout(Duration::from_secs(10))
-        .map_err(|_| crate::i18n::t(if kind == VideoKind::Camera { "call.noCamera" } else { "call.noScreen" }))??;
+        .map_err(|_| {
+            crate::i18n::t(if kind == VideoKind::Camera {
+                "call.noCamera"
+            } else {
+                "call.noScreen"
+            })
+        })??;
     Ok(stop)
 }
 
@@ -1043,8 +1179,14 @@ mod tests {
 
     #[test]
     fn video_kinds_have_the_names_of_the_website() {
-        assert_eq!(VideoKind::parse(&serde_json::json!("camera")), Some(VideoKind::Camera));
-        assert_eq!(VideoKind::parse(&serde_json::json!("screen")), Some(VideoKind::Screen));
+        assert_eq!(
+            VideoKind::parse(&serde_json::json!("camera")),
+            Some(VideoKind::Camera)
+        );
+        assert_eq!(
+            VideoKind::parse(&serde_json::json!("screen")),
+            Some(VideoKind::Screen)
+        );
         assert_eq!(VideoKind::parse(&serde_json::Value::Null), None);
         assert_eq!(VideoKind::Screen.name(), "screen");
     }

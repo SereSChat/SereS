@@ -115,7 +115,12 @@ impl Client {
     }
 
     /// Encrypts like a normal message and lets the server send it at `send_at` (RFC 3339).
-    pub fn schedule(&mut self, chat_id: &str, content: &Content, send_at: &str) -> Result<(), String> {
+    pub fn schedule(
+        &mut self,
+        chat_id: &str,
+        content: &Content,
+        send_at: &str,
+    ) -> Result<(), String> {
         let body = serde_json::to_vec(content).map_err(|e| e.to_string())?;
         for attempt in 0..2 {
             let members = self.members_for_encryption(chat_id)?;
@@ -202,7 +207,8 @@ impl Client {
     }
 
     pub fn upload_avatar(&mut self, name: &str, data: Vec<u8>) -> ApiResult<Value> {
-        self.api.upload_form("/api/upload_avatar", "avatar_img", name, data)
+        self.api
+            .upload_form("/api/upload_avatar", "avatar_img", name, data)
     }
 
     pub fn avatar(&mut self, username: &str) -> Option<Vec<u8>> {
@@ -248,8 +254,8 @@ impl Client {
         let salt = crypto::new_salt();
         let new_keys = crypto::derive_account_keys(new, &salt, crypto::DEFAULT_ITERATIONS)
             .map_err(|e| e.to_string())?;
-        let enc_private =
-            crypto::encrypt_private_keys(&identity, &*new_keys.wrap_key).map_err(|e| e.to_string())?;
+        let enc_private = crypto::encrypt_private_keys(&identity, &*new_keys.wrap_key)
+            .map_err(|e| e.to_string())?;
         self.api
             .post(
                 "/api/change_password",
@@ -453,9 +459,14 @@ impl Client {
         };
         let image = data["image"].as_str().filter(|s| {
             s.len() <= PREVIEW_IMAGE_LIMIT
-                && ["data:image/png;base64,", "data:image/jpeg;base64,", "data:image/webp;base64,", "data:image/gif;base64,"]
-                    .iter()
-                    .any(|prefix| s.starts_with(prefix))
+                && [
+                    "data:image/png;base64,",
+                    "data:image/jpeg;base64,",
+                    "data:image/webp;base64,",
+                    "data:image/gif;base64,",
+                ]
+                .iter()
+                .any(|prefix| s.starts_with(prefix))
         });
         Some(json!({
             "url": url,
@@ -471,7 +482,10 @@ impl Client {
 
 impl Client {
     /// The calls I am part of, and the offers/answers sent to me since `after`.
-    pub fn calls_poll(&mut self, after: i64) -> ApiResult<(Vec<crate::models::CallInfo>, Vec<crate::models::CallSignal>)> {
+    pub fn calls_poll(
+        &mut self,
+        after: i64,
+    ) -> ApiResult<(Vec<crate::models::CallInfo>, Vec<crate::models::CallSignal>)> {
         let data = self.api.get(&format!("/api/calls?after={after}"))?;
         Ok((
             serde_json::from_value(data["calls"].clone()).unwrap_or_default(),
@@ -489,30 +503,45 @@ impl Client {
 
     /// Calls everyone in the chat, or joins the call running there.
     pub fn call_start(&mut self, chat_id: &str) -> ApiResult<crate::models::CallInfo> {
-        let data = self.api.post(&format!("/api/chats/{}/call", enc(chat_id)), &json!({}))?;
+        let data = self
+            .api
+            .post(&format!("/api/chats/{}/call", enc(chat_id)), &json!({}))?;
         Self::call_from(&data)
     }
 
     pub fn call_answer(&mut self, call_id: &str) -> ApiResult<crate::models::CallInfo> {
-        let data = self.api.post(&format!("/api/calls/{}/answer", enc(call_id)), &json!({}))?;
+        let data = self
+            .api
+            .post(&format!("/api/calls/{}/answer", enc(call_id)), &json!({}))?;
         Self::call_from(&data)
     }
 
     pub fn call_decline(&mut self, call_id: &str) {
-        let _ = self.api.post(&format!("/api/calls/{}/decline", enc(call_id)), &json!({}));
+        let _ = self
+            .api
+            .post(&format!("/api/calls/{}/decline", enc(call_id)), &json!({}));
     }
 
     pub fn call_leave(&mut self, call_id: &str) {
-        let _ = self.api.post(&format!("/api/calls/{}/leave", enc(call_id)), &json!({}));
+        let _ = self
+            .api
+            .post(&format!("/api/calls/{}/leave", enc(call_id)), &json!({}));
     }
 
     /// More people: the server makes a group with everyone and calls it.
-    pub fn call_add(&mut self, call_id: &str, usernames: &[String]) -> ApiResult<(String, crate::models::CallInfo)> {
+    pub fn call_add(
+        &mut self,
+        call_id: &str,
+        usernames: &[String],
+    ) -> ApiResult<(String, crate::models::CallInfo)> {
         let data = self.api.post(
             &format!("/api/calls/{}/add", enc(call_id)),
             &json!({ "usernames": usernames }),
         )?;
-        Ok((data["chat_id"].as_str().unwrap_or_default().to_string(), Self::call_from(&data)?))
+        Ok((
+            data["chat_id"].as_str().unwrap_or_default().to_string(),
+            Self::call_from(&data)?,
+        ))
     }
 
     /// STUN/TURN servers with a login that is valid for an hour.
@@ -524,19 +553,34 @@ impl Client {
             .map(|server| crate::calls::IceServer {
                 urls: match &server["urls"] {
                     Value::String(url) => vec![url.clone()],
-                    Value::Array(urls) => urls.iter().filter_map(|u| u.as_str().map(str::to_string)).collect(),
+                    Value::Array(urls) => urls
+                        .iter()
+                        .filter_map(|u| u.as_str().map(str::to_string))
+                        .collect(),
                     _ => Vec::new(),
                 },
                 username: server["username"].as_str().unwrap_or_default().to_string(),
-                credential: server["credential"].as_str().unwrap_or_default().to_string(),
+                credential: server["credential"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
             })
             .filter(|server| !server.urls.is_empty())
             .collect())
     }
 
     /// Signs my offer or answer and hands it to the server for this member.
-    pub fn call_signal(&mut self, call_id: &str, to: &str, kind: &str, sdp: &str) -> Result<(), String> {
-        let identity = self.identity.as_ref().ok_or_else(|| t("login.unlockFailed"))?;
+    pub fn call_signal(
+        &mut self,
+        call_id: &str,
+        to: &str,
+        kind: &str,
+        sdp: &str,
+    ) -> Result<(), String> {
+        let identity = self
+            .identity
+            .as_ref()
+            .ok_or_else(|| t("login.unlockFailed"))?;
         let sig = crypto::sign_call(identity, call_id, to, kind, sdp);
         self.api
             .post(
@@ -567,15 +611,27 @@ mod link_tests {
 
     #[test]
     fn finds_the_first_link() {
-        assert_eq!(first_url("look at https://example.com/a?b=1, nice").as_deref(), Some("https://example.com/a?b=1"));
-        assert_eq!(first_url("(https://example.com).").as_deref(), Some("https://example.com"));
+        assert_eq!(
+            first_url("look at https://example.com/a?b=1, nice").as_deref(),
+            Some("https://example.com/a?b=1")
+        );
+        assert_eq!(
+            first_url("(https://example.com).").as_deref(),
+            Some("https://example.com")
+        );
         assert_eq!(first_url("no link here https://"), None);
     }
 
     #[test]
     fn host_of_a_link() {
-        assert_eq!(url_host("https://www.Example.com:8443/x").as_deref(), Some("example.com"));
-        assert_eq!(url_host("https://user@example.org?x").as_deref(), Some("example.org"));
+        assert_eq!(
+            url_host("https://www.Example.com:8443/x").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            url_host("https://user@example.org?x").as_deref(),
+            Some("example.org")
+        );
         assert_eq!(url_host("nothing"), None);
     }
 }

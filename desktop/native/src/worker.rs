@@ -56,7 +56,10 @@ pub enum Cmd {
     /// Search the messages of all chats (empty text stops the search).
     SearchAll(String),
     /// Open a chat at one message (a hit of the search).
-    OpenChatAt { chat_id: String, message_id: String },
+    OpenChatAt {
+        chat_id: String,
+        message_id: String,
+    },
     Send {
         chat_id: String,
         text: String,
@@ -200,9 +203,16 @@ pub enum Cmd {
         message_id: String,
     },
     /// Download and decode a voice message or sound file for playing.
-    LoadVoice { chat_id: String, file: crate::models::FileRef },
+    LoadVoice {
+        chat_id: String,
+        file: crate::models::FileRef,
+    },
     /// Send a recorded voice message (WAV file, length in seconds).
-    SendVoice { chat_id: String, wav: Vec<u8>, seconds: f64 },
+    SendVoice {
+        chat_id: String,
+        wav: Vec<u8>,
+        seconds: f64,
+    },
     CallStart(String),
     CallAnswer(String),
     CallDecline(String),
@@ -652,7 +662,10 @@ impl Worker {
             Cmd::CloseChat => self.current = None,
             Cmd::LoadOlder => self.load_older(),
             Cmd::SearchAll(query) => self.start_search(query),
-            Cmd::OpenChatAt { chat_id, message_id } => {
+            Cmd::OpenChatAt {
+                chat_id,
+                message_id,
+            } => {
                 self.open_chat(chat_id);
                 // Load further back until the message is there.
                 for _ in 0..(SEARCH_DEPTH / 50) {
@@ -890,7 +903,11 @@ impl Worker {
             Cmd::MuteUser { username, muted } => {
                 match self.client.mute_user(&username, muted) {
                     Ok(_) => self.emit(Event::Toast(tf(
-                        if muted { "profile.muted" } else { "profile.unmuted" },
+                        if muted {
+                            "profile.muted"
+                        } else {
+                            "profile.unmuted"
+                        },
                         &[("name", &username)],
                     ))),
                     Err(e) => self.emit(Event::Toast(e.message)),
@@ -993,7 +1010,11 @@ impl Worker {
             }
             Cmd::LoadInvite { renew } => match self.client.invite_token(renew) {
                 Ok(token) => {
-                    let url = format!("{}/?invite={}", self.client.api.base(), crate::api::enc(&token));
+                    let url = format!(
+                        "{}/?invite={}",
+                        self.client.api.base(),
+                        crate::api::enc(&token)
+                    );
                     self.emit(Event::Invite(url));
                 }
                 Err(e) => self.emit(Event::Toast(e.message)),
@@ -1076,7 +1097,9 @@ impl Worker {
                 password,
                 code,
             } => {
-                let result = self.client.twofa_remove(passkey.as_deref(), &password, &code);
+                let result = self
+                    .client
+                    .twofa_remove(passkey.as_deref(), &password, &code);
                 self.emit(Event::FormResult {
                     form: Form::Twofa,
                     result: result.map(|_| t("twofa.removed")),
@@ -1152,7 +1175,8 @@ impl Worker {
             }
             Cmd::ShareLocation { chat_id, live } => match platform::current_location() {
                 Ok((lat, lng, acc)) => {
-                    let until = live.map(|seconds| chrono::Utc::now() + chrono::Duration::seconds(seconds));
+                    let until =
+                        live.map(|seconds| chrono::Utc::now() + chrono::Duration::seconds(seconds));
                     let content = Content {
                         location: Some(serde_json::json!({
                             "lat": (lat * 1e6).round() / 1e6,
@@ -1172,7 +1196,9 @@ impl Worker {
                                 self.live.push((chat_id.clone(), id, until, Instant::now()));
                                 self.emit_live();
                             }
-                            self.emit(Event::Sent { chat_id: chat_id.clone() });
+                            self.emit(Event::Sent {
+                                chat_id: chat_id.clone(),
+                            });
                             if self.current.as_ref().is_some_and(|c| c.id == chat_id) {
                                 self.sync_current();
                             }
@@ -1186,7 +1212,10 @@ impl Worker {
                     result: Err(e),
                 }),
             },
-            Cmd::StopLive { chat_id, message_id } => {
+            Cmd::StopLive {
+                chat_id,
+                message_id,
+            } => {
                 self.live.retain(|(_, id, _, _)| *id != message_id);
                 self.emit_live();
                 let content = Content {
@@ -1203,9 +1232,16 @@ impl Worker {
                     .download_file(&chat_id, &file)
                     .and_then(|bytes| crate::audio::decode(bytes, &file.name))
                     .map(std::sync::Arc::new);
-                self.emit(Event::Voice { file_id: file.id, sound });
+                self.emit(Event::Voice {
+                    file_id: file.id,
+                    sound,
+                });
             }
-            Cmd::SendVoice { chat_id, wav, seconds } => {
+            Cmd::SendVoice {
+                chat_id,
+                wav,
+                seconds,
+            } => {
                 let name = format!("{}.wav", t("voice.fileName"));
                 match self.client.upload_file(&chat_id, &name, &wav) {
                     Ok(mut file) => {
@@ -1237,7 +1273,12 @@ impl Worker {
                         .unwrap_or_default()
                 });
                 let url = format!("https://tile.openstreetmap.org/{zoom}/{x}/{y}.png");
-                if let Ok(bytes) = http.get(url).send().and_then(|r| r.error_for_status()).and_then(|r| r.bytes()) {
+                if let Ok(bytes) = http
+                    .get(url)
+                    .send()
+                    .and_then(|r| r.error_for_status())
+                    .and_then(|r| r.bytes())
+                {
                     self.emit(Event::Image {
                         file_id: format!("tile-{zoom}-{x}-{y}"),
                         bytes: bytes.to_vec(),
@@ -1547,7 +1588,9 @@ impl Worker {
 
     /// Looks through the next chat of a running search.
     fn search_step(&mut self) {
-        let Some(mut job) = self.search.take() else { return };
+        let Some(mut job) = self.search.take() else {
+            return;
+        };
         let Some((chat_id, chat_name)) = job.chats.pop_front() else {
             return;
         };
@@ -1560,14 +1603,19 @@ impl Worker {
             self.index.insert(chat_id.clone(), (Instant::now(), rows));
         }
         if let Some((_, rows)) = self.index.get(&chat_id) {
-            job.hits.extend(rows.iter().filter(|r| r.lower.contains(&job.query)).take(20).map(|r| SearchHit {
-                chat_id: chat_id.clone(),
-                chat_name: chat_name.clone(),
-                message_id: r.id.clone(),
-                sender: r.sender.clone(),
-                text: r.text.clone(),
-                created_at: r.created_at.clone(),
-            }));
+            job.hits.extend(
+                rows.iter()
+                    .filter(|r| r.lower.contains(&job.query))
+                    .take(20)
+                    .map(|r| SearchHit {
+                        chat_id: chat_id.clone(),
+                        chat_name: chat_name.clone(),
+                        message_id: r.id.clone(),
+                        sender: r.sender.clone(),
+                        text: r.text.clone(),
+                        created_at: r.created_at.clone(),
+                    }),
+            );
         }
         let running = !job.chats.is_empty();
         job.hits.sort_by(|a, b| b.created_at.cmp(&a.created_at));
@@ -1608,13 +1656,18 @@ impl Worker {
                     if let Some(poll) = &content.poll {
                         parts.push(poll["question"].as_str().unwrap_or_default().to_string());
                         if let Some(options) = poll["options"].as_array() {
-                            parts.extend(options.iter().filter_map(|o| o.as_str().map(str::to_string)));
+                            parts.extend(
+                                options
+                                    .iter()
+                                    .filter_map(|o| o.as_str().map(str::to_string)),
+                            );
                         }
                     }
                     if let Some(file) = content.file.as_ref().filter(|f| f.kind != "voice") {
                         parts.push(file.name.clone());
                     }
-                    if let Some(title) = content.preview.as_ref().and_then(|p| p["title"].as_str()) {
+                    if let Some(title) = content.preview.as_ref().and_then(|p| p["title"].as_str())
+                    {
                         parts.push(title.to_string());
                     }
                 }
@@ -1755,7 +1808,9 @@ impl Worker {
                 }
                 if content.kind.as_deref() == Some("location") {
                     if let (Some(target), Some(sender)) = (&content.target, &message.sender_id) {
-                        let entry = lives.entry(target.clone()).or_insert_with(|| (sender.clone(), None, false, String::new(), 0));
+                        let entry = lives
+                            .entry(target.clone())
+                            .or_insert_with(|| (sender.clone(), None, false, String::new(), 0));
                         if entry.0 == *sender && entry.4 <= message.seq {
                             if let (Some(lat), Some(lng)) = (content.lat, content.lng) {
                                 if lat.abs() <= 85.05 && lng.abs() <= 180.0 {
@@ -1808,7 +1863,9 @@ impl Worker {
                 // Only the one who shares may move or stop the location.
                 if row.sender_id.as_deref() == Some(sender.as_str()) {
                     let base = row.shown.content.as_ref().and_then(|c| c.location.as_ref());
-                    let fallback = base.and_then(|l| Some((l["lat"].as_f64()?, l["lng"].as_f64()?, l["acc"].as_f64())));
+                    let fallback = base.and_then(|l| {
+                        Some((l["lat"].as_f64()?, l["lng"].as_f64()?, l["acc"].as_f64()))
+                    });
                     if let Some((lat, lng, acc)) = position.or(fallback) {
                         row.live_update = Some((lat, lng, acc, *stopped, at.clone()));
                     }

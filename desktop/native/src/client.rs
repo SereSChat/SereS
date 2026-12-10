@@ -1556,7 +1556,7 @@ pub fn duration_label(seconds: i64) -> String {
     }
 }
 
-fn mime_for(name: &str) -> &'static str {
+pub fn mime_for(name: &str) -> &'static str {
     let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
         "png" => "image/png",

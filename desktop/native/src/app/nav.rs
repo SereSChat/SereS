@@ -46,19 +46,26 @@ impl SeresApp {
                 }
                 Some(None) => {}
                 None => {
-                    if self.avatar_requested.borrow_mut().insert(username.to_string()) {
+                    if self
+                        .avatar_requested
+                        .borrow_mut()
+                        .insert(username.to_string())
+                    {
                         self.send(Cmd::LoadAvatar(username.to_string()));
                     }
                 }
             }
         }
         let color = theme::avatar_color(if group { "#group" } else { name });
-        ui.painter()
-            .circle_filled(rect.center(), size / 2.0, color);
+        ui.painter().circle_filled(rect.center(), size / 2.0, color);
         ui.painter().text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
-            if group { "#".to_string() } else { initials(name) },
+            if group {
+                "#".to_string()
+            } else {
+                initials(name)
+            },
             FontId::proportional(size * 0.42),
             Color32::WHITE,
         );
@@ -100,24 +107,32 @@ impl SeresApp {
                     for (view, glyph, label, badge) in [
                         (View::Chats, icon::CHAT, t("app.tabChats"), unread),
                         (View::Friends, icon::GROUP, t("app.tabFriends"), 0),
-                        (View::Requests, icon::PERSON_ADD, t("app.tabRequests"), requests),
-                        (View::Matrix, icon::HUB, "Matrix".to_string(), 0),
+                        (
+                            View::Requests,
+                            icon::PERSON_ADD,
+                            t("app.tabRequests"),
+                            requests,
+                        ),
+                        (
+                            View::Matrix,
+                            icon::HUB,
+                            "Matrix".to_string(),
+                            self.matrix.badge(),
+                        ),
                     ] {
-                        let response = theme::icon_button_ex(
-                            ui,
-                            glyph,
-                            24.0,
-                            &label,
-                            self.nav == view,
-                            None,
-                        );
+                        let response =
+                            theme::icon_button_ex(ui, glyph, 24.0, &label, self.nav == view, None);
                         if badge > 0 {
                             let pos = response.rect.right_top() + Vec2::new(-6.0, 6.0);
                             ui.painter().circle_filled(pos, 8.0, p.own_bubble);
                             ui.painter().text(
                                 pos,
                                 egui::Align2::CENTER_CENTER,
-                                if badge > 9 { "9+".into() } else { badge.to_string() },
+                                if badge > 9 {
+                                    "9+".into()
+                                } else {
+                                    badge.to_string()
+                                },
                                 FontId::proportional(10.0),
                                 Color32::WHITE,
                             );
@@ -218,7 +233,12 @@ impl SeresApp {
             });
     }
 
-    fn list_header(&mut self, ui: &mut egui::Ui, title: &str, action: Option<(&str, String)>) -> bool {
+    pub(super) fn list_header(
+        &mut self,
+        ui: &mut egui::Ui,
+        title: &str,
+        action: Option<(&str, String)>,
+    ) -> bool {
         let mut clicked = false;
         ui.horizontal(|ui| {
             ui.add_space(6.0);
@@ -246,7 +266,11 @@ impl SeresApp {
         } else {
             t("app.chatsHeader")
         };
-        if self.list_header(ui, title.trim(), Some((icon::EDIT_SQUARE, t("newChat.button")))) {
+        if self.list_header(
+            ui,
+            title.trim(),
+            Some((icon::EDIT_SQUARE, t("newChat.button"))),
+        ) {
             self.open_new_chat();
         }
         self.search_box(ui);
@@ -308,7 +332,11 @@ impl SeresApp {
                     response.context_menu(|ui| {
                         ui.set_min_width(220.0);
                         let pinned = chat.pinned == Some(true);
-                        let label = t(if pinned { "chatMenu.unpin" } else { "chatMenu.pin" });
+                        let label = t(if pinned {
+                            "chatMenu.unpin"
+                        } else {
+                            "chatMenu.pin"
+                        });
                         if theme::menu_item(ui, icon::PUSH_PIN, &label, None).clicked() {
                             actions.push(Cmd::ChatPost {
                                 chat_id: chat.id.clone(),
@@ -349,8 +377,11 @@ impl SeresApp {
                         if !chat.is_group() {
                             if let Some(user) = &chat.other_user {
                                 let muted = chat.muted == Some(true);
-                                let label =
-                                    t(if muted { "profile.unmute" } else { "profile.mute" });
+                                let label = t(if muted {
+                                    "profile.unmute"
+                                } else {
+                                    "profile.mute"
+                                });
                                 if theme::menu_item(ui, icon::NOTIFICATIONS_OFF, &label, None)
                                     .clicked()
                                 {
@@ -372,10 +403,25 @@ impl SeresApp {
                 if query.chars().count() >= 2 && self.search_state.0 == query {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(t("search.messages")).strong().size(13.0).color(p.muted));
+                        ui.label(
+                            RichText::new(t("search.messages"))
+                                .strong()
+                                .size(13.0)
+                                .color(p.muted),
+                        );
                         if self.search_state.3 {
-                            let (done, total) = (self.search_state.1.to_string(), self.search_state.2.to_string());
-                            ui.label(RichText::new(tf("search.progress", &[("done", &done), ("total", &total)])).size(12.0).color(p.muted));
+                            let (done, total) = (
+                                self.search_state.1.to_string(),
+                                self.search_state.2.to_string(),
+                            );
+                            ui.label(
+                                RichText::new(tf(
+                                    "search.progress",
+                                    &[("done", &done), ("total", &total)],
+                                ))
+                                .size(12.0)
+                                .color(p.muted),
+                            );
                         }
                     });
                     if self.search_hits.is_empty() && !self.search_state.3 {
@@ -389,13 +435,31 @@ impl SeresApp {
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
-                                    ui.add(egui::Label::new(RichText::new(&hit.chat_name).strong().size(13.5).color(p.text)).truncate().selectable(false));
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&hit.chat_name)
+                                                .strong()
+                                                .size(13.5)
+                                                .color(p.text),
+                                        )
+                                        .truncate()
+                                        .selectable(false),
+                                    );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(RichText::new(super::format_time(&hit.created_at)).size(11.0).color(p.muted));
+                                        ui.label(
+                                            RichText::new(super::format_time(&hit.created_at))
+                                                .size(11.0)
+                                                .color(p.muted),
+                                        );
                                     });
                                 });
-                                let line = format!("{}: {}", hit.sender, hit.text.replace('\n', " "));
-                                ui.add(egui::Label::new(RichText::new(line).size(13.0).color(p.muted)).truncate().selectable(false));
+                                let line =
+                                    format!("{}: {}", hit.sender, hit.text.replace('\n', " "));
+                                ui.add(
+                                    egui::Label::new(RichText::new(line).size(13.0).color(p.muted))
+                                        .truncate()
+                                        .selectable(false),
+                                );
                             })
                             .response
                             .interact(Sense::click())
@@ -412,7 +476,10 @@ impl SeresApp {
         }
         if let Some((chat_id, message_id)) = open_hit {
             self.open_chat(chat_id.clone());
-            self.send(Cmd::OpenChatAt { chat_id, message_id });
+            self.send(Cmd::OpenChatAt {
+                chat_id,
+                message_id,
+            });
         }
         if let Some(id) = open {
             self.open_chat(id);
@@ -468,7 +535,9 @@ impl SeresApp {
                             .truncate(),
                         );
                         if chat.muted == Some(true) {
-                            ui.label(theme::icon_text(icon::NOTIFICATIONS_OFF, 15.0).color(p.muted));
+                            ui.label(
+                                theme::icon_text(icon::NOTIFICATIONS_OFF, 15.0).color(p.muted),
+                            );
                         }
                         if chat.pinned == Some(true) {
                             ui.label(theme::icon_text(icon::PUSH_PIN, 15.0).color(p.muted));
@@ -477,8 +546,16 @@ impl SeresApp {
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if let Some(m) = &chat.last_message {
-                        let color = if chat.unread > 0 { p.own_bubble } else { p.muted };
-                        ui.label(RichText::new(list_time(&m.created_at)).size(12.0).color(color));
+                        let color = if chat.unread > 0 {
+                            p.own_bubble
+                        } else {
+                            p.muted
+                        };
+                        ui.label(
+                            RichText::new(list_time(&m.created_at))
+                                .size(12.0)
+                                .color(color),
+                        );
                     }
                 });
             });
@@ -495,12 +572,19 @@ impl SeresApp {
                 } else {
                     row.preview.clone()
                 };
-                let color = if chat.typing.is_empty() { p.muted } else { p.own_bubble };
+                let color = if chat.typing.is_empty() {
+                    p.muted
+                } else {
+                    p.own_bubble
+                };
                 ui.allocate_ui_with_layout(
                     Vec2::new((ui.available_width() - 34.0).max(40.0), 20.0),
                     Layout::left_to_right(Align::Center),
                     |ui| {
-                        ui.add(egui::Label::new(RichText::new(preview).size(14.5).color(color)).truncate());
+                        ui.add(
+                            egui::Label::new(RichText::new(preview).size(14.5).color(color))
+                                .truncate(),
+                        );
                     },
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -542,7 +626,10 @@ impl SeresApp {
                         } else {
                             sub.to_string()
                         };
-                        ui.add(egui::Label::new(RichText::new(sub).size(13.0).color(p.muted)).truncate());
+                        ui.add(
+                            egui::Label::new(RichText::new(sub).size(13.0).color(p.muted))
+                                .truncate(),
+                        );
                     });
                     if !stack {
                         if let Some(add) = add_buttons.take() {
@@ -711,19 +798,6 @@ impl SeresApp {
         }
     }
 
-    fn matrix_list(&mut self, ui: &mut egui::Ui) {
-        self.list_header(ui, "Matrix", None);
-        theme::card(ui, |ui| {
-            ui.label(theme::icon_text(icon::HUB, 36.0).color(pal().accent_soft));
-            ui.label(RichText::new(t("native.matrixTitle")).strong());
-            theme::hint(ui, &t("native.matrixText"));
-            ui.add_space(6.0);
-            if theme::icon_text_button(ui, icon::OPEN_IN_NEW, &t("native.openWebsite")).clicked() {
-                platform::open_url(&self.settings.server);
-            }
-        });
-    }
-
     // ------------------------------------------------------- account menu
 
     fn account_menu(&mut self, ui: &mut egui::Ui) {
@@ -743,7 +817,10 @@ impl SeresApp {
                             .clone()
                             .filter(|s| !s.trim().is_empty())
                             .unwrap_or_else(|| format!("@{}", me.username));
-                        ui.add(egui::Label::new(RichText::new(sub).size(12.5).color(p.muted)).truncate());
+                        ui.add(
+                            egui::Label::new(RichText::new(sub).size(12.5).color(p.muted))
+                                .truncate(),
+                        );
                     });
                 });
             })
@@ -788,7 +865,9 @@ impl SeresApp {
             Some("changelog") => {
                 platform::open_url(&format!("{}/changelog.html", self.settings.server))
             }
-            Some("privacy") => platform::open_url(&format!("{}/privacy.html", self.settings.server)),
+            Some("privacy") => {
+                platform::open_url(&format!("{}/privacy.html", self.settings.server))
+            }
             Some("github") => platform::open_url(GITHUB),
             Some("logout") => self.start_logout(),
             _ => {}

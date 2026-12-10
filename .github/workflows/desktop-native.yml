@@ -145,6 +145,14 @@ jobs:
             src/backend-rs -> target
             desktop/native -> target
 
+      # Sound (cpal) needs the ALSA headers; a silent sound device lets the
+      # call test run without real hardware.
+      - name: Install sound libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+          printf 'pcm.!default { type null }\nctl.!default { type null }\n' > "$HOME/.asoundrc"
+
       - name: Build backend
         run: cargo build --locked --release --manifest-path src/backend-rs/Cargo.toml
 
@@ -164,6 +172,9 @@ jobs:
         env:
           SERES_TEST_SERVER: http://127.0.0.1:5055
         run: cargo test --locked --release --manifest-path desktop/native/Cargo.toml --test live_server -- --nocapture
+
+      - name: Call between two sides (sound, video, control channel)
+        run: cargo test --locked --release --manifest-path desktop/native/Cargo.toml --test calls_loopback -- --nocapture
 
       - name: Audit dependencies
         uses: taiki-e/install-action@cargo-audit

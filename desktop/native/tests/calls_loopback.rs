@@ -26,8 +26,12 @@ fn engine() -> Option<(Engine, mpsc::Receiver<EngineEvent>)> {
 #[test]
 fn two_engines_connect_and_share_video() {
     std::env::set_var("SERES_TEST_VIDEO", "1");
-    let Some((alice, alice_events)) = engine() else { return };
-    let Some((bob, bob_events)) = engine() else { return };
+    let Some((alice, alice_events)) = engine() else {
+        return;
+    };
+    let Some((bob, bob_events)) = engine() else {
+        return;
+    };
 
     alice.offer("bob", Vec::new());
     let deadline = Instant::now() + Duration::from_secs(40);
@@ -38,12 +42,21 @@ fn two_engines_connect_and_share_video() {
             match event {
                 EngineEvent::Local { peer, kind, sdp } => {
                     assert_eq!((peer.as_str(), kind), ("bob", "offer"));
-                    assert!(sdp.contains("a=candidate"), "offer has no candidates:\n{sdp}");
+                    assert!(
+                        sdp.contains("a=candidate"),
+                        "offer has no candidates:\n{sdp}"
+                    );
                     assert!(sdp.to_lowercase().contains("opus") && sdp.contains("H264"));
                     bob.remote_offer("alice", sdp, Vec::new());
                 }
-                EngineEvent::State { state: PeerState::Connected, .. } => alice_connected = true,
-                EngineEvent::State { state: PeerState::Failed, .. } => panic!("alice: connection failed"),
+                EngineEvent::State {
+                    state: PeerState::Connected,
+                    ..
+                } => alice_connected = true,
+                EngineEvent::State {
+                    state: PeerState::Failed,
+                    ..
+                } => panic!("alice: connection failed"),
                 EngineEvent::VideoStopped(e) | EngineEvent::Error(e) => panic!("alice: {e}"),
                 _ => {}
             }
@@ -54,8 +67,14 @@ fn two_engines_connect_and_share_video() {
                     assert_eq!((peer.as_str(), kind), ("alice", "answer"));
                     alice.remote_answer("bob", sdp);
                 }
-                EngineEvent::State { state: PeerState::Connected, .. } => bob_connected = true,
-                EngineEvent::State { state: PeerState::Failed, .. } => panic!("bob: connection failed"),
+                EngineEvent::State {
+                    state: PeerState::Connected,
+                    ..
+                } => bob_connected = true,
+                EngineEvent::State {
+                    state: PeerState::Failed,
+                    ..
+                } => panic!("bob: connection failed"),
                 EngineEvent::RemoteVideo { peer, video } => {
                     assert_eq!(peer, "alice");
                     if video == Some(VideoKind::Camera) {

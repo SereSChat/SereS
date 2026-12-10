@@ -3,7 +3,9 @@
 
 use std::{sync::Arc, time::Duration};
 
-use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Margin, RichText, Sense, Stroke, Vec2};
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, Layout, Margin, RichText, Sense, Stroke, Vec2,
+};
 
 use super::{
     theme::{self, icon, pal},
@@ -29,7 +31,8 @@ fn ring_tone(notes: (f32, f32), on: f32, pause: f32) -> Arc<Pcm> {
             let time = i as f32 / rate as f32;
             // Soft start and end, so there is no click.
             let edge = (i.min(burst - i) as f32 / (rate as f32 * 0.02)).min(1.0);
-            let wave = (time * notes.0 * std::f32::consts::TAU).sin() + (time * notes.1 * std::f32::consts::TAU).sin();
+            let wave = (time * notes.0 * std::f32::consts::TAU).sin()
+                + (time * notes.1 * std::f32::consts::TAU).sin();
             samples.push(wave * 0.12 * edge);
         }
         samples.extend(std::iter::repeat_n(0.0, silence));
@@ -51,7 +54,8 @@ impl SeresApp {
         let my_id = self.my_id();
         let incoming = !self.calls_incoming.is_empty() && self.call.is_none();
         let outgoing = self.call.as_ref().is_some_and(|view| {
-            view.call.joined().all(|p| p.id == my_id) && view.call.participants.iter().any(|p| p.state == "ringing")
+            view.call.joined().all(|p| p.id == my_id)
+                && view.call.participants.iter().any(|p| p.state == "ringing")
         });
         let wanted = if incoming {
             Some("in")
@@ -71,7 +75,9 @@ impl SeresApp {
             ring_tone((425.0, 425.0), 1.0, 4.0)
         };
         let repaint = ctx.clone();
-        if let Ok(player) = Player::new(tone, move || repaint.request_repaint_after(Duration::from_secs(1))) {
+        if let Ok(player) = Player::new(tone, move || {
+            repaint.request_repaint_after(Duration::from_secs(1))
+        }) {
             self.ring = Some((kind, player));
         }
     }
@@ -102,30 +108,51 @@ impl SeresApp {
                         })
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                let caller = call.participants.iter().find(|m| m.id == call.started_by);
+                                let caller =
+                                    call.participants.iter().find(|m| m.id == call.started_by);
                                 let name = caller.map(|c| c.name().to_string()).unwrap_or_default();
-                                let username = caller.map(|c| c.username.clone()).unwrap_or_default();
+                                let username =
+                                    caller.map(|c| c.username.clone()).unwrap_or_default();
                                 self.avatar(ui, &username, &name, 44.0, false);
                                 ui.vertical(|ui| {
                                     let text = if call.chat_type == "group" {
-                                        tf("call.incomingGroup", &[("name", &name), ("group", &call.chat_name)])
+                                        tf(
+                                            "call.incomingGroup",
+                                            &[("name", &name), ("group", &call.chat_name)],
+                                        )
                                     } else {
                                         tf("call.incoming", &[("name", &name)])
                                     };
                                     ui.label(RichText::new(text).strong().color(p.text));
                                     ui.horizontal(|ui| {
                                         let accept = ui.add(
-                                            egui::Button::new(RichText::new(format!("{}  {}", icon::CALL, t("call.accept"))).family(theme::icon_family()).color(Color32::WHITE))
-                                                .fill(p.own_bubble)
-                                                .corner_radius(10),
+                                            egui::Button::new(
+                                                RichText::new(format!(
+                                                    "{}  {}",
+                                                    icon::CALL,
+                                                    t("call.accept")
+                                                ))
+                                                .family(theme::icon_family())
+                                                .color(Color32::WHITE),
+                                            )
+                                            .fill(p.own_bubble)
+                                            .corner_radius(10),
                                         );
                                         if accept.clicked() {
                                             cmd = Some(Cmd::CallAnswer(call.id.clone()));
                                         }
                                         let decline = ui.add(
-                                            egui::Button::new(RichText::new(format!("{}  {}", icon::CALL_END, t("call.decline"))).family(theme::icon_family()).color(Color32::WHITE))
-                                                .fill(p.danger)
-                                                .corner_radius(10),
+                                            egui::Button::new(
+                                                RichText::new(format!(
+                                                    "{}  {}",
+                                                    icon::CALL_END,
+                                                    t("call.decline")
+                                                ))
+                                                .family(theme::icon_family())
+                                                .color(Color32::WHITE),
+                                            )
+                                            .fill(p.danger)
+                                            .corner_radius(10),
                                         );
                                         if decline.clicked() {
                                             cmd = Some(Cmd::CallDecline(call.id.clone()));
@@ -147,13 +174,22 @@ impl SeresApp {
 
     /// The newest picture of a member as a texture ("" is my own preview).
     fn call_texture(&mut self, ctx: &egui::Context, key: &str) -> Option<egui::TextureHandle> {
-        let frame = self.call.as_ref()?.shared.frames.lock().ok()?.get(key).cloned()?;
+        let frame = self
+            .call
+            .as_ref()?
+            .shared
+            .frames
+            .lock()
+            .ok()?
+            .get(key)
+            .cloned()?;
         if let Some((serial, texture)) = self.call_textures.get(key) {
             if *serial == frame.serial {
                 return Some(texture.clone());
             }
         }
-        let image = egui::ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
+        let image =
+            egui::ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
         let texture = match self.call_textures.remove(key) {
             Some((_, mut texture)) => {
                 texture.set(image, egui::TextureOptions::LINEAR);
@@ -161,7 +197,8 @@ impl SeresApp {
             }
             None => ctx.load_texture(format!("call-{key}"), image, egui::TextureOptions::LINEAR),
         };
-        self.call_textures.insert(key.to_string(), (frame.serial, texture.clone()));
+        self.call_textures
+            .insert(key.to_string(), (frame.serial, texture.clone()));
         Some(texture)
     }
 
@@ -195,7 +232,11 @@ impl SeresApp {
                 _ => continue,
             };
             let key = if me { String::new() } else { member.id.clone() };
-            let name = if me { t("call.you") } else { member.name().to_string() };
+            let name = if me {
+                t("call.you")
+            } else {
+                member.name().to_string()
+            };
             let tile = (key, name, member.username.clone(), state);
             if me {
                 tiles.insert(0, tile);
@@ -203,8 +244,16 @@ impl SeresApp {
                 tiles.push(tile);
             }
         }
-        let levels = view.shared.levels.lock().map(|l| l.clone()).unwrap_or_default();
-        let large = self.call_large.clone().filter(|key| tiles.iter().any(|tile| tile.0 == *key));
+        let levels = view
+            .shared
+            .levels
+            .lock()
+            .map(|l| l.clone())
+            .unwrap_or_default();
+        let large = self
+            .call_large
+            .clone()
+            .filter(|key| tiles.iter().any(|tile| tile.0 == *key));
         self.call_large = large.clone();
 
         let title = if call.chat_type == "group" {
@@ -222,19 +271,21 @@ impl SeresApp {
             .and_then(parse_time)
             .map(|at| (chrono::Utc::now() - at).num_seconds().max(0));
         let default_size = Vec2::new(560.0, 440.0);
-        let mut window = egui::Window::new(RichText::new(format!("{}  {title}", icon::CALL)).family(theme::icon_family()))
-            .id(egui::Id::unique("call-window"))
-            .collapsible(true)
-            .resizable(true)
-            .default_size(default_size)
-            .min_size(Vec2::new(360.0, 300.0))
-            .default_pos(screen.right_bottom() - default_size - Vec2::new(24.0, 24.0))
-            .frame(
-                egui::Frame::window(&ctx.global_style())
-                    .fill(p.sidebar)
-                    .corner_radius(CornerRadius::same(14))
-                    .inner_margin(Margin::same(12)),
-            );
+        let mut window = egui::Window::new(
+            RichText::new(format!("{}  {title}", icon::CALL)).family(theme::icon_family()),
+        )
+        .id(egui::Id::unique("call-window"))
+        .collapsible(true)
+        .resizable(true)
+        .default_size(default_size)
+        .min_size(Vec2::new(360.0, 300.0))
+        .default_pos(screen.right_bottom() - default_size - Vec2::new(24.0, 24.0))
+        .frame(
+            egui::Frame::window(&ctx.global_style())
+                .fill(p.sidebar)
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(Margin::same(12)),
+        );
         if large.is_some() {
             window = window.fixed_rect(screen.shrink(8.0));
         }
@@ -246,7 +297,10 @@ impl SeresApp {
             ui.label(RichText::new(status).size(13.0).color(p.muted));
             ui.add_space(4.0);
             let controls_height = 64.0;
-            let area = Vec2::new(ui.available_width(), (ui.available_height() - controls_height).max(120.0));
+            let area = Vec2::new(
+                ui.available_width(),
+                (ui.available_height() - controls_height).max(120.0),
+            );
             let shown: Vec<&(String, String, String, String)> = match &large {
                 Some(key) => tiles.iter().filter(|tile| tile.0 == *key).collect(),
                 None => tiles.iter().collect(),
@@ -262,9 +316,14 @@ impl SeresApp {
             let (grid, _) = ui.allocate_exact_size(area, Sense::hover());
             for (index, (key, name, username, state)) in shown.into_iter().enumerate() {
                 let (column, row) = (index % columns, index / columns);
-                let min = grid.min + Vec2::new(column as f32 * (tile_size.x + gap), row as f32 * (tile_size.y + gap));
+                let min = grid.min
+                    + Vec2::new(
+                        column as f32 * (tile_size.x + gap),
+                        row as f32 * (tile_size.y + gap),
+                    );
                 let rect = egui::Rect::from_min_size(min, tile_size);
-                let response = ui.interact(rect, egui::Id::unique(("call-tile", key)), Sense::click());
+                let response =
+                    ui.interact(rect, egui::Id::unique(("call-tile", key)), Sense::click());
                 let painter = ui.painter_at(rect);
                 painter.rect_filled(rect, CornerRadius::same(12), p.main);
                 let has_video = if key.is_empty() {
@@ -272,7 +331,11 @@ impl SeresApp {
                 } else {
                     view.remote_video.contains_key(key)
                 };
-                let texture = if has_video { self.call_texture(ctx, key) } else { None };
+                let texture = if has_video {
+                    self.call_texture(ctx, key)
+                } else {
+                    None
+                };
                 let level = levels.get(key).copied().unwrap_or(0.0);
                 match texture {
                     Some(texture) => {
@@ -288,7 +351,11 @@ impl SeresApp {
                         };
                         painter.image(texture.id(), picture, uv, Color32::WHITE);
                         if response.clicked() {
-                            self.call_large = if large.is_some() { None } else { Some(key.clone()) };
+                            self.call_large = if large.is_some() {
+                                None
+                            } else {
+                                Some(key.clone())
+                            };
                         }
                     }
                     None => {
@@ -296,20 +363,46 @@ impl SeresApp {
                         let center = rect.center() - Vec2::new(0.0, 10.0);
                         // A ring that grows with the voice.
                         if level > 0.02 {
-                            painter.circle_stroke(center, size / 2.0 + 3.0 + level.sqrt() * 10.0, Stroke::new(3.0, p.own_bubble));
+                            painter.circle_stroke(
+                                center,
+                                size / 2.0 + 3.0 + level.sqrt() * 10.0,
+                                Stroke::new(3.0, p.own_bubble),
+                            );
                         }
                         painter.circle_filled(center, size / 2.0, theme::avatar_color(username));
-                        let letter = name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
-                        painter.text(center, egui::Align2::CENTER_CENTER, letter, egui::FontId::proportional(size * 0.45), Color32::WHITE);
+                        let letter = if key.is_empty() { username } else { name }
+                            .chars()
+                            .next()
+                            .map(|c| c.to_uppercase().to_string())
+                            .unwrap_or_default();
+                        painter.text(
+                            center,
+                            egui::Align2::CENTER_CENTER,
+                            letter,
+                            egui::FontId::proportional(size * 0.45),
+                            Color32::WHITE,
+                        );
                     }
                 }
-                let label = if state.is_empty() { name.clone() } else { format!("{name} · {state}") };
+                let label = if state.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{name} · {state}")
+                };
                 let muted_me = key.is_empty() && view.muted;
                 let text_pos = rect.left_bottom() + Vec2::new(10.0, -8.0);
-                let galley = painter.layout_no_wrap(label, egui::FontId::proportional(13.0), Color32::WHITE);
-                let back = egui::Rect::from_min_size(text_pos - Vec2::new(6.0, galley.size().y + 3.0), galley.size() + Vec2::new(12.0 + if muted_me { 18.0 } else { 0.0 }, 6.0));
+                let galley =
+                    painter.layout_no_wrap(label, egui::FontId::proportional(13.0), Color32::WHITE);
+                let back = egui::Rect::from_min_size(
+                    text_pos - Vec2::new(6.0, galley.size().y + 3.0),
+                    galley.size() + Vec2::new(12.0 + if muted_me { 18.0 } else { 0.0 }, 6.0),
+                );
                 painter.rect_filled(back, CornerRadius::same(8), Color32::from_black_alpha(140));
-                painter.galley(text_pos - Vec2::new(0.0, galley.size().y), galley.clone(), Color32::WHITE);
+                painter.galley(
+                    text_pos - Vec2::new(0.0, galley.size().y),
+                    galley.clone(),
+                    Color32::WHITE,
+                );
                 if muted_me {
                     painter.text(
                         text_pos + Vec2::new(galley.size().x + 4.0, -galley.size().y / 2.0),
@@ -327,11 +420,22 @@ impl SeresApp {
                     let width = buttons * 44.0 + (buttons - 1.0) * 10.0;
                     ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
                     ui.spacing_mut().item_spacing.x = 10.0;
-                    let mut round = |ui: &mut egui::Ui, glyph: &str, hint: String, fill: Color32| {
-                        let (rect, response) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::click());
-                        let fill = if response.hovered() { fill.gamma_multiply(0.85) } else { fill };
+                    let round = |ui: &mut egui::Ui, glyph: &str, hint: String, fill: Color32| {
+                        let (rect, response) =
+                            ui.allocate_exact_size(Vec2::splat(44.0), Sense::click());
+                        let fill = if response.hovered() {
+                            fill.gamma_multiply(0.85)
+                        } else {
+                            fill
+                        };
                         ui.painter().circle_filled(rect.center(), 22.0, fill);
-                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, theme::icon_font(22.0), Color32::WHITE);
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            glyph,
+                            theme::icon_font(22.0),
+                            Color32::WHITE,
+                        );
                         response.on_hover_text(hint).clicked()
                     };
                     let (glyph, hint, fill) = if view.muted {
@@ -343,12 +447,46 @@ impl SeresApp {
                         cmds.push(Cmd::CallMute(!view.muted));
                     }
                     let camera = view.video == Some(VideoKind::Camera);
-                    if round(ui, if camera { icon::VIDEOCAM } else { icon::VIDEOCAM_OFF }, t(if camera { "call.cameraOff" } else { "call.camera" }), if camera { p.own_bubble } else { p.control }) {
-                        cmds.push(Cmd::CallVideo(if camera { None } else { Some(VideoKind::Camera) }));
+                    if round(
+                        ui,
+                        if camera {
+                            icon::VIDEOCAM
+                        } else {
+                            icon::VIDEOCAM_OFF
+                        },
+                        t(if camera {
+                            "call.cameraOff"
+                        } else {
+                            "call.camera"
+                        }),
+                        if camera { p.own_bubble } else { p.control },
+                    ) {
+                        cmds.push(Cmd::CallVideo(if camera {
+                            None
+                        } else {
+                            Some(VideoKind::Camera)
+                        }));
                     }
                     let sharing = view.video == Some(VideoKind::Screen);
-                    if round(ui, if sharing { icon::STOP_SCREEN_SHARE } else { icon::SCREEN_SHARE }, t(if sharing { "call.screenOff" } else { "call.screen" }), if sharing { p.own_bubble } else { p.control }) {
-                        cmds.push(Cmd::CallVideo(if sharing { None } else { Some(VideoKind::Screen) }));
+                    if round(
+                        ui,
+                        if sharing {
+                            icon::STOP_SCREEN_SHARE
+                        } else {
+                            icon::SCREEN_SHARE
+                        },
+                        t(if sharing {
+                            "call.screenOff"
+                        } else {
+                            "call.screen"
+                        }),
+                        if sharing { p.own_bubble } else { p.control },
+                    ) {
+                        cmds.push(Cmd::CallVideo(if sharing {
+                            None
+                        } else {
+                            Some(VideoKind::Screen)
+                        }));
                     }
                     if round(ui, icon::GROUP_ADD, t("call.addPeople"), p.control) {
                         add_people = true;
@@ -371,7 +509,9 @@ impl SeresApp {
         }
         if add_people {
             self.call_large = None;
-            self.dialog = Some(Dialog::CallAdd { selected: Vec::new() });
+            self.dialog = Some(Dialog::CallAdd {
+                selected: Vec::new(),
+            });
         }
         for cmd in cmds {
             if matches!(cmd, Cmd::CallHangUp) {

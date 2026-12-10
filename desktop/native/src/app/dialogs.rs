@@ -21,7 +21,7 @@ use crate::{
 const REPORT_REASONS: [&str; 5] = ["spam", "harassment", "illegal", "impersonation", "other"];
 
 /// The frame of every dialog (`.modal-box`).
-fn modal<R>(
+pub(super) fn modal<R>(
     ctx: &egui::Context,
     id: &str,
     width: f32,
@@ -45,18 +45,28 @@ fn modal<R>(
         })
 }
 
-fn title(ui: &mut egui::Ui, glyph: &str, text: &str) {
+pub(super) fn title(ui: &mut egui::Ui, glyph: &str, text: &str) {
     ui.horizontal(|ui| {
         if !glyph.is_empty() {
             ui.label(theme::icon_text(glyph, 24.0).color(pal().text));
         }
-        ui.label(RichText::new(text.trim()).size(21.0).strong().color(pal().text));
+        ui.label(
+            RichText::new(text.trim())
+                .size(21.0)
+                .strong()
+                .color(pal().text),
+        );
     });
     ui.add_space(4.0);
 }
 
 /// Cancel/confirm buttons at the bottom right. Returns (cancel, confirm).
-fn buttons(ui: &mut egui::Ui, cancel: &str, confirm: Option<&str>, enabled: bool) -> (bool, bool) {
+pub(super) fn buttons(
+    ui: &mut egui::Ui,
+    cancel: &str,
+    confirm: Option<&str>,
+    enabled: bool,
+) -> (bool, bool) {
     let mut result = (false, false);
     ui.add_space(6.0);
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -69,11 +79,21 @@ fn buttons(ui: &mut egui::Ui, cancel: &str, confirm: Option<&str>, enabled: bool
 }
 
 /// A row with a check box for pickers (friends, chats).
-fn pick_row(app: &SeresApp, ui: &mut egui::Ui, username: &str, name: &str, sub: &str, group: bool, on: bool) -> bool {
+fn pick_row(
+    app: &SeresApp,
+    ui: &mut egui::Ui,
+    username: &str,
+    name: &str,
+    sub: &str,
+    group: bool,
+    on: bool,
+) -> bool {
     let p = pal();
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 54.0), Sense::click());
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 54.0), Sense::click());
     if on || response.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(12), p.hover);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(12), p.hover);
     }
     let mut child = ui.new_child(
         egui::UiBuilder::new()
@@ -89,8 +109,15 @@ fn pick_row(app: &SeresApp, ui: &mut egui::Ui, username: &str, name: &str, sub: 
     });
     child.with_layout(Layout::right_to_left(Align::Center), |ui| {
         ui.label(
-            theme::icon_text(if on { icon::CHECK_BOX } else { icon::CHECK_BOX_OFF }, 22.0)
-                .color(if on { p.accent_soft } else { p.muted }),
+            theme::icon_text(
+                if on {
+                    icon::CHECK_BOX
+                } else {
+                    icon::CHECK_BOX_OFF
+                },
+                22.0,
+            )
+            .color(if on { p.accent_soft } else { p.muted }),
         );
     });
     response.clicked()
@@ -138,7 +165,9 @@ impl SeresApp {
     }
 
     pub(super) fn open_forward(&mut self, row: &MsgRow) {
-        let Some(content) = row.shown.content.clone() else { return };
+        let Some(content) = row.shown.content.clone() else {
+            return;
+        };
         let content = Content {
             text: content.text,
             file: content.file,
@@ -203,25 +232,59 @@ impl SeresApp {
     }
 
     pub(super) fn dialogs(&mut self, ctx: &egui::Context) {
-        let Some(mut dialog) = self.dialog.take() else { return };
+        let Some(mut dialog) = self.dialog.take() else {
+            return;
+        };
         let keep = match &mut dialog {
-            Dialog::NewChat { selected, name, filter, error } => self.new_chat_dialog(ctx, selected, name, filter, error),
-            Dialog::AddFriend { username, message, error } => self.add_friend_dialog(ctx, username, message, *error),
+            Dialog::NewChat {
+                selected,
+                name,
+                filter,
+                error,
+            } => self.new_chat_dialog(ctx, selected, name, filter, error),
+            Dialog::AddFriend {
+                username,
+                message,
+                error,
+            } => self.add_friend_dialog(ctx, username, message, *error),
             Dialog::Invite { url, qr } => self.invite_dialog(ctx, url, qr.as_ref()),
             Dialog::ChatInfo { rename, add } => self.chat_info_dialog(ctx, rename, add),
             Dialog::Profile(user) => self.profile_dialog(ctx, user),
-            Dialog::Forward { content, preview, selected } => self.forward_dialog(ctx, content, preview, selected),
-            Dialog::Poll { question, options, multi, error } => self.poll_dialog(ctx, question, options, multi, error),
+            Dialog::Forward {
+                content,
+                preview,
+                selected,
+            } => self.forward_dialog(ctx, content, preview, selected),
+            Dialog::Poll {
+                question,
+                options,
+                multi,
+                error,
+            } => self.poll_dialog(ctx, question, options, multi, error),
             Dialog::Schedule { day, time, error } => self.schedule_dialog(ctx, day, time, error),
             Dialog::ScheduledList => self.scheduled_dialog(ctx),
             Dialog::Location { busy, error } => self.location_dialog(ctx, busy, error),
             Dialog::Pins => self.pins_dialog(ctx),
             Dialog::CallAdd { selected } => self.call_add_dialog(ctx, selected),
             Dialog::MessageInfo(row) => self.message_info_dialog(ctx, row),
-            Dialog::Report { user, message, reason, details, include, block, error } => {
-                self.report_dialog(ctx, user, message.as_ref(), reason, details, include, block, error)
-            }
-            Dialog::Matrix => false,
+            Dialog::Report {
+                user,
+                message,
+                reason,
+                details,
+                include,
+                block,
+                error,
+            } => self.report_dialog(
+                ctx,
+                user,
+                message.as_ref(),
+                reason,
+                details,
+                include,
+                block,
+                error,
+            ),
         };
         // A dialog may have opened another one (e.g. profile → report).
         if keep && self.dialog.is_none() {
@@ -229,7 +292,14 @@ impl SeresApp {
         }
     }
 
-    fn new_chat_dialog(&mut self, ctx: &egui::Context, selected: &mut Vec<String>, name: &mut String, filter: &mut String, error: &mut String) -> bool {
+    fn new_chat_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        selected: &mut Vec<String>,
+        name: &mut String,
+        filter: &mut String,
+        error: &mut String,
+    ) -> bool {
         let friends = self.social.friends.clone();
         let mut keep = true;
         let response = modal(ctx, "new-chat", 440.0, |ui| {
@@ -246,10 +316,20 @@ impl SeresApp {
                 let query = filter.trim().to_lowercase();
                 ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                     for friend in friends.iter().filter(|f| {
-                        query.is_empty() || f.name().to_lowercase().contains(&query) || f.username.to_lowercase().contains(&query)
+                        query.is_empty()
+                            || f.name().to_lowercase().contains(&query)
+                            || f.username.to_lowercase().contains(&query)
                     }) {
                         let on = selected.contains(&friend.username);
-                        if pick_row(self, ui, &friend.username, friend.name(), &format!("@{}", friend.username), false, on) {
+                        if pick_row(
+                            self,
+                            ui,
+                            &friend.username,
+                            friend.name(),
+                            &format!("@{}", friend.username),
+                            false,
+                            on,
+                        ) {
                             toggle_in(selected, &friend.username);
                         }
                     }
@@ -259,7 +339,12 @@ impl SeresApp {
                 theme::input(ui, name, &t("newChat.groupName"));
             }
             theme::warning(ui, error);
-            buttons(ui, &t("common.cancel"), Some(&t("newChat.start")), !selected.is_empty())
+            buttons(
+                ui,
+                &t("common.cancel"),
+                Some(&t("newChat.start")),
+                !selected.is_empty(),
+            )
         });
         let (cancel, confirm) = response.inner;
         if confirm {
@@ -268,20 +353,45 @@ impl SeresApp {
             } else {
                 let mut group_name = name.trim().to_string();
                 if selected.len() > 1 && group_name.is_empty() {
-                    let me = self.me.as_ref().map(|m| m.name().to_string()).unwrap_or_default();
+                    let me = self
+                        .me
+                        .as_ref()
+                        .map(|m| m.name().to_string())
+                        .unwrap_or_default();
                     let names: Vec<String> = selected
                         .iter()
-                        .map(|u| friends.iter().find(|f| &f.username == u).map(|f| f.name().to_string()).unwrap_or_else(|| u.clone()))
+                        .map(|u| {
+                            friends
+                                .iter()
+                                .find(|f| &f.username == u)
+                                .map(|f| f.name().to_string())
+                                .unwrap_or_else(|| u.clone())
+                        })
                         .collect();
-                    group_name = std::iter::once(me).chain(names).collect::<Vec<_>>().join(", ").chars().take(64).collect();
+                    group_name = std::iter::once(me)
+                        .chain(names)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                        .chars()
+                        .take(64)
+                        .collect();
                 }
-                self.send(Cmd::CreateGroup { name: group_name, usernames: selected.clone() });
+                self.send(Cmd::CreateGroup {
+                    name: group_name,
+                    usernames: selected.clone(),
+                });
             }
         }
         keep && !(cancel || response.should_close())
     }
 
-    fn add_friend_dialog(&mut self, ctx: &egui::Context, username: &mut String, message: &mut String, error: bool) -> bool {
+    fn add_friend_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        username: &mut String,
+        message: &mut String,
+        error: bool,
+    ) -> bool {
         let mut keep = true;
         let response = modal(ctx, "add-friend", 420.0, |ui| {
             title(ui, icon::PERSON_ADD, &t("modal.addFriendTitle"));
@@ -293,21 +403,38 @@ impl SeresApp {
                 self.send(Cmd::LoadInvite { renew: false });
             }
             if !message.is_empty() {
-                let color = if error { pal().danger } else { pal().own_bubble };
+                let color = if error {
+                    pal().danger
+                } else {
+                    pal().own_bubble
+                };
                 ui.label(RichText::new(message.as_str()).color(color));
             }
-            let (cancel, confirm) = buttons(ui, &t("common.cancel"), Some(&t("common.add")), !username.trim().is_empty());
+            let (cancel, confirm) = buttons(
+                ui,
+                &t("common.cancel"),
+                Some(&t("common.add")),
+                !username.trim().is_empty(),
+            );
             (cancel, confirm || enter)
         });
         let (cancel, confirm) = response.inner;
         if confirm && !username.trim().is_empty() {
             message.clear();
-            self.send(Cmd::Friend { action: "request".into(), username: username.trim().to_string() });
+            self.send(Cmd::Friend {
+                action: "request".into(),
+                username: username.trim().to_string(),
+            });
         }
         keep && !(cancel || response.should_close())
     }
 
-    fn invite_dialog(&mut self, ctx: &egui::Context, url: &mut String, qr: Option<&egui::TextureHandle>) -> bool {
+    fn invite_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        url: &mut str,
+        qr: Option<&egui::TextureHandle>,
+    ) -> bool {
         let mut copy = false;
         let mut renew = false;
         let response = modal(ctx, "invite", 460.0, |ui| {
@@ -315,12 +442,16 @@ impl SeresApp {
             theme::hint(ui, &t("invite.text"));
             ui.vertical_centered(|ui| {
                 if let Some(qr) = qr {
-                    egui::Frame::new().fill(egui::Color32::WHITE).corner_radius(CornerRadius::same(14)).inner_margin(Margin::same(8)).show(ui, |ui| {
-                        ui.add(egui::Image::new(qr).fit_to_exact_size(Vec2::splat(230.0)));
-                    });
+                    egui::Frame::new()
+                        .fill(egui::Color32::WHITE)
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.add(egui::Image::new(qr).fit_to_exact_size(Vec2::splat(230.0)));
+                        });
                 }
             });
-            let mut shown = url.clone();
+            let mut shown = url.to_string();
             theme::input(ui, &mut shown, "");
             ui.horizontal(|ui| {
                 copy = theme::primary_button(ui, &t("invite.copy"), true).clicked();
@@ -329,18 +460,27 @@ impl SeresApp {
             buttons(ui, &t("common.close"), None, true).0
         });
         if copy {
-            ctx.copy_text(url.clone());
+            ctx.copy_text(url.to_string());
             self.toast(t("invite.copied"));
         }
         if renew {
-            self.ask(t("invite.renewConfirm"), t("invite.renew"), false, |app| app.send(Cmd::LoadInvite { renew: true }));
+            self.ask(t("invite.renewConfirm"), t("invite.renew"), false, |app| {
+                app.send(Cmd::LoadInvite { renew: true })
+            });
         }
         !(response.inner || response.should_close())
     }
 
-    fn chat_info_dialog(&mut self, ctx: &egui::Context, rename: &mut String, add: &mut Vec<String>) -> bool {
+    fn chat_info_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        rename: &mut String,
+        add: &mut Vec<String>,
+    ) -> bool {
         let p = pal();
-        let Some(opened) = &self.view.opened else { return false };
+        let Some(opened) = &self.view.opened else {
+            return false;
+        };
         let chat = opened.chat.clone();
         let safety = opened.safety.clone();
         let my_id = self.me.as_ref().map(|m| m.id.clone()).unwrap_or_default();
@@ -351,11 +491,20 @@ impl SeresApp {
         let mut report = None;
         let response = modal(ctx, "chat-info", 560.0, |ui| {
             ui.horizontal(|ui| {
-                self.avatar(ui, chat.other_user.as_deref().unwrap_or_default(), &chat.name, 56.0, chat.is_group());
+                self.avatar(
+                    ui,
+                    chat.other_user.as_deref().unwrap_or_default(),
+                    &chat.name,
+                    56.0,
+                    chat.is_group(),
+                );
                 ui.vertical(|ui| {
                     ui.label(RichText::new(&chat.name).size(21.0).strong().color(p.text));
                     let sub = if chat.is_group() {
-                        tf("list.members", &[("count", &chat.members.len().to_string())])
+                        tf(
+                            "list.members",
+                            &[("count", &chat.members.len().to_string())],
+                        )
                     } else {
                         format!("@{}", chat.other_user.clone().unwrap_or_default())
                     };
@@ -573,11 +722,33 @@ impl SeresApp {
 
     fn profile_dialog(&mut self, ctx: &egui::Context, user: &UserRef) -> bool {
         let p = pal();
-        let is_friend = self.social.friends.iter().any(|f| f.username == user.username);
-        let blocked = self.social.blocked.iter().any(|f| f.username == user.username);
-        let outgoing = self.social.outgoing.iter().any(|f| f.username == user.username);
-        let incoming = self.social.incoming.iter().any(|f| f.username == user.username);
-        let status = self.social.friends.iter().find(|f| f.username == user.username).and_then(|f| f.status_text.clone()).or(user.status_text.clone());
+        let is_friend = self
+            .social
+            .friends
+            .iter()
+            .any(|f| f.username == user.username);
+        let blocked = self
+            .social
+            .blocked
+            .iter()
+            .any(|f| f.username == user.username);
+        let outgoing = self
+            .social
+            .outgoing
+            .iter()
+            .any(|f| f.username == user.username);
+        let incoming = self
+            .social
+            .incoming
+            .iter()
+            .any(|f| f.username == user.username);
+        let status = self
+            .social
+            .friends
+            .iter()
+            .find(|f| f.username == user.username)
+            .and_then(|f| f.status_text.clone())
+            .or(user.status_text.clone());
         let mut cmds = Vec::new();
         let mut confirm = None;
         let mut report = false;
@@ -604,25 +775,57 @@ impl SeresApp {
             });
             ui.add_space(6.0);
             ui.vertical_centered_justified(|ui| {
-                if is_friend && theme::icon_text_button(ui, icon::CHAT, t("friends.messageMenu").trim()).clicked() {
+                if is_friend
+                    && theme::icon_text_button(ui, icon::CHAT, t("friends.messageMenu").trim())
+                        .clicked()
+                {
                     cmds.push(Cmd::OpenDm(user.username.clone()));
                 }
                 if !is_friend && !blocked && !outgoing {
                     let action = if incoming { "accept" } else { "request" };
-                    let label = if incoming { t("requests.accept") } else { t("profile.addFriend").trim().to_string() };
+                    let label = if incoming {
+                        t("requests.accept")
+                    } else {
+                        t("profile.addFriend").trim().to_string()
+                    };
                     if theme::icon_text_button(ui, icon::PERSON_ADD, &label).clicked() {
-                        cmds.push(Cmd::Friend { action: action.into(), username: user.username.clone() });
+                        cmds.push(Cmd::Friend {
+                            action: action.into(),
+                            username: user.username.clone(),
+                        });
                     }
                 }
-                if is_friend && theme::icon_text_button(ui, icon::PERSON_REMOVE, &t("friends.remove")).clicked() {
-                    confirm = Some((tf("friends.removeConfirm", &[("name", user.name())]), t("friends.remove"), Cmd::Friend { action: "remove".into(), username: user.username.clone() }));
+                if is_friend
+                    && theme::icon_text_button(ui, icon::PERSON_REMOVE, &t("friends.remove"))
+                        .clicked()
+                {
+                    confirm = Some((
+                        tf("friends.removeConfirm", &[("name", user.name())]),
+                        t("friends.remove"),
+                        Cmd::Friend {
+                            action: "remove".into(),
+                            username: user.username.clone(),
+                        },
+                    ));
                 }
                 if blocked {
                     if theme::icon_text_button(ui, icon::BLOCK, &t("friends.unblock")).clicked() {
-                        cmds.push(Cmd::Friend { action: "unblock".into(), username: user.username.clone() });
+                        cmds.push(Cmd::Friend {
+                            action: "unblock".into(),
+                            username: user.username.clone(),
+                        });
                     }
-                } else if theme::icon_text_button(ui, icon::BLOCK, t("friends.block").trim()).clicked() {
-                    confirm = Some((tf("friends.blockConfirmLong", &[("name", user.name())]), t("friends.blockShort"), Cmd::Friend { action: "block".into(), username: user.username.clone() }));
+                } else if theme::icon_text_button(ui, icon::BLOCK, t("friends.block").trim())
+                    .clicked()
+                {
+                    confirm = Some((
+                        tf("friends.blockConfirmLong", &[("name", user.name())]),
+                        t("friends.blockShort"),
+                        Cmd::Friend {
+                            action: "block".into(),
+                            username: user.username.clone(),
+                        },
+                    ));
                 }
                 if theme::icon_text_button(ui, icon::FLAG, t("report.menu").trim()).clicked() {
                     report = true;
@@ -650,7 +853,13 @@ impl SeresApp {
             return false;
         };
         let inside: Vec<String> = view.call.joined().map(|p| p.username.clone()).collect();
-        let friends: Vec<UserRef> = self.social.friends.iter().filter(|f| !inside.contains(&f.username)).cloned().collect();
+        let friends: Vec<UserRef> = self
+            .social
+            .friends
+            .iter()
+            .filter(|f| !inside.contains(&f.username))
+            .cloned()
+            .collect();
         let response = modal(ctx, "call-add", 440.0, |ui| {
             title(ui, icon::GROUP_ADD, &t("call.addTitle"));
             theme::hint(ui, &t("call.addText"));
@@ -662,7 +871,12 @@ impl SeresApp {
                     }
                 }
             });
-            buttons(ui, &t("common.cancel"), Some(&t("call.addConfirm")), !selected.is_empty())
+            buttons(
+                ui,
+                &t("common.cancel"),
+                Some(&t("call.addConfirm")),
+                !selected.is_empty(),
+            )
         });
         let (cancel, confirm) = response.inner;
         if confirm && !selected.is_empty() {
@@ -672,34 +886,72 @@ impl SeresApp {
         !(cancel || response.should_close())
     }
 
-    fn forward_dialog(&mut self, ctx: &egui::Context, content: &Content, preview: &str, selected: &mut Vec<String>) -> bool {
-        let chats: Vec<_> = self.chats.iter().map(|r| r.chat.clone()).filter(|c| c.blocked != Some(true)).collect();
+    fn forward_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        content: &Content,
+        preview: &str,
+        selected: &mut Vec<String>,
+    ) -> bool {
+        let chats: Vec<_> = self
+            .chats
+            .iter()
+            .map(|r| r.chat.clone())
+            .filter(|c| c.blocked != Some(true))
+            .collect();
         let response = modal(ctx, "forward", 440.0, |ui| {
             title(ui, icon::FORWARD, &t("forward.title"));
-            egui::Frame::new().fill(pal().raised).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(10)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.add(egui::Label::new(RichText::new(preview).color(pal().text)).truncate());
-            });
+            egui::Frame::new()
+                .fill(pal().raised)
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(egui::Label::new(RichText::new(preview).color(pal().text)).truncate());
+                });
             theme::hint(ui, &t("forward.text"));
             ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                 for chat in &chats {
                     let on = selected.contains(&chat.id);
-                    if pick_row(self, ui, chat.other_user.as_deref().unwrap_or_default(), &chat.name, "", chat.is_group(), on) {
+                    if pick_row(
+                        self,
+                        ui,
+                        chat.other_user.as_deref().unwrap_or_default(),
+                        &chat.name,
+                        "",
+                        chat.is_group(),
+                        on,
+                    ) {
                         toggle_in(selected, &chat.id);
                     }
                 }
             });
-            buttons(ui, &t("common.cancel"), Some(&t("forward.send")), !selected.is_empty())
+            buttons(
+                ui,
+                &t("common.cancel"),
+                Some(&t("forward.send")),
+                !selected.is_empty(),
+            )
         });
         let (cancel, confirm) = response.inner;
         if confirm && !selected.is_empty() {
-            self.send(Cmd::Forward { content: content.clone(), chat_ids: selected.clone() });
+            self.send(Cmd::Forward {
+                content: content.clone(),
+                chat_ids: selected.clone(),
+            });
             return false;
         }
         !(cancel || response.should_close())
     }
 
-    fn poll_dialog(&mut self, ctx: &egui::Context, question: &mut String, options: &mut Vec<String>, multi: &mut bool, error: &mut String) -> bool {
+    fn poll_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        question: &mut String,
+        options: &mut Vec<String>,
+        multi: &mut bool,
+        error: &mut String,
+    ) -> bool {
         let response = modal(ctx, "poll", 440.0, |ui| {
             title(ui, icon::BALLOT, &t("poll.title"));
             theme::input(ui, question, &t("poll.question"));
@@ -707,7 +959,11 @@ impl SeresApp {
             for (index, option) in options.iter_mut().enumerate() {
                 ui.horizontal(|ui| {
                     ui.allocate_ui(Vec2::new(ui.available_width() - 44.0, 40.0), |ui| {
-                        theme::input(ui, option, &tf("poll.option", &[("n", &(index + 1).to_string())]));
+                        theme::input(
+                            ui,
+                            option,
+                            &tf("poll.option", &[("n", &(index + 1).to_string())]),
+                        );
                     });
                     if index >= 2 && theme::icon_button(ui, icon::CLOSE, 16.0, "").clicked() {
                         remove = Some(index);
@@ -727,7 +983,11 @@ impl SeresApp {
         let (cancel, confirm) = response.inner;
         if confirm {
             let question = question.trim().to_string();
-            let list: Vec<String> = options.iter().map(|o| o.trim().to_string()).filter(|o| !o.is_empty()).collect();
+            let list: Vec<String> = options
+                .iter()
+                .map(|o| o.trim().to_string())
+                .filter(|o| !o.is_empty())
+                .collect();
             let mut unique = list.clone();
             unique.sort();
             unique.dedup();
@@ -749,18 +1009,30 @@ impl SeresApp {
         !(cancel || response.should_close())
     }
 
-    fn schedule_dialog(&mut self, ctx: &egui::Context, day: &mut String, time: &mut String, error: &mut String) -> bool {
+    fn schedule_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        day: &mut String,
+        time: &mut String,
+        error: &mut String,
+    ) -> bool {
         let preview = self.view.composer.trim().to_string();
         let response = modal(ctx, "schedule", 420.0, |ui| {
             title(ui, icon::SCHEDULE_SEND, &t("schedule.title"));
-            egui::Frame::new().fill(pal().raised).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(10)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.add(egui::Label::new(RichText::new(&preview).color(pal().text)).truncate());
-            });
+            egui::Frame::new()
+                .fill(pal().raised)
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(egui::Label::new(RichText::new(&preview).color(pal().text)).truncate());
+                });
             ui.horizontal(|ui| {
                 let now = chrono::Local::now();
                 let soon = now + chrono::Duration::hours(1);
-                let tomorrow = (now + chrono::Duration::days(1)).date_naive().and_hms_opt(8, 0, 0);
+                let tomorrow = (now + chrono::Duration::days(1))
+                    .date_naive()
+                    .and_hms_opt(8, 0, 0);
                 if theme::secondary_button(ui, &t("schedule.inHour")).clicked() {
                     *day = soon.format("%d.%m.%Y").to_string();
                     *time = soon.format("%H:%M").to_string();
@@ -773,25 +1045,41 @@ impl SeresApp {
                 }
             });
             ui.horizontal(|ui| {
-                ui.allocate_ui(Vec2::new(200.0, 40.0), |ui| theme::input(ui, day, "TT.MM.JJJJ"));
+                ui.allocate_ui(Vec2::new(200.0, 40.0), |ui| {
+                    theme::input(ui, day, "TT.MM.JJJJ")
+                });
                 ui.allocate_ui(Vec2::new(120.0, 40.0), |ui| theme::input(ui, time, "HH:MM"));
             });
             theme::warning(ui, error);
-            buttons(ui, &t("common.cancel"), Some(&t("schedule.confirm")), !preview.is_empty())
+            buttons(
+                ui,
+                &t("common.cancel"),
+                Some(&t("schedule.confirm")),
+                !preview.is_empty(),
+            )
         });
         let (cancel, confirm) = response.inner;
         if confirm {
-            let parsed = chrono::NaiveDateTime::parse_from_str(&format!("{} {}", day.trim(), time.trim()), "%d.%m.%Y %H:%M")
-                .ok()
-                .and_then(|n| n.and_local_timezone(chrono::Local).single());
+            let parsed = chrono::NaiveDateTime::parse_from_str(
+                &format!("{} {}", day.trim(), time.trim()),
+                "%d.%m.%Y %H:%M",
+            )
+            .ok()
+            .and_then(|n| n.and_local_timezone(chrono::Local).single());
             match parsed {
                 Some(when) if when > chrono::Local::now() + chrono::Duration::seconds(60) => {
                     if let Some(chat_id) = self.selected.clone() {
                         let reply = self.reply_ref();
                         self.send(Cmd::Schedule {
                             chat_id,
-                            content: Content { text: Some(preview), reply, ..Default::default() },
-                            send_at: when.with_timezone(&chrono::Utc).to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                            content: Content {
+                                text: Some(preview),
+                                reply,
+                                ..Default::default()
+                            },
+                            send_at: when
+                                .with_timezone(&chrono::Utc)
+                                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                         });
                     }
                 }
@@ -811,7 +1099,11 @@ impl SeresApp {
                 theme::card(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(theme::icon_text(icon::SCHEDULE, 18.0).color(pal().accent_soft));
-                        ui.label(RichText::new(format_date_time(&item.send_at)).strong().color(pal().text));
+                        ui.label(
+                            RichText::new(format_date_time(&item.send_at))
+                                .strong()
+                                .color(pal().text),
+                        );
                     });
                     ui.label(RichText::new(content_preview(&item.shown)).color(pal().text));
                     if theme::secondary_button(ui, &t("schedule.cancel")).clicked() {
@@ -828,7 +1120,12 @@ impl SeresApp {
         !(response.inner || response.should_close() || list.is_empty())
     }
 
-    fn location_dialog(&mut self, ctx: &egui::Context, busy: &mut bool, error: &mut String) -> bool {
+    fn location_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        busy: &mut bool,
+        error: &mut String,
+    ) -> bool {
         let mut share = None;
         let response = modal(ctx, "location", 440.0, |ui| {
             title(ui, icon::PIN_DROP, &t("location.share"));
@@ -856,7 +1153,12 @@ impl SeresApp {
                 });
             });
             ui.add_space(6.0);
-            buttons(ui, &t("common.cancel"), Some(&t("location.sendNow")), !*busy)
+            buttons(
+                ui,
+                &t("common.cancel"),
+                Some(&t("location.sendNow")),
+                !*busy,
+            )
         });
         let (cancel, confirm) = response.inner;
         if confirm {
@@ -873,7 +1175,12 @@ impl SeresApp {
     }
 
     fn pins_dialog(&mut self, ctx: &egui::Context) -> bool {
-        let pins = self.view.opened.as_ref().map(|o| o.chat.pins.clone()).unwrap_or_default();
+        let pins = self
+            .view
+            .opened
+            .as_ref()
+            .map(|o| o.chat.pins.clone())
+            .unwrap_or_default();
         let chat_id = self.selected.clone().unwrap_or_default();
         let mut jump = None;
         let mut unpin = None;
@@ -888,7 +1195,9 @@ impl SeresApp {
                     theme::card(ui, |ui| {
                         if let Some(row) = row {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(&row.sender_name).strong().color(pal().text));
+                                ui.label(
+                                    RichText::new(&row.sender_name).strong().color(pal().text),
+                                );
                                 theme::hint(ui, &format_date_time(&row.created_at));
                             });
                             ui.label(RichText::new(content_preview(&row.shown)).color(pal().text));
@@ -896,7 +1205,9 @@ impl SeresApp {
                             theme::hint(ui, &t("msg.notFound"));
                         }
                         ui.horizontal(|ui| {
-                            if row.is_some() && theme::primary_button(ui, &t("pins.jump"), true).clicked() {
+                            if row.is_some()
+                                && theme::primary_button(ui, &t("pins.jump"), true).clicked()
+                            {
                                 jump = Some(pin.message_id.clone());
                             }
                             if theme::secondary_button(ui, &t("pins.unpin")).clicked() {
@@ -928,17 +1239,30 @@ impl SeresApp {
         let read = self.view.read_seq >= row.seq;
         let response = modal(ctx, "message-info", 420.0, |ui| {
             title(ui, icon::INFO, &t("msgInfo.title"));
-            egui::Frame::new().fill(pal().raised).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(10)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new(content_preview(&row.shown)).color(pal().text));
-            });
+            egui::Frame::new()
+                .fill(pal().raised)
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new(content_preview(&row.shown)).color(pal().text));
+                });
             for (label, value) in [
                 (t("msgInfo.sent"), format_date_time(&row.created_at)),
-                (t("msgInfo.read"), if read { "✔✔".into() } else { t("msgInfo.notYet") }),
+                (
+                    t("msgInfo.read"),
+                    if read {
+                        "✔✔".into()
+                    } else {
+                        t("msgInfo.notYet")
+                    },
+                ),
             ] {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(label).strong().color(pal().text));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| theme::hint(ui, &value));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        theme::hint(ui, &value)
+                    });
                 });
             }
             buttons(ui, &t("common.close"), None, true).0
@@ -970,24 +1294,45 @@ impl SeresApp {
             for (index, key) in REPORT_REASONS.iter().enumerate() {
                 let on = *reason == index;
                 let row = ui.horizontal(|ui| {
-                    ui.label(theme::icon_text(if on { icon::RADIO_ON } else { icon::RADIO_OFF }, 20.0).color(if on { p.accent_soft } else { p.muted }));
+                    ui.label(
+                        theme::icon_text(if on { icon::RADIO_ON } else { icon::RADIO_OFF }, 20.0)
+                            .color(if on { p.accent_soft } else { p.muted }),
+                    );
                     ui.label(RichText::new(t(&format!("report.reason.{key}"))).color(p.text));
                 });
                 if row.response.interact(Sense::click()).clicked() {
                     *reason = index;
                 }
             }
-            ui.add(egui::TextEdit::multiline(details).hint_text(t("report.details")).desired_rows(3).desired_width(f32::INFINITY).char_limit(1000));
+            ui.add(
+                egui::TextEdit::multiline(details)
+                    .hint_text(t("report.details"))
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .char_limit(1000),
+            );
             if let Some((_, _, text)) = message {
-                egui::Frame::new().fill(p.raised).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(10)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    let text = if text.is_empty() { t("report.noText") } else { text.clone() };
-                    ui.label(RichText::new(text).italics().color(p.text));
-                });
+                egui::Frame::new()
+                    .fill(p.raised)
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let text = if text.is_empty() {
+                            t("report.noText")
+                        } else {
+                            text.clone()
+                        };
+                        ui.label(RichText::new(text).italics().color(p.text));
+                    });
                 theme::toggle(ui, include, &t("report.include"));
                 theme::hint(ui, &t("report.includeHint"));
             }
-            let blocked = self.social.blocked.iter().any(|b| b.username == user.username);
+            let blocked = self
+                .social
+                .blocked
+                .iter()
+                .any(|b| b.username == user.username);
             if !blocked {
                 theme::toggle(ui, block, &t("report.alsoBlock"));
             }
@@ -1007,7 +1352,17 @@ impl SeresApp {
                 username: user.username.clone(),
                 reason: REPORT_REASONS[*reason].to_string(),
                 details: details.clone(),
-                message: message.map(|(chat, id, text)| (chat.clone(), id.clone(), if *include && !text.is_empty() { Some(text.clone()) } else { None })),
+                message: message.map(|(chat, id, text)| {
+                    (
+                        chat.clone(),
+                        id.clone(),
+                        if *include && !text.is_empty() {
+                            Some(text.clone())
+                        } else {
+                            None
+                        },
+                    )
+                }),
                 block: *block,
             });
         }
@@ -1015,7 +1370,9 @@ impl SeresApp {
     }
 
     pub(super) fn confirm_window(&mut self, ctx: &egui::Context) {
-        let Some(confirm) = self.confirm.take() else { return };
+        let Some(confirm) = self.confirm.take() else {
+            return;
+        };
         let response = modal(ctx, "confirm", 380.0, |ui| {
             ui.label(RichText::new(&confirm.text).size(16.0).color(pal().text));
             let mut result = (false, false);
@@ -1039,26 +1396,32 @@ impl SeresApp {
     }
 
     pub(super) fn backup_codes_window(&mut self, ctx: &egui::Context) {
-        let Some(codes) = self.backup_codes.clone() else { return };
+        let Some(codes) = self.backup_codes.clone() else {
+            return;
+        };
         let mut close = false;
         let mut save = false;
         modal(ctx, "backup-codes", 440.0, |ui| {
             title(ui, icon::KEY, &t("codes.title"));
             theme::hint(ui, &t("codes.text"));
             ui.label(RichText::new(t("codes.warning")).color(pal().warn));
-            egui::Grid::new("codes").num_columns(2).spacing([24.0, 6.0]).show(ui, |ui| {
-                for (i, code) in codes.iter().enumerate() {
-                    ui.label(RichText::new(code).monospace().size(16.0).color(pal().text));
-                    if i % 2 == 1 {
-                        ui.end_row();
+            egui::Grid::new("codes")
+                .num_columns(2)
+                .spacing([24.0, 6.0])
+                .show(ui, |ui| {
+                    for (i, code) in codes.iter().enumerate() {
+                        ui.label(RichText::new(code).monospace().size(16.0).color(pal().text));
+                        if i % 2 == 1 {
+                            ui.end_row();
+                        }
                     }
-                }
-            });
+                });
             ui.horizontal(|ui| {
                 if theme::icon_text_button(ui, icon::COPY, t("codes.copy").trim()).clicked() {
                     ui.ctx().copy_text(codes.join("\n"));
                 }
-                if theme::icon_text_button(ui, icon::DOWNLOAD, t("codes.download").trim()).clicked() {
+                if theme::icon_text_button(ui, icon::DOWNLOAD, t("codes.download").trim()).clicked()
+                {
                     save = true;
                 }
             });
@@ -1068,12 +1431,25 @@ impl SeresApp {
             });
         });
         if save {
-            let name = self.me.as_ref().map(|m| m.username.clone()).unwrap_or_default();
-            if let Some(path) = rfd::FileDialog::new().set_file_name(format!("seres-backup-codes-{name}.txt")).save_file() {
+            let name = self
+                .me
+                .as_ref()
+                .map(|m| m.username.clone())
+                .unwrap_or_default();
+            if let Some(path) = rfd::FileDialog::new()
+                .set_file_name(format!("seres-backup-codes-{name}.txt"))
+                .save_file()
+            {
                 let text = format!(
                     "{}\n{}\n\n{}\n\n{}\n{}\n",
                     tf("codes.fileTitle", &[("name", &name)]),
-                    tf("codes.fileCreated", &[("date", &chrono::Local::now().format("%d.%m.%Y %H:%M").to_string())]),
+                    tf(
+                        "codes.fileCreated",
+                        &[(
+                            "date",
+                            &chrono::Local::now().format("%d.%m.%Y %H:%M").to_string()
+                        )]
+                    ),
                     codes.join("\n"),
                     t("codes.fileHint1"),
                     t("codes.fileHint2"),
@@ -1090,7 +1466,9 @@ impl SeresApp {
     }
 
     pub(super) fn link_confirm(&mut self, ctx: &egui::Context) {
-        let Some(request) = self.link_found.clone() else { return };
+        let Some(request) = self.link_found.clone() else {
+            return;
+        };
         let mut decided = None;
         modal(ctx, "link-confirm", 420.0, |ui| {
             title(ui, icon::DEVICES, &t("link.confirmTitle"));
@@ -1099,8 +1477,14 @@ impl SeresApp {
                 .as_deref()
                 .map(crate::client::device_name)
                 .unwrap_or_else(|| "?".into());
-            ui.label(RichText::new(tf("link.confirmText", &[("device", &device)])).color(pal().text));
-            ui.label(RichText::new(tf("link.checkCompare", &[("code", &request.check)])).strong().color(pal().text));
+            ui.label(
+                RichText::new(tf("link.confirmText", &[("device", &device)])).color(pal().text),
+            );
+            ui.label(
+                RichText::new(tf("link.checkCompare", &[("code", &request.check)]))
+                    .strong()
+                    .color(pal().text),
+            );
             ui.add_space(6.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if theme::primary_button(ui, &t("native.allowLink"), true).clicked() {
@@ -1116,7 +1500,11 @@ impl SeresApp {
             if let Some(ui) = &mut self.settings_ui {
                 ui.link_code.clear();
             }
-            self.send(if allow { Cmd::ApproveLink(request) } else { Cmd::DenyLink(request) });
+            self.send(if allow {
+                Cmd::ApproveLink(request)
+            } else {
+                Cmd::DenyLink(request)
+            });
         }
     }
 }

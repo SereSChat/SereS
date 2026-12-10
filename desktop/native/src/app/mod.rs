@@ -15,8 +15,8 @@ use std::{
 
 use chrono::Local;
 use eframe::egui::{
-    self, Color32, CornerRadius, Key, Margin, RichText, ScrollArea, Stroke,
-    TextEdit, TextureHandle, Vec2,
+    self, Color32, CornerRadius, Key, Margin, RichText, ScrollArea, Stroke, TextEdit,
+    TextureHandle, Vec2,
 };
 
 use crate::{
@@ -32,6 +32,7 @@ use crate::{
 mod call;
 mod chat;
 mod dialogs;
+mod matrix_ui;
 mod nav;
 mod settings;
 pub mod theme;
@@ -165,7 +166,6 @@ enum Dialog {
         block: bool,
         error: String,
     },
-    Matrix,
     /// Add people to the running call.
     CallAdd {
         selected: Vec<String>,
@@ -212,6 +212,7 @@ pub struct SeresApp {
     /// The picture shown large in the call window.
     call_large: Option<String>,
     ring: Option<(&'static str, crate::audio::Player)>,
+    matrix: matrix_ui::MatrixUi,
     /// Decoded sounds (voice messages), by file id.
     voices: HashMap<String, std::sync::Arc<crate::audio::Pcm>>,
     voice_loading: HashSet<String>,
@@ -399,6 +400,7 @@ impl SeresApp {
             call_textures: HashMap::new(),
             call_large: None,
             ring: None,
+            matrix: Default::default(),
             voices: HashMap::new(),
             voice_loading: HashSet::new(),
             player: None,
@@ -453,6 +455,7 @@ impl SeresApp {
     }
 
     fn handle_events(&mut self, ctx: &egui::Context) {
+        self.matrix_events();
         while let Ok(event) = self.events.try_recv() {
             match event {
                 Event::LoggedOut { reason } => {
@@ -591,12 +594,22 @@ impl SeresApp {
                         self.images.insert(file_id, texture);
                     }
                 }
-                Event::SearchHits { query, hits, done, total, running } => {
+                Event::SearchHits {
+                    query,
+                    hits,
+                    done,
+                    total,
+                    running,
+                } => {
                     self.search_hits = hits;
                     self.search_state = (query, done, total, running);
                 }
                 Event::JumpTo(id) => self.view.jump_to = Some(id),
-                Event::Calls { incoming, joinable, active } => {
+                Event::Calls {
+                    incoming,
+                    joinable,
+                    active,
+                } => {
                     self.calls_incoming = incoming;
                     self.calls_joinable = joinable;
                     self.call = active;
@@ -646,15 +659,17 @@ impl SeresApp {
                     }
                 }
                 Event::Avatar { username, bytes } => {
-                    let texture = bytes.and_then(|b| image::load_from_memory(&b).ok()).map(|img| {
-                        let img = img.thumbnail(128, 128).to_rgba8();
-                        let size = [img.width() as usize, img.height() as usize];
-                        ctx.load_texture(
-                            format!("avatar-{username}"),
-                            egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()),
-                            egui::TextureOptions::LINEAR,
-                        )
-                    });
+                    let texture = bytes
+                        .and_then(|b| image::load_from_memory(&b).ok())
+                        .map(|img| {
+                            let img = img.thumbnail(128, 128).to_rgba8();
+                            let size = [img.width() as usize, img.height() as usize];
+                            ctx.load_texture(
+                                format!("avatar-{username}"),
+                                egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()),
+                                egui::TextureOptions::LINEAR,
+                            )
+                        });
                     self.avatars.insert(username, texture);
                 }
                 Event::Twofa(status) => {
@@ -705,6 +720,7 @@ impl SeresApp {
         self.avatars.clear();
         self.avatar_requested.borrow_mut().clear();
         self.nav = View::Chats;
+        self.matrix_reset();
     }
 
     fn open_chat(&mut self, id: String) {
@@ -750,7 +766,14 @@ impl SeresApp {
 
     fn form_result(&mut self, form: Form, result: Result<String, String>) {
         match (form, &mut self.dialog) {
-            (Form::AddFriend, Some(Dialog::AddFriend { message, error, username })) => {
+            (
+                Form::AddFriend,
+                Some(Dialog::AddFriend {
+                    message,
+                    error,
+                    username,
+                }),
+            ) => {
                 *error = result.is_err();
                 if result.is_ok() {
                     username.clear();
@@ -840,19 +863,22 @@ impl SeresApp {
 
     fn logo(ui: &mut egui::Ui, size: f32) {
         let id = egui::Id::unique("seres-logo");
-        let texture = ui.ctx().data(|d| d.get_temp::<TextureHandle>(id)).or_else(|| {
-            let img = image::load_from_memory(include_bytes!("../../assets/icon-256.png"))
-                .ok()?
-                .to_rgba8();
-            let size = [img.width() as usize, img.height() as usize];
-            let texture = ui.ctx().load_texture(
-                "seres-logo",
-                egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()),
-                egui::TextureOptions::LINEAR,
-            );
-            ui.ctx().data_mut(|d| d.insert_temp(id, texture.clone()));
-            Some(texture)
-        });
+        let texture = ui
+            .ctx()
+            .data(|d| d.get_temp::<TextureHandle>(id))
+            .or_else(|| {
+                let img = image::load_from_memory(include_bytes!("../../assets/icon-256.png"))
+                    .ok()?
+                    .to_rgba8();
+                let size = [img.width() as usize, img.height() as usize];
+                let texture = ui.ctx().load_texture(
+                    "seres-logo",
+                    egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()),
+                    egui::TextureOptions::LINEAR,
+                );
+                ui.ctx().data_mut(|d| d.insert_temp(id, texture.clone()));
+                Some(texture)
+            });
         if let Some(texture) = texture {
             ui.add(
                 egui::Image::new(&texture)
@@ -1367,7 +1393,7 @@ fn create_tray(ctx: &egui::Context) -> Option<tray_icon::TrayIcon> {
         menu::{Menu, MenuEvent, MenuItem},
         Icon, MouseButton, TrayIconBuilder, TrayIconEvent,
     };
-    let png = image::load_from_memory(include_bytes!("../assets/icon-64.png"))
+    let png = image::load_from_memory(include_bytes!("../../assets/icon-64.png"))
         .ok()?
         .to_rgba8();
     let (w, h) = png.dimensions();
@@ -1506,10 +1532,16 @@ impl eframe::App for SeresApp {
                     self.last_social = Instant::now();
                     self.send(Cmd::LoadSocial);
                 }
+                self.matrix_start(&ctx);
                 self.rail(ui);
                 self.sidebar(ui);
-                self.chat_area(ui);
+                if self.nav == View::Matrix {
+                    self.matrix_area(ui);
+                } else {
+                    self.chat_area(ui);
+                }
                 self.dialogs(&ctx);
+                self.matrix_dialogs(&ctx);
                 self.settings_window(&ctx);
                 self.link_confirm(&ctx);
                 self.lightbox_window(&ctx);
@@ -1529,4 +1561,3 @@ impl eframe::App for SeresApp {
         self.storage.save_settings(&self.settings);
     }
 }
-

@@ -344,7 +344,10 @@ pub struct CallParticipant {
 
 impl CallParticipant {
     pub fn name(&self) -> &str {
-        self.display_name.as_deref().filter(|n| !n.is_empty()).unwrap_or(&self.username)
+        self.display_name
+            .as_deref()
+            .filter(|n| !n.is_empty())
+            .unwrap_or(&self.username)
     }
 }
 

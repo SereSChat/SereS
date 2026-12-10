@@ -145,6 +145,20 @@ impl Storage {
         self.save_protected("session.bin", session)
     }
 
+    /// The Matrix login (homeserver, tokens, the key of its database).
+    pub fn load_matrix(&self) -> Option<serde_json::Value> {
+        self.load_protected("matrix.bin")
+    }
+
+    pub fn save_matrix(&self, session: &serde_json::Value) -> bool {
+        self.save_protected("matrix.bin", session)
+    }
+
+    pub fn clear_matrix(&self) {
+        let _ = fs::remove_file(self.dir.join("matrix.bin"));
+        let _ = fs::remove_dir_all(self.dir.join("matrix"));
+    }
+
     pub fn clear_session(&self) {
         let _ = fs::remove_file(self.dir.join("session.bin"));
     }

@@ -68,7 +68,8 @@ impl OpusDecoder {
         let channels = channels.clamp(1, 2);
         let mut error = 0;
         // SAFETY: valid arguments; the result is checked for null.
-        let raw = unsafe { unsafe_libopus::opus_decoder_create(48_000, channels as i32, &mut error) };
+        let raw =
+            unsafe { unsafe_libopus::opus_decoder_create(48_000, channels as i32, &mut error) };
         if raw.is_null() || error != 0 {
             return Err(format!("opus decoder: {error}"));
         }
@@ -91,9 +92,15 @@ impl OpusDecoder {
             (packet.as_ptr(), packet.len() as i32)
         };
         // For concealment the frame size has to be one packet (20 ms).
-        let frames = if packet.is_empty() { 960 } else { MAX_FRAMES as i32 };
+        let frames = if packet.is_empty() {
+            960
+        } else {
+            MAX_FRAMES as i32
+        };
         // SAFETY: `out` holds `frames * channels` samples; `data` is valid for `len` bytes.
-        let decoded = unsafe { unsafe_libopus::opus_decode_float(self.raw, data, len, out.as_mut_ptr(), frames, 0) };
+        let decoded = unsafe {
+            unsafe_libopus::opus_decode_float(self.raw, data, len, out.as_mut_ptr(), frames, 0)
+        };
         if decoded < 0 {
             return Err(format!("opus decode: {decoded}"));
         }
@@ -180,7 +187,12 @@ pub fn decode(bytes: Vec<u8>, name: &str) -> Result<Pcm, String> {
     }
     let source = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
     let probed = symphonia::default::get_probe()
-        .format(&hint, source, &FormatOptions::default(), &MetadataOptions::default())
+        .format(
+            &hint,
+            source,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
         .map_err(|e| e.to_string())?;
     let mut format = probed.format;
     let track = format
@@ -444,7 +456,9 @@ pub fn output_stream(
 }
 
 /// Opens the default microphone; `take` gets mono samples at the returned rate.
-pub fn input_stream(mut take: impl FnMut(&[f32]) + Send + 'static) -> Result<(cpal::Stream, u32), String> {
+pub fn input_stream(
+    mut take: impl FnMut(&[f32]) + Send + 'static,
+) -> Result<(cpal::Stream, u32), String> {
     let device = cpal::default_host()
         .default_input_device()
         .ok_or_else(|| crate::i18n::t("voice.noMicrophone"))?;
@@ -459,7 +473,10 @@ pub fn input_stream(mut take: impl FnMut(&[f32]) + Send + 'static) -> Result<(cp
             &stream_config,
             move |data: &[f32], _: &cpal::InputCallbackInfo| {
                 mono.clear();
-                mono.extend(data.chunks(channels).map(|f| f.iter().sum::<f32>() / f.len() as f32));
+                mono.extend(
+                    data.chunks(channels)
+                        .map(|f| f.iter().sum::<f32>() / f.len() as f32),
+                );
                 take(&mono);
             },
             on_error,
@@ -470,7 +487,10 @@ pub fn input_stream(mut take: impl FnMut(&[f32]) + Send + 'static) -> Result<(cp
             move |data: &[i16], _: &cpal::InputCallbackInfo| {
                 mono.clear();
                 mono.extend(data.chunks(channels).map(|f| {
-                    f.iter().map(|s| f32::from(*s) / f32::from(i16::MAX)).sum::<f32>() / f.len() as f32
+                    f.iter()
+                        .map(|s| f32::from(*s) / f32::from(i16::MAX))
+                        .sum::<f32>()
+                        / f.len() as f32
                 }));
                 take(&mono);
             },
@@ -482,7 +502,10 @@ pub fn input_stream(mut take: impl FnMut(&[f32]) + Send + 'static) -> Result<(cp
             move |data: &[u16], _: &cpal::InputCallbackInfo| {
                 mono.clear();
                 mono.extend(data.chunks(channels).map(|f| {
-                    f.iter().map(|s| f32::from(*s) / f32::from(u16::MAX) * 2.0 - 1.0).sum::<f32>() / f.len() as f32
+                    f.iter()
+                        .map(|s| f32::from(*s) / f32::from(u16::MAX) * 2.0 - 1.0)
+                        .sum::<f32>()
+                        / f.len() as f32
                 }));
                 take(&mono);
             },
@@ -492,7 +515,9 @@ pub fn input_stream(mut take: impl FnMut(&[f32]) + Send + 'static) -> Result<(cp
         other => return Err(format!("sound format {other:?} is not supported")),
     };
     let stream = stream.map_err(|_| crate::i18n::t("voice.noMicrophone"))?;
-    stream.play().map_err(|_| crate::i18n::t("voice.noMicrophone"))?;
+    stream
+        .play()
+        .map_err(|_| crate::i18n::t("voice.noMicrophone"))?;
     Ok((stream, rate))
 }
 
@@ -534,7 +559,10 @@ impl Recorder {
     }
 
     pub fn seconds(&self) -> f64 {
-        self.started.elapsed().as_secs_f64().min(MAX_RECORDING_SECONDS)
+        self.started
+            .elapsed()
+            .as_secs_f64()
+            .min(MAX_RECORDING_SECONDS)
     }
 
     /// How loud the last moment was (0 to 1), for the level display.
@@ -553,7 +581,10 @@ impl Recorder {
         let max = (self.seconds() * f64::from(self.rate)) as usize;
         let samples = &samples[..samples.len().min(max)];
         let seconds = samples.len() as f64 / f64::from(self.rate.max(1));
-        (wav(&resample(samples, self.rate, VOICE_RATE), VOICE_RATE), seconds)
+        (
+            wav(&resample(samples, self.rate, VOICE_RATE), VOICE_RATE),
+            seconds,
+        )
     }
 }
 
@@ -599,9 +630,13 @@ mod tests {
             assert!(!packet.is_empty() && packet.len() < 400);
             out.extend(decoder.decode(&packet).expect("decode"));
         }
-        assert_eq!(out.len(), sound.len() / OpusEncoder::FRAME * OpusEncoder::FRAME);
+        assert_eq!(
+            out.len(),
+            sound.len() / OpusEncoder::FRAME * OpusEncoder::FRAME
+        );
         // The tone is still there (not silence).
-        let energy: f32 = out[4800..].iter().map(|s| s * s).sum::<f32>() / (out.len() - 4800) as f32;
+        let energy: f32 =
+            out[4800..].iter().map(|s| s * s).sum::<f32>() / (out.len() - 4800) as f32;
         assert!(energy > 0.05, "energy {energy}");
         // A lost packet is concealed instead of failing.
         assert_eq!(decoder.decode(&[]).expect("conceal").len(), 960);
@@ -616,13 +651,29 @@ mod format_tests {
     #[test]
     fn browser_recordings_are_decoded() {
         for (name, bytes) in [
-            ("voice.webm", &include_bytes!("../tests/fixtures/voice.webm")[..]),
-            ("voice.ogg", &include_bytes!("../tests/fixtures/voice.ogg")[..]),
-            ("voice.m4a", &include_bytes!("../tests/fixtures/voice.m4a")[..]),
-            ("voice.mp3", &include_bytes!("../tests/fixtures/voice.mp3")[..]),
+            (
+                "voice.webm",
+                &include_bytes!("../tests/fixtures/voice.webm")[..],
+            ),
+            (
+                "voice.ogg",
+                &include_bytes!("../tests/fixtures/voice.ogg")[..],
+            ),
+            (
+                "voice.m4a",
+                &include_bytes!("../tests/fixtures/voice.m4a")[..],
+            ),
+            (
+                "voice.mp3",
+                &include_bytes!("../tests/fixtures/voice.mp3")[..],
+            ),
         ] {
             let pcm = decode(bytes.to_vec(), name).unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert!((pcm.seconds() - 0.6).abs() < 0.15, "{name}: {} s", pcm.seconds());
+            assert!(
+                (pcm.seconds() - 0.6).abs() < 0.15,
+                "{name}: {} s",
+                pcm.seconds()
+            );
             let mono = pcm.mono();
             let energy: f32 = mono.iter().map(|s| s * s).sum::<f32>() / mono.len() as f32;
             assert!(energy > 0.001, "{name}: silent ({energy})");

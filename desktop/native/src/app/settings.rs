@@ -226,16 +226,10 @@ impl SeresApp {
 
                         // Display name
                         theme::card(ui, |ui| {
-                            theme::section_title(
-                                ui,
-                                icon::BADGE,
-                                &t("settings.displayNameText"),
-                            );
+                            theme::section_title(ui, icon::BADGE, &t("settings.displayNameText"));
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(me.name()).strong().color(p.text));
-                                ui.label(
-                                    RichText::new(format!("@{}", me.username)).color(p.muted),
-                                );
+                                ui.label(RichText::new(format!("@{}", me.username)).color(p.muted));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if theme::icon_text_button(ui, icon::EDIT, &t("settings.edit"))
                                         .clicked()
@@ -262,8 +256,9 @@ impl SeresApp {
                                     if theme::icon_text_button(ui, icon::EDIT, &t("settings.edit"))
                                         .clicked()
                                     {
-                                        open_sub =
-                                            Some(Sub::Status(me.status.clone().unwrap_or_default()));
+                                        open_sub = Some(Sub::Status(
+                                            me.status.clone().unwrap_or_default(),
+                                        ));
                                     }
                                 });
                             });
@@ -272,15 +267,14 @@ impl SeresApp {
                         // Profile picture
                         theme::card(ui, |ui| {
                             theme::section_title(ui, icon::ACCOUNT, &t("settings.avatarText"));
-                            if theme::icon_text_button(
-                                ui,
-                                icon::PHOTO,
-                                &t("settings.avatarChange"),
-                            )
-                            .clicked()
+                            if theme::icon_text_button(ui, icon::PHOTO, &t("settings.avatarChange"))
+                                .clicked()
                             {
                                 if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("PNG, JPG, GIF, WebP", &["png", "jpg", "jpeg", "gif", "webp"])
+                                    .add_filter(
+                                        "PNG, JPG, GIF, WebP",
+                                        &["png", "jpg", "jpeg", "gif", "webp"],
+                                    )
                                     .pick_file()
                                 {
                                     state.devices_message.clear();
@@ -509,7 +503,9 @@ impl SeresApp {
                                     );
                                     for (id, name, used) in &status.passkeys {
                                         ui.horizontal(|ui| {
-                                            ui.label(theme::icon_text(icon::PASSKEY, 18.0).color(p.text));
+                                            ui.label(
+                                                theme::icon_text(icon::PASSKEY, 18.0).color(p.text),
+                                            );
                                             ui.label(RichText::new(name).color(p.text));
                                             let meta = match used {
                                                 Some(at) => tf(
@@ -522,8 +518,11 @@ impl SeresApp {
                                             ui.with_layout(
                                                 Layout::right_to_left(Align::Center),
                                                 |ui| {
-                                                    if theme::secondary_button(ui, &t("twofa.remove"))
-                                                        .clicked()
+                                                    if theme::secondary_button(
+                                                        ui,
+                                                        &t("twofa.remove"),
+                                                    )
+                                                    .clicked()
                                                     {
                                                         open_sub = Some(Sub::AskPassword {
                                                             purpose: Purpose::PasskeyRemove(
@@ -539,12 +538,17 @@ impl SeresApp {
                                     }
                                     if status.totp {
                                         ui.horizontal(|ui| {
-                                            ui.label(RichText::new(t("twofa.totpOn")).color(p.text));
+                                            ui.label(
+                                                RichText::new(t("twofa.totpOn")).color(p.text),
+                                            );
                                             ui.with_layout(
                                                 Layout::right_to_left(Align::Center),
                                                 |ui| {
-                                                    if theme::secondary_button(ui, &t("twofa.remove"))
-                                                        .clicked()
+                                                    if theme::secondary_button(
+                                                        ui,
+                                                        &t("twofa.remove"),
+                                                    )
+                                                    .clicked()
                                                     {
                                                         open_sub = Some(Sub::AskPassword {
                                                             purpose: Purpose::TotpRemove,

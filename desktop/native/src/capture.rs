@@ -49,7 +49,10 @@ mod platform {
     fn camera() -> Result<FrameSource, String> {
         use nokhwa::{
             pixel_format::RgbAFormat,
-            utils::{CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType, Resolution},
+            utils::{
+                CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType,
+                Resolution,
+            },
             Camera,
         };
         let wanted = CameraFormat::new(Resolution::new(1280, 720), FrameFormat::MJPEG, 30);

@@ -417,15 +417,15 @@ pub fn toggle(ui: &mut egui::Ui, on: &mut bool, text: &str) -> Response {
     let p = pal();
     let response = ui
         .horizontal(|ui| {
-            let (rect, mut response) = ui.allocate_exact_size(Vec2::new(38.0, 22.0), Sense::click());
+            let (rect, mut response) =
+                ui.allocate_exact_size(Vec2::new(38.0, 22.0), Sense::click());
             if response.clicked() {
                 *on = !*on;
                 response.mark_changed();
             }
             let t = ui.ctx().animate_bool(response.id, *on);
             let bg = if *on { p.accent } else { p.hover };
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(11), bg);
+            ui.painter().rect_filled(rect, CornerRadius::same(11), bg);
             let x = egui::lerp(rect.left() + 11.0..=rect.right() - 11.0, t);
             ui.painter()
                 .circle_filled(egui::pos2(x, rect.center().y), 8.0, Color32::WHITE);
@@ -572,10 +572,7 @@ pub fn install_fonts(ctx: &egui::Context) {
                 name.into(),
                 std::sync::Arc::new(egui::FontData::from_owned(data)),
             );
-            let family = fonts
-                .families
-                .entry(FontFamily::Proportional)
-                .or_default();
+            let family = fonts.families.entry(FontFamily::Proportional).or_default();
             if name == "segoe" {
                 family.insert(0, name.into());
             } else {
@@ -586,17 +583,13 @@ pub fn install_fonts(ctx: &egui::Context) {
     fonts.font_data.insert(
         "icons".into(),
         std::sync::Arc::new(
-            egui::FontData::from_static(include_bytes!(
-                "../../assets/material-symbols-subset.ttf"
-            ))
-            .tweak(egui::FontTweak {
-                y_offset_factor: 0.0,
-                ..Default::default()
-            }),
+            egui::FontData::from_static(include_bytes!("../../assets/material-symbols-subset.ttf"))
+                .tweak(egui::FontTweak {
+                    y_offset_factor: 0.0,
+                    ..Default::default()
+                }),
         ),
     );
-    fonts
-        .families
-        .insert(icon_family(), vec!["icons".into()]);
+    fonts.families.insert(icon_family(), vec!["icons".into()]);
     ctx.set_fonts(fonts);
 }

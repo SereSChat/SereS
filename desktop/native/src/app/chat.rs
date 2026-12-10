@@ -50,7 +50,11 @@ fn poll_parts(poll: &serde_json::Value) -> Option<(String, Vec<String>, bool)> {
         .as_array()?
         .iter()
         .take(12)
-        .map(|o| o.as_str().map(str::to_string).unwrap_or_else(|| o.to_string()))
+        .map(|o| {
+            o.as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| o.to_string())
+        })
         .collect();
     if options.len() < 2 {
         return None;
@@ -87,7 +91,11 @@ impl SeresApp {
             }))
             .show(ui, |ui| self.composer(ui, &chat_id));
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(p.main).inner_margin(Margin::symmetric(24, 0)))
+            .frame(
+                egui::Frame::new()
+                    .fill(p.main)
+                    .inner_margin(Margin::symmetric(24, 0)),
+            )
             .show(ui, |ui| {
                 self.chat_bars(ui);
                 self.messages(ui, &chat_id);
@@ -96,11 +104,23 @@ impl SeresApp {
 
     fn chat_header(&mut self, ui: &mut egui::Ui, chat_id: &str) {
         let p = pal();
-        let summary = self.chats.iter().find(|r| r.chat.id == chat_id).map(|r| r.chat.clone());
-        let opened = self.view.opened.as_ref().map(|o| o.chat.clone()).or(summary);
+        let summary = self
+            .chats
+            .iter()
+            .find(|r| r.chat.id == chat_id)
+            .map(|r| r.chat.clone());
+        let opened = self
+            .view
+            .opened
+            .as_ref()
+            .map(|o| o.chat.clone())
+            .or(summary);
         let title = opened.as_ref().map(|c| c.name.clone()).unwrap_or_default();
         let group = opened.as_ref().is_some_and(|c| c.is_group());
-        let other = opened.as_ref().and_then(|c| c.other_user.clone()).unwrap_or_default();
+        let other = opened
+            .as_ref()
+            .and_then(|c| c.other_user.clone())
+            .unwrap_or_default();
         let mut open_info = false;
         egui::Panel::top("chat-header")
             .show_separator_line(false)
@@ -153,8 +173,20 @@ impl SeresApp {
                         }
                         // Green while a call runs in this chat that can be joined.
                         let running = self.calls_joinable.iter().any(|c| c.chat_id == chat_id)
-                            || self.call.as_ref().is_some_and(|c| c.call.chat_id == chat_id);
-                        if theme::icon_button_ex(ui, icon::CALL, 22.0, &t("call.start"), running, None).clicked() {
+                            || self
+                                .call
+                                .as_ref()
+                                .is_some_and(|c| c.call.chat_id == chat_id);
+                        if theme::icon_button_ex(
+                            ui,
+                            icon::CALL,
+                            22.0,
+                            &t("call.start"),
+                            running,
+                            None,
+                        )
+                        .clicked()
+                        {
                             self.send(Cmd::CallStart(chat_id.to_string()));
                         }
                     });
@@ -186,9 +218,12 @@ impl SeresApp {
         }
         if chat.is_group() {
             return (
-                tf("chat.groupSub", &[("count", &chat.members.len().to_string())])
-                    .trim()
-                    .to_string(),
+                tf(
+                    "chat.groupSub",
+                    &[("count", &chat.members.len().to_string())],
+                )
+                .trim()
+                .to_string(),
                 p.muted,
             );
         }
@@ -372,14 +407,24 @@ impl SeresApp {
                         step = 1;
                         response.request_focus();
                     }
-                    if !self.view.search.as_deref().unwrap_or_default().trim().is_empty() {
+                    if !self
+                        .view
+                        .search
+                        .as_deref()
+                        .unwrap_or_default()
+                        .trim()
+                        .is_empty()
+                    {
                         let text = if hits.is_empty() {
                             t("search.none")
                         } else {
                             tf(
                                 "search.count",
                                 &[
-                                    ("index", &(self.view.search_index + 1).min(hits.len()).to_string()),
+                                    (
+                                        "index",
+                                        &(self.view.search_index + 1).min(hits.len()).to_string(),
+                                    ),
                                     ("total", &hits.len().to_string()),
                                 ],
                             )
@@ -390,7 +435,9 @@ impl SeresApp {
                         if theme::icon_button(ui, icon::CLOSE, 18.0, &t("common.close")).clicked() {
                             close = true;
                         }
-                        if theme::icon_button(ui, icon::ARROW_DOWN, 18.0, &t("search.newer")).clicked() {
+                        if theme::icon_button(ui, icon::ARROW_DOWN, 18.0, &t("search.newer"))
+                            .clicked()
+                        {
                             step = -1;
                         }
                         if ui
@@ -432,10 +479,14 @@ impl SeresApp {
         let current_hit = if hits.is_empty() {
             None
         } else {
-            hits.get(hits.len() - 1 - self.view.search_index.min(hits.len() - 1)).cloned()
+            hits.get(hits.len() - 1 - self.view.search_index.min(hits.len() - 1))
+                .cloned()
         };
         let my_id = self.me.as_ref().map(|m| m.id.clone()).unwrap_or_default();
-        let my_name = self.me.as_ref().map(|m| (m.username.clone(), m.name().to_string()));
+        let my_name = self
+            .me
+            .as_ref()
+            .map(|m| (m.username.clone(), m.name().to_string()));
         let pinned: Vec<String> = self
             .view
             .opened
@@ -467,7 +518,12 @@ impl SeresApp {
                         });
                 });
                 ui.add_space(8.0);
-                if self.view.more && ui.vertical_centered(|ui| theme::secondary_button(ui, &t("chat.loadOlder"))).inner.clicked() {
+                if self.view.more
+                    && ui
+                        .vertical_centered(|ui| theme::secondary_button(ui, &t("chat.loadOlder")))
+                        .inner
+                        .clicked()
+                {
                     load_older = true;
                 }
                 let mut last_day = String::new();
@@ -490,7 +546,12 @@ impl SeresApp {
                     }
                     if row.shown.kind == ShownKind::System {
                         ui.vertical_centered(|ui| {
-                            ui.label(RichText::new(&row.shown.text).size(12.5).italics().color(p.muted));
+                            ui.label(
+                                RichText::new(&row.shown.text)
+                                    .size(12.5)
+                                    .italics()
+                                    .color(p.muted),
+                            );
                         });
                         ui.add_space(4.0);
                         continue;
@@ -512,7 +573,13 @@ impl SeresApp {
                     if jump.as_deref() == Some(row.id.as_str()) {
                         response.scroll_to_me(Some(Align::Center));
                     }
-                    self.message_menu(&response, row, chat_id, pinned.contains(&row.id), &mut actions);
+                    self.message_menu(
+                        &response,
+                        row,
+                        chat_id,
+                        pinned.contains(&row.id),
+                        &mut actions,
+                    );
                     ui.add_space(10.0);
                 }
                 ui.add_space(8.0);
@@ -577,15 +644,33 @@ impl SeresApp {
                 ui.horizontal(|ui| {
                     if row.mine {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(RichText::new(format_time(&row.created_at)).size(11.5).color(p.muted));
-                            ui.label(RichText::new(&row.sender_name).strong().size(14.5).color(p.text));
+                            ui.label(
+                                RichText::new(format_time(&row.created_at))
+                                    .size(11.5)
+                                    .color(p.muted),
+                            );
+                            ui.label(
+                                RichText::new(&row.sender_name)
+                                    .strong()
+                                    .size(14.5)
+                                    .color(p.text),
+                            );
                             if pinned {
                                 ui.label(theme::icon_text(icon::PUSH_PIN, 13.0).color(p.muted));
                             }
                         });
                     } else {
-                        ui.label(RichText::new(&row.sender_name).strong().size(14.5).color(p.text));
-                        ui.label(RichText::new(format_time(&row.created_at)).size(11.5).color(p.muted));
+                        ui.label(
+                            RichText::new(&row.sender_name)
+                                .strong()
+                                .size(14.5)
+                                .color(p.text),
+                        );
+                        ui.label(
+                            RichText::new(format_time(&row.created_at))
+                                .size(11.5)
+                                .color(p.muted),
+                        );
                         if pinned {
                             ui.label(theme::icon_text(icon::PUSH_PIN, 13.0).color(p.muted));
                         }
@@ -604,33 +689,49 @@ impl SeresApp {
                 // Own bubbles sit on the right and must hug their content: the width
                 // is known from the frame before.
                 let known = before.map(|rect| rect.width());
-                let width = if row.mine { known.unwrap_or(max_width) } else { max_width };
+                let width = if row.mine {
+                    known.unwrap_or(max_width)
+                } else {
+                    max_width
+                };
                 let response = ui
-                    .allocate_ui_with_layout(Vec2::new(width, 0.0), Layout::top_down(Align::Min), |ui| {
-                        if row.mine && known.is_none() {
-                            ui.set_invisible();
-                            ui.ctx().request_repaint();
-                        }
-                        egui::Frame::new()
-                    .fill(fill)
-                    .stroke(if highlight {
-                        Stroke::new(2.0, p.warn)
-                    } else {
-                        Stroke::NONE
-                    })
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::symmetric(12, 8))
-                    .show(ui, |ui| {
-                        ui.set_max_width(max_width - 24.0);
-                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                            ui.visuals_mut().override_text_color = Some(text_color);
-                            // Selectable text would take the right click meant for the menu.
-                            ui.style_mut().interaction.selectable_labels = false;
-                            self.bubble_content(ui, row, chat_id, my_id, text_color, need_images, actions);
-                        });
-                    })
-                    .response
-                    })
+                    .allocate_ui_with_layout(
+                        Vec2::new(width, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            if row.mine && known.is_none() {
+                                ui.set_invisible();
+                                ui.ctx().request_repaint();
+                            }
+                            egui::Frame::new()
+                                .fill(fill)
+                                .stroke(if highlight {
+                                    Stroke::new(2.0, p.warn)
+                                } else {
+                                    Stroke::NONE
+                                })
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_max_width(max_width - 24.0);
+                                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                        ui.visuals_mut().override_text_color = Some(text_color);
+                                        // Selectable text would take the right click meant for the menu.
+                                        ui.style_mut().interaction.selectable_labels = false;
+                                        self.bubble_content(
+                                            ui,
+                                            row,
+                                            chat_id,
+                                            my_id,
+                                            text_color,
+                                            need_images,
+                                            actions,
+                                        );
+                                    });
+                                })
+                                .response
+                        },
+                    )
                     .inner;
                 if !row.reactions.is_empty() {
                     ui.horizontal_wrapped(|ui| {
@@ -642,15 +743,26 @@ impl SeresApp {
                             };
                             let chip = ui.add(
                                 egui::Button::new(RichText::new(text).size(13.0))
-                                    .fill(if *mine { p.accent.gamma_multiply(0.45) } else { p.raised })
+                                    .fill(if *mine {
+                                        p.accent.gamma_multiply(0.45)
+                                    } else {
+                                        p.raised
+                                    })
                                     .stroke(Stroke::new(1.0, p.border))
                                     .corner_radius(CornerRadius::same(12)),
                             );
                             if chip.clicked() {
-                                let (chat, target, emoji) =
-                                    (chat_id.to_string(), row.id.clone(), if *mine { String::new() } else { emoji.clone() });
+                                let (chat, target, emoji) = (
+                                    chat_id.to_string(),
+                                    row.id.clone(),
+                                    if *mine { String::new() } else { emoji.clone() },
+                                );
                                 actions.push(Box::new(move |app: &mut SeresApp| {
-                                    app.send(Cmd::React { chat_id: chat, target, emoji })
+                                    app.send(Cmd::React {
+                                        chat_id: chat,
+                                        target,
+                                        emoji,
+                                    })
                                 }));
                             }
                         }
@@ -680,7 +792,12 @@ impl SeresApp {
             if content.forwarded == Some(true) {
                 ui.horizontal(|ui| {
                     ui.label(theme::icon_text(icon::FORWARD, 14.0).color(soft));
-                    ui.label(RichText::new(t("msg.forwarded").trim()).italics().size(12.5).color(soft));
+                    ui.label(
+                        RichText::new(t("msg.forwarded").trim())
+                            .italics()
+                            .size(12.5)
+                            .color(soft),
+                    );
                 });
             }
             if let Some(reply) = &content.reply {
@@ -699,7 +816,10 @@ impl SeresApp {
                         if !name.is_empty() {
                             ui.label(RichText::new(name).strong().size(12.5));
                         }
-                        ui.add(egui::Label::new(RichText::new(&reply.preview).size(12.5).color(soft)).truncate());
+                        ui.add(
+                            egui::Label::new(RichText::new(&reply.preview).size(12.5).color(soft))
+                                .truncate(),
+                        );
                     });
             }
             if let Some(file) = &content.file {
@@ -709,7 +829,15 @@ impl SeresApp {
                 self.poll_view(ui, row, poll, chat_id, my_id, actions);
             }
             if let Some(location) = &content.location {
-                self.location_view(ui, row, chat_id, location, content.live.as_ref(), soft, actions);
+                self.location_view(
+                    ui,
+                    row,
+                    chat_id,
+                    location,
+                    content.live.as_ref(),
+                    soft,
+                    actions,
+                );
             }
             if let Some(preview) = &content.preview {
                 if self.settings.link_previews {
@@ -725,7 +853,11 @@ impl SeresApp {
                 ui.label(RichText::new(format!("⚠ {}", row.shown.text.trim())).color(pal().warn));
             }
             ShownKind::Legacy => {
-                ui.label(RichText::new(format!("⚠ {}", t("msg.notEncrypted"))).size(12.0).color(soft));
+                ui.label(
+                    RichText::new(format!("⚠ {}", t("msg.notEncrypted")))
+                        .size(12.0)
+                        .color(soft),
+                );
                 ui.add(egui::Label::new(&row.shown.text).selectable(false));
             }
             _ => {
@@ -751,23 +883,34 @@ impl SeresApp {
             meta.push(t("msg.edited"));
         }
         if let Some(expires) = &row.expires_at {
-            meta.push(tf("disappear.expires", &[("time", &super::format_date_time(expires))]));
+            meta.push(tf(
+                "disappear.expires",
+                &[("time", &super::format_date_time(expires))],
+            ));
         }
         if !meta.is_empty() || row.mine {
             // Only as wide as the bubble's content, so the bubble does not stretch.
             let width = ui.min_rect().width().max(40.0);
-            ui.allocate_ui_with_layout(Vec2::new(width, 16.0), Layout::right_to_left(Align::Center), |ui| {
-                if row.mine {
-                    let read = self.view.read_seq >= row.seq;
-                    ui.label(
-                        theme::icon_text(if read { icon::DONE_ALL } else { icon::CHECK }, 14.0)
-                            .color(if read { Color32::from_rgb(0x53, 0xbd, 0xeb) } else { soft }),
-                    );
-                }
-                if !meta.is_empty() {
-                    ui.label(RichText::new(meta.join(" · ")).size(11.0).color(soft));
-                }
-            });
+            ui.allocate_ui_with_layout(
+                Vec2::new(width, 16.0),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    if row.mine {
+                        let read = self.view.read_seq >= row.seq;
+                        ui.label(
+                            theme::icon_text(if read { icon::DONE_ALL } else { icon::CHECK }, 14.0)
+                                .color(if read {
+                                    Color32::from_rgb(0x53, 0xbd, 0xeb)
+                                } else {
+                                    soft
+                                }),
+                        );
+                    }
+                    if !meta.is_empty() {
+                        ui.label(RichText::new(meta.join(" · ")).size(11.0).color(soft));
+                    }
+                },
+            );
         }
     }
 
@@ -788,22 +931,36 @@ impl SeresApp {
             .fixed_pos(screen.min)
             .show(ctx, |ui| {
                 let background = ui.allocate_rect(screen, Sense::click());
-                ui.painter().rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(225));
+                ui.painter().rect_filled(
+                    screen,
+                    CornerRadius::ZERO,
+                    Color32::from_black_alpha(225),
+                );
                 let room = screen.shrink2(Vec2::new(40.0, 64.0));
                 let size = texture.resolution_vec2();
                 let scale = (room.width() / size.x).min(room.height() / size.y).min(1.0);
                 let rect = egui::Rect::from_center_size(room.center(), size * scale);
-                egui::Image::new(&texture).corner_radius(6).paint_at(ui, rect);
-                let on_picture = ui.interact(rect, egui::Id::unique("lightbox-picture"), Sense::click());
-                let bar = egui::Rect::from_min_size(screen.min + Vec2::new(16.0, 12.0), Vec2::new(screen.width() - 32.0, 40.0));
+                egui::Image::new(&texture)
+                    .corner_radius(6)
+                    .paint_at(ui, rect);
+                let on_picture =
+                    ui.interact(rect, egui::Id::unique("lightbox-picture"), Sense::click());
+                let bar = egui::Rect::from_min_size(
+                    screen.min + Vec2::new(16.0, 12.0),
+                    Vec2::new(screen.width() - 32.0, 40.0),
+                );
                 ui.scope_builder(egui::UiBuilder::new().max_rect(bar), |ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(&file.name).color(Color32::WHITE).size(15.0));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if theme::icon_button(ui, icon::CLOSE, 22.0, &t("common.close")).clicked() {
+                            if theme::icon_button(ui, icon::CLOSE, 22.0, &t("common.close"))
+                                .clicked()
+                            {
                                 close = true;
                             }
-                            if theme::icon_button(ui, icon::DOWNLOAD, 22.0, &t("file.download")).clicked() {
+                            if theme::icon_button(ui, icon::DOWNLOAD, 22.0, &t("file.download"))
+                                .clicked()
+                            {
                                 save = true;
                             }
                         });
@@ -815,7 +972,11 @@ impl SeresApp {
             });
         if save {
             if let Some(path) = rfd::FileDialog::new().set_file_name(&file.name).save_file() {
-                self.send(Cmd::SaveFile { chat_id, file, path });
+                self.send(Cmd::SaveFile {
+                    chat_id,
+                    file,
+                    path,
+                });
             }
         } else if close {
             self.lightbox = None;
@@ -824,7 +985,13 @@ impl SeresApp {
 
     /// The card under a message with a link: site, title, description, picture.
     /// It only shows for a link that is really in the text and opens that link.
-    fn preview_card(ui: &mut egui::Ui, message_id: &str, preview: &serde_json::Value, text: &str, soft: Color32) {
+    fn preview_card(
+        ui: &mut egui::Ui,
+        message_id: &str,
+        preview: &serde_json::Value,
+        text: &str,
+        soft: Color32,
+    ) {
         let (Some(url), Some(title)) = (preview["url"].as_str(), preview["title"].as_str()) else {
             return;
         };
@@ -839,13 +1006,22 @@ impl SeresApp {
         let texture: Option<TextureHandle> = ui.ctx().data(|d| d.get_temp(id)).or_else(|| {
             let data = preview["image"].as_str()?.split_once(";base64,")?.1;
             use base64::Engine as _;
-            let bytes = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
-            let image = image::load_from_memory(&bytes).ok()?.thumbnail(480, 480).to_rgba8();
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .ok()?;
+            let image = image::load_from_memory(&bytes)
+                .ok()?
+                .thumbnail(480, 480)
+                .to_rgba8();
             let color = egui::ColorImage::from_rgba_unmultiplied(
                 [image.width() as usize, image.height() as usize],
                 image.as_raw(),
             );
-            let texture = ui.ctx().load_texture(format!("preview-{message_id}"), color, egui::TextureOptions::LINEAR);
+            let texture = ui.ctx().load_texture(
+                format!("preview-{message_id}"),
+                color,
+                egui::TextureOptions::LINEAR,
+            );
             ui.ctx().data_mut(|d| d.insert_temp(id, texture.clone()));
             Some(texture)
         });
@@ -856,11 +1032,18 @@ impl SeresApp {
             .show(ui, |ui| {
                 ui.set_max_width(320.0);
                 if let Some(texture) = &texture {
-                    ui.add(egui::Image::new(texture).max_size(Vec2::new(320.0, 180.0)).corner_radius(6));
+                    ui.add(
+                        egui::Image::new(texture)
+                            .max_size(Vec2::new(320.0, 180.0))
+                            .corner_radius(6),
+                    );
                 }
                 ui.label(RichText::new(host).size(11.5).color(soft));
                 ui.label(RichText::new(title).strong().size(14.0));
-                if let Some(description) = preview["description"].as_str().filter(|d| !d.trim().is_empty()) {
+                if let Some(description) = preview["description"]
+                    .as_str()
+                    .filter(|d| !d.trim().is_empty())
+                {
                     ui.label(RichText::new(description).size(12.5).color(soft));
                 }
             })
@@ -892,7 +1075,9 @@ impl SeresApp {
                     );
                     if response.clicked() {
                         let (file, chat) = (file.clone(), chat_id.to_string());
-                        actions.push(Box::new(move |app: &mut SeresApp| app.lightbox = Some((file, chat))));
+                        actions.push(Box::new(move |app: &mut SeresApp| {
+                            app.lightbox = Some((file, chat))
+                        }));
                     }
                 }
                 None => {
@@ -932,7 +1117,9 @@ impl SeresApp {
                         } else {
                             file.name.clone()
                         };
-                        ui.add(egui::Label::new(RichText::new(title).strong().size(14.0)).truncate());
+                        ui.add(
+                            egui::Label::new(RichText::new(title).strong().size(14.0)).truncate(),
+                        );
                         let size = if file.size > 1024 * 1024 {
                             format!("{:.1} MB", file.size as f64 / 1048576.0)
                         } else {
@@ -941,14 +1128,24 @@ impl SeresApp {
                         ui.label(RichText::new(size).size(12.0));
                     });
                     let button = ui
-                        .add(egui::Button::new(theme::icon_text(icon::DOWNLOAD, 20.0)).fill(p.control.gamma_multiply(0.6)).corner_radius(8))
+                        .add(
+                            egui::Button::new(theme::icon_text(icon::DOWNLOAD, 20.0))
+                                .fill(p.control.gamma_multiply(0.6))
+                                .corner_radius(8),
+                        )
                         .on_hover_text(t("file.download"));
                     if button.clicked() {
                         let file = file.clone();
                         let chat = chat_id.to_string();
                         actions.push(Box::new(move |app: &mut SeresApp| {
-                            if let Some(path) = rfd::FileDialog::new().set_file_name(&file.name).save_file() {
-                                app.send(Cmd::SaveFile { chat_id: chat, file, path });
+                            if let Some(path) =
+                                rfd::FileDialog::new().set_file_name(&file.name).save_file()
+                            {
+                                app.send(Cmd::SaveFile {
+                                    chat_id: chat,
+                                    file,
+                                    path,
+                                });
                             }
                         }));
                     }
@@ -957,39 +1154,72 @@ impl SeresApp {
     }
 
     /// A voice message or sound file: play/pause, a bar to jump, the time.
-    fn voice_view(&self, ui: &mut egui::Ui, file: &FileRef, chat_id: &str, actions: &mut Vec<Action>) {
-        let active = self.player.as_ref().filter(|(id, _)| *id == file.id).map(|(_, p)| p);
+    fn voice_view(
+        &self,
+        ui: &mut egui::Ui,
+        file: &FileRef,
+        chat_id: &str,
+        actions: &mut Vec<Action>,
+    ) {
+        let active = self
+            .player
+            .as_ref()
+            .filter(|(id, _)| *id == file.id)
+            .map(|(_, p)| p);
         let playing = active.is_some_and(|p| p.playing());
         let (position, length) = match active {
             Some(player) => player.progress(),
             None => (
                 0.0,
-                self.voices.get(&file.id).map(|p| p.seconds()).or(file.duration).unwrap_or(0.0),
+                self.voices
+                    .get(&file.id)
+                    .map(|p| p.seconds())
+                    .or(file.duration)
+                    .unwrap_or(0.0),
             ),
         };
         let loading = self.voice_loading.contains(&file.id);
         ui.horizontal(|ui| {
             let color = ui.visuals().override_text_color.unwrap_or(Color32::WHITE);
             let (rect, button) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
-            ui.painter().circle_filled(rect.center(), 18.0, Color32::from_black_alpha(if button.hovered() { 80 } else { 50 }));
+            ui.painter().circle_filled(
+                rect.center(),
+                18.0,
+                Color32::from_black_alpha(if button.hovered() { 80 } else { 50 }),
+            );
             if loading {
-                egui::Spinner::new().size(18.0).paint_at(ui, rect.shrink(9.0));
+                egui::Spinner::new()
+                    .size(18.0)
+                    .paint_at(ui, rect.shrink(9.0));
             } else {
                 let glyph = if playing { icon::PAUSE } else { icon::PLAY };
-                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, theme::icon_font(24.0), color);
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    glyph,
+                    theme::icon_font(24.0),
+                    color,
+                );
             }
             if file.kind == "voice" {
                 ui.label(theme::icon_text(icon::MIC, 16.0));
             }
             // The bar: a click jumps to that place.
-            let (bar, seek) = ui.allocate_exact_size(Vec2::new(170.0, 22.0), Sense::click_and_drag());
+            let (bar, seek) =
+                ui.allocate_exact_size(Vec2::new(170.0, 22.0), Sense::click_and_drag());
             let line = egui::Rect::from_center_size(bar.center(), Vec2::new(bar.width(), 4.0));
-            ui.painter().rect_filled(line, CornerRadius::same(2), Color32::from_black_alpha(70));
-            let part = if length > 0.0 { (position / length).clamp(0.0, 1.0) as f32 } else { 0.0 };
+            ui.painter()
+                .rect_filled(line, CornerRadius::same(2), Color32::from_black_alpha(70));
+            let part = if length > 0.0 {
+                (position / length).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
             let mut done = line;
             done.set_width(line.width() * part);
             ui.painter().rect_filled(done, CornerRadius::same(2), color);
-            ui.painter().circle_filled(egui::pos2(done.right(), line.center().y), 6.0, color);
+            ui.painter()
+                .circle_filled(egui::pos2(done.right(), line.center().y), 6.0, color);
             let shown = if active.is_some() { position } else { length };
             ui.label(RichText::new(crate::client::call_length(shown.round() as i64)).size(12.5));
 
@@ -1000,21 +1230,28 @@ impl SeresApp {
                 .interact_pointer_pos()
                 .filter(|_| seek.clicked() || seek.dragged())
                 .map(|pos| f64::from(((pos.x - bar.left()) / bar.width()).clamp(0.0, 1.0)));
-            if button.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !loading {
-                actions.push(Box::new(move |app: &mut SeresApp| {
-                    match &app.player {
-                        Some((id, player)) if *id == file_c.id && !player.finished() => player.toggle(),
-                        _ if app.voices.contains_key(&file_c.id) => app.play_voice(&ctx, &file_c.id),
-                        _ => {
-                            app.voice_loading.insert(file_c.id.clone());
-                            app.send(Cmd::LoadVoice { chat_id: chat, file: file_c });
-                        }
+            if button
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+                && !loading
+            {
+                actions.push(Box::new(move |app: &mut SeresApp| match &app.player {
+                    Some((id, player)) if *id == file_c.id && !player.finished() => player.toggle(),
+                    _ if app.voices.contains_key(&file_c.id) => app.play_voice(&ctx, &file_c.id),
+                    _ => {
+                        app.voice_loading.insert(file_c.id.clone());
+                        app.send(Cmd::LoadVoice {
+                            chat_id: chat,
+                            file: file_c,
+                        });
                     }
                 }));
             } else if let Some(part) = jump {
                 let id = file.id.clone();
                 actions.push(Box::new(move |app: &mut SeresApp| {
-                    if let Some((_, player)) = app.player.as_ref().filter(|(playing, _)| *playing == id) {
+                    if let Some((_, player)) =
+                        app.player.as_ref().filter(|(playing, _)| *playing == id)
+                    {
                         player.seek(part);
                     }
                 }));
@@ -1063,12 +1300,21 @@ impl SeresApp {
         ui.label(
             RichText::new(t(if multi { "poll.multi" } else { "poll.single" }))
                 .size(12.0)
-                .color(ui.visuals().override_text_color.unwrap_or_default().gamma_multiply(0.75)),
+                .color(
+                    ui.visuals()
+                        .override_text_color
+                        .unwrap_or_default()
+                        .gamma_multiply(0.75),
+                ),
         );
         ui.add_space(2.0);
         for (index, option) in options.iter().enumerate() {
             let chosen = mine.contains(&(index as i64));
-            let share = if voters > 0 { counts[index] as f32 / voters as f32 } else { 0.0 };
+            let share = if voters > 0 {
+                counts[index] as f32 / voters as f32
+            } else {
+                0.0
+            };
             let width = ui.available_width().clamp(220.0, 360.0);
             let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::click());
             let painter = ui.painter();
@@ -1077,7 +1323,12 @@ impl SeresApp {
             bar.set_width(rect.width() * share);
             painter.rect_filled(bar, CornerRadius::same(8), Color32::from_white_alpha(38));
             if response.hovered() {
-                painter.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, Color32::from_white_alpha(90)), egui::StrokeKind::Inside);
+                painter.rect_stroke(
+                    rect,
+                    CornerRadius::same(8),
+                    Stroke::new(1.0, Color32::from_white_alpha(90)),
+                    egui::StrokeKind::Inside,
+                );
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             let color = ui.visuals().override_text_color.unwrap_or(Color32::WHITE);
@@ -1087,9 +1338,27 @@ impl SeresApp {
                 (false, true) => icon::RADIO_ON,
                 (false, false) => icon::RADIO_OFF,
             };
-            painter.text(rect.left_center() + Vec2::new(10.0, 0.0), egui::Align2::LEFT_CENTER, glyph, theme::icon_font(18.0), color);
-            painter.text(rect.left_center() + Vec2::new(36.0, 0.0), egui::Align2::LEFT_CENTER, option, egui::FontId::proportional(14.0), color);
-            painter.text(rect.right_center() - Vec2::new(10.0, 0.0), egui::Align2::RIGHT_CENTER, counts[index].to_string(), egui::FontId::proportional(13.0), color);
+            painter.text(
+                rect.left_center() + Vec2::new(10.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                glyph,
+                theme::icon_font(18.0),
+                color,
+            );
+            painter.text(
+                rect.left_center() + Vec2::new(36.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                option,
+                egui::FontId::proportional(14.0),
+                color,
+            );
+            painter.text(
+                rect.right_center() - Vec2::new(10.0, 0.0),
+                egui::Align2::RIGHT_CENTER,
+                counts[index].to_string(),
+                egui::FontId::proportional(13.0),
+                color,
+            );
             if response.clicked() {
                 let mut choices = mine.clone();
                 let n = index as i64;
@@ -1129,6 +1398,7 @@ impl SeresApp {
 
     /// A location: a small map of OpenStreetMap tiles with a pin, and for a
     /// live location until when it runs and its latest position.
+    #[allow(clippy::too_many_arguments)]
     fn location_view(
         &self,
         ui: &mut egui::Ui,
@@ -1139,7 +1409,8 @@ impl SeresApp {
         soft: Color32,
         actions: &mut Vec<Action>,
     ) {
-        let (Some(mut lat), Some(mut lng)) = (location["lat"].as_f64(), location["lng"].as_f64()) else {
+        let (Some(mut lat), Some(mut lng)) = (location["lat"].as_f64(), location["lng"].as_f64())
+        else {
             return;
         };
         if lat.abs() > 85.05 || lng.abs() > 180.0 {
@@ -1157,7 +1428,8 @@ impl SeresApp {
             .and_then(crate::client::parse_time)
             .is_some_and(|u| u > chrono::Utc::now())
             && !stopped;
-        let osm = format!("https://www.openstreetmap.org/?mlat={lat}&mlon={lng}#map=17/{lat}/{lng}");
+        let osm =
+            format!("https://www.openstreetmap.org/?mlat={lat}&mlon={lng}#map=17/{lat}/{lng}");
 
         // The map.
         const ZOOM: u8 = 16;
@@ -1171,8 +1443,12 @@ impl SeresApp {
         let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
         painter.rect_filled(rect, CornerRadius::same(8), Color32::from_black_alpha(50));
         let max = 1i64 << ZOOM;
-        for tx in (left / 256.0).floor() as i64..=((left + f64::from(size.x)) / 256.0).floor() as i64 {
-            for ty in (top / 256.0).floor() as i64..=((top + f64::from(size.y)) / 256.0).floor() as i64 {
+        for tx in
+            (left / 256.0).floor() as i64..=((left + f64::from(size.x)) / 256.0).floor() as i64
+        {
+            for ty in
+                (top / 256.0).floor() as i64..=((top + f64::from(size.y)) / 256.0).floor() as i64
+            {
                 if ty < 0 || ty >= max {
                     continue;
                 }
@@ -1180,7 +1456,11 @@ impl SeresApp {
                 let key = format!("tile-{ZOOM}-{x}-{ty}");
                 match self.images.get(&key) {
                     Some(texture) => {
-                        let min = rect.min + Vec2::new((tx as f64 * 256.0 - left) as f32, (ty as f64 * 256.0 - top) as f32);
+                        let min = rect.min
+                            + Vec2::new(
+                                (tx as f64 * 256.0 - left) as f32,
+                                (ty as f64 * 256.0 - top) as f32,
+                            );
                         painter.image(
                             texture.id(),
                             egui::Rect::from_min_size(min, Vec2::splat(256.0)),
@@ -1199,9 +1479,24 @@ impl SeresApp {
                 }
             }
         }
-        painter.text(rect.center(), egui::Align2::CENTER_BOTTOM, icon::LOCATION_ON, theme::icon_font(34.0), Color32::from_rgb(0xe5, 0x39, 0x35));
-        painter.text(rect.right_bottom() - Vec2::new(4.0, 2.0), egui::Align2::RIGHT_BOTTOM, "© OpenStreetMap", egui::FontId::proportional(10.0), Color32::from_black_alpha(200));
-        if map.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_BOTTOM,
+            icon::LOCATION_ON,
+            theme::icon_font(34.0),
+            Color32::from_rgb(0xe5, 0x39, 0x35),
+        );
+        painter.text(
+            rect.right_bottom() - Vec2::new(4.0, 2.0),
+            egui::Align2::RIGHT_BOTTOM,
+            "© OpenStreetMap",
+            egui::FontId::proportional(10.0),
+            Color32::from_black_alpha(200),
+        );
+        if map
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
             platform::open_url(&osm);
         }
 
@@ -1211,7 +1506,14 @@ impl SeresApp {
             (None, _) => t("location.title"),
         };
         ui.horizontal(|ui| {
-            ui.label(theme::icon_text(if until.is_some() { icon::SHARE_LOCATION } else { icon::LOCATION_ON }, 18.0));
+            ui.label(theme::icon_text(
+                if until.is_some() {
+                    icon::SHARE_LOCATION
+                } else {
+                    icon::LOCATION_ON
+                },
+                18.0,
+            ));
             ui.label(RichText::new(title).strong());
         });
         let mut details = Vec::new();
@@ -1227,10 +1529,17 @@ impl SeresApp {
         ui.horizontal(|ui| {
             for (label, url) in [
                 ("OpenStreetMap", osm.clone()),
-                ("Google Maps", format!("https://www.google.com/maps/search/?api=1&query={lat},{lng}")),
+                (
+                    "Google Maps",
+                    format!("https://www.google.com/maps/search/?api=1&query={lat},{lng}"),
+                ),
             ] {
                 if ui
-                    .add(egui::Button::new(RichText::new(label).size(13.0)).fill(Color32::from_black_alpha(40)).corner_radius(8))
+                    .add(
+                        egui::Button::new(RichText::new(label).size(13.0))
+                            .fill(Color32::from_black_alpha(40))
+                            .corner_radius(8),
+                    )
                     .clicked()
                 {
                     platform::open_url(&url);
@@ -1240,14 +1549,27 @@ impl SeresApp {
         if running && row.mine {
             if self.live_shares.contains(&row.id) {
                 if ui
-                    .add(egui::Button::new(RichText::new(t("location.stop")).size(13.0)).fill(Color32::from_black_alpha(40)).corner_radius(8))
+                    .add(
+                        egui::Button::new(RichText::new(t("location.stop")).size(13.0))
+                            .fill(Color32::from_black_alpha(40))
+                            .corner_radius(8),
+                    )
                     .clicked()
                 {
                     let (chat_id, message_id) = (chat_id.to_string(), row.id.clone());
-                    actions.push(Box::new(move |app: &mut SeresApp| app.send(Cmd::StopLive { chat_id, message_id })));
+                    actions.push(Box::new(move |app: &mut SeresApp| {
+                        app.send(Cmd::StopLive {
+                            chat_id,
+                            message_id,
+                        })
+                    }));
                 }
             } else {
-                ui.label(RichText::new(t("native.liveOtherDevice")).size(12.0).color(soft));
+                ui.label(
+                    RichText::new(t("native.liveOtherDevice"))
+                        .size(12.0)
+                        .color(soft),
+                );
             }
         }
     }
@@ -1270,10 +1592,18 @@ impl SeresApp {
             if !deleted {
                 ui.horizontal(|ui| {
                     for emoji in QUICK_REACTIONS {
-                        if ui.add(egui::Button::new(RichText::new(emoji).size(20.0)).frame(false)).clicked() {
-                            let (chat, target, emoji) = (chat.clone(), row_c.id.clone(), emoji.to_string());
+                        if ui
+                            .add(egui::Button::new(RichText::new(emoji).size(20.0)).frame(false))
+                            .clicked()
+                        {
+                            let (chat, target, emoji) =
+                                (chat.clone(), row_c.id.clone(), emoji.to_string());
                             actions.push(Box::new(move |app: &mut SeresApp| {
-                                app.send(Cmd::React { chat_id: chat, target, emoji })
+                                app.send(Cmd::React {
+                                    chat_id: chat,
+                                    target,
+                                    emoji,
+                                })
                             }));
                             ui.close();
                         }
@@ -1282,7 +1612,9 @@ impl SeresApp {
                 ui.separator();
                 if theme::menu_item(ui, icon::REPLY, &t("msg.menuReply"), None).clicked() {
                     let r = row_c.clone();
-                    actions.push(Box::new(move |app: &mut SeresApp| app.view.reply_to = Some(r)));
+                    actions.push(Box::new(move |app: &mut SeresApp| {
+                        app.view.reply_to = Some(r)
+                    }));
                     ui.close();
                 }
                 if row_c.shown.content.is_some()
@@ -1300,7 +1632,11 @@ impl SeresApp {
                     actions.push(Box::new(move |app: &mut SeresApp| app.toast(text)));
                     ui.close();
                 }
-                let label = t(if pinned { "msg.menuUnpin" } else { "msg.menuPin" });
+                let label = t(if pinned {
+                    "msg.menuUnpin"
+                } else {
+                    "msg.menuPin"
+                });
                 if theme::menu_item(ui, icon::PUSH_PIN, &label, None).clicked() {
                     let (chat, id) = (chat.clone(), row_c.id.clone());
                     actions.push(Box::new(move |app: &mut SeresApp| {
@@ -1308,18 +1644,20 @@ impl SeresApp {
                             chat_id: chat,
                             what: "pins".into(),
                             body: serde_json::json!({ "message_id": id, "pinned": !pinned }),
-                            done: Some(if pinned { "pins.unpinned".into() } else { "pins.pinned".into() }),
+                            done: Some(if pinned {
+                                "pins.unpinned".into()
+                            } else {
+                                "pins.pinned".into()
+                            }),
                         })
                     }));
                     ui.close();
                 }
                 if row_c.mine
                     && row_c.shown.kind == ShownKind::Text
-                    && row_c
-                        .shown
-                        .content
-                        .as_ref()
-                        .is_some_and(|c| c.file.is_none() && c.poll.is_none() && c.location.is_none())
+                    && row_c.shown.content.as_ref().is_some_and(|c| {
+                        c.file.is_none() && c.poll.is_none() && c.location.is_none()
+                    })
                     && theme::menu_item(ui, icon::EDIT, &t("msg.menuEdit"), None).clicked()
                 {
                     let (id, text) = (row_c.id.clone(), row_c.shown.text.clone());
@@ -1329,7 +1667,10 @@ impl SeresApp {
                     }));
                     ui.close();
                 }
-                if row_c.mine && theme::menu_item(ui, icon::INFO, &t("msg.menuInfo").replace('ℹ', ""), None).clicked() {
+                if row_c.mine
+                    && theme::menu_item(ui, icon::INFO, &t("msg.menuInfo").replace('ℹ', ""), None)
+                        .clicked()
+                {
                     let r = row_c.clone();
                     actions.push(Box::new(move |app: &mut SeresApp| {
                         app.dialog = Some(Dialog::MessageInfo(Box::new(r)))
@@ -1341,19 +1682,30 @@ impl SeresApp {
                 {
                     let r = row_c.clone();
                     let chat = chat.clone();
-                    actions.push(Box::new(move |app: &mut SeresApp| app.open_report_message(&chat, &r)));
+                    actions.push(Box::new(move |app: &mut SeresApp| {
+                        app.open_report_message(&chat, &r)
+                    }));
                     ui.close();
                 }
             }
             if row_c.mine
                 && row_c.shown.kind != ShownKind::Deleted
-                && theme::menu_item(ui, icon::DELETE, &t("msg.menuDelete"), Some(p.danger)).clicked()
+                && theme::menu_item(ui, icon::DELETE, &t("msg.menuDelete"), Some(p.danger))
+                    .clicked()
             {
                 let (chat, id) = (chat.clone(), row_c.id.clone());
                 actions.push(Box::new(move |app: &mut SeresApp| {
-                    app.ask(t("msg.deleteConfirm"), t("msg.deleteTitle"), true, move |app| {
-                        app.send(Cmd::Delete { chat_id: chat, message_id: id })
-                    })
+                    app.ask(
+                        t("msg.deleteConfirm"),
+                        t("msg.deleteTitle"),
+                        true,
+                        move |app| {
+                            app.send(Cmd::Delete {
+                                chat_id: chat,
+                                message_id: id,
+                            })
+                        },
+                    )
                 }));
                 ui.close();
             }
@@ -1378,7 +1730,13 @@ impl SeresApp {
         // Bars above the input: reply, edit, scheduled messages, error.
         if let Some(reply) = &self.view.reply_to {
             let mut cancel = false;
-            Self::input_bar(ui, icon::REPLY, &reply.sender_name, &content_preview(&reply.shown), &mut cancel);
+            Self::input_bar(
+                ui,
+                icon::REPLY,
+                &reply.sender_name,
+                &content_preview(&reply.shown),
+                &mut cancel,
+            );
             if cancel {
                 self.view.reply_to = None;
             }
@@ -1410,24 +1768,34 @@ impl SeresApp {
             self.emoji_picker(ui);
         }
         // In groups, "@na" suggests members; a click or Tab inserts the username.
-        let mentions: Vec<(String, String)> = match (&self.view.opened, mention_query(&self.view.composer)) {
-            (Some(opened), Some(query)) if opened.chat.is_group() => {
-                let me = self.me.as_ref().map(|m| m.id.clone()).unwrap_or_default();
-                opened
-                    .chat
-                    .members
-                    .iter()
-                    .filter(|m| m.id != me)
-                    .filter(|m| {
-                        m.username.to_lowercase().starts_with(&query)
-                            || m.display_name.as_deref().unwrap_or_default().to_lowercase().starts_with(&query)
-                    })
-                    .take(6)
-                    .map(|m| (m.username.clone(), m.display_name.clone().unwrap_or_else(|| m.username.clone())))
-                    .collect()
-            }
-            _ => Vec::new(),
-        };
+        let mentions: Vec<(String, String)> =
+            match (&self.view.opened, mention_query(&self.view.composer)) {
+                (Some(opened), Some(query)) if opened.chat.is_group() => {
+                    let me = self.me.as_ref().map(|m| m.id.clone()).unwrap_or_default();
+                    opened
+                        .chat
+                        .members
+                        .iter()
+                        .filter(|m| m.id != me)
+                        .filter(|m| {
+                            m.username.to_lowercase().starts_with(&query)
+                                || m.display_name
+                                    .as_deref()
+                                    .unwrap_or_default()
+                                    .to_lowercase()
+                                    .starts_with(&query)
+                        })
+                        .take(6)
+                        .map(|m| {
+                            (
+                                m.username.clone(),
+                                m.display_name.clone().unwrap_or_else(|| m.username.clone()),
+                            )
+                        })
+                        .collect()
+                }
+                _ => Vec::new(),
+            };
         let mut mention = None;
         if !mentions.is_empty() {
             theme::card(ui, |ui| {
@@ -1435,7 +1803,10 @@ impl SeresApp {
                     ui.horizontal(|ui| {
                         self.avatar(ui, username, name, 26.0, false);
                         let label = format!("{name}  @{username}");
-                        if ui.add(egui::Button::new(RichText::new(label).size(14.0)).frame(false)).clicked() {
+                        if ui
+                            .add(egui::Button::new(RichText::new(label).size(14.0)).frame(false))
+                            .clicked()
+                        {
                             mention = Some(username.clone());
                         }
                     });
@@ -1460,21 +1831,38 @@ impl SeresApp {
             .inner_margin(Margin::symmetric(10, 6))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if theme::icon_button_ex(ui, icon::MOOD, 22.0, &t("emoji.title"), self.view.emoji_open, None).clicked() {
+                    if theme::icon_button_ex(
+                        ui,
+                        icon::MOOD,
+                        22.0,
+                        &t("emoji.title"),
+                        self.view.emoji_open,
+                        None,
+                    )
+                    .clicked()
+                    {
                         self.view.emoji_open = !self.view.emoji_open;
                     }
-                    let attach_button = theme::icon_button(ui, icon::ATTACH, 22.0, &t("file.attach"));
+                    let attach_button =
+                        theme::icon_button(ui, icon::ATTACH, 22.0, &t("file.attach"));
                     egui::Popup::menu(&attach_button)
                         .align(egui::RectAlign::TOP_START)
                         .width(240.0)
                         .show(|ui| {
-                            if theme::menu_item(ui, icon::ATTACH, &t("attach.file"), None).clicked() {
+                            if theme::menu_item(ui, icon::ATTACH, &t("attach.file"), None).clicked()
+                            {
                                 attach = true;
                             }
-                            if theme::menu_item(ui, icon::PIN_DROP, &t("location.title"), None).clicked() {
-                                self.dialog = Some(Dialog::Location { busy: false, error: String::new() });
+                            if theme::menu_item(ui, icon::PIN_DROP, &t("location.title"), None)
+                                .clicked()
+                            {
+                                self.dialog = Some(Dialog::Location {
+                                    busy: false,
+                                    error: String::new(),
+                                });
                             }
-                            if theme::menu_item(ui, icon::BALLOT, &t("poll.button"), None).clicked() {
+                            if theme::menu_item(ui, icon::BALLOT, &t("poll.button"), None).clicked()
+                            {
                                 self.open_poll();
                             }
                         });
@@ -1513,9 +1901,24 @@ impl SeresApp {
                         } else {
                             (icon::MIC, t("voice.record"))
                         };
-                        let (rect, button) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
-                        ui.painter().circle_filled(rect.center(), 20.0, if button.hovered() { p.own_bubble.gamma_multiply(0.85) } else { p.own_bubble });
-                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, theme::icon_font(22.0), Color32::WHITE);
+                        let (rect, button) =
+                            ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
+                        ui.painter().circle_filled(
+                            rect.center(),
+                            20.0,
+                            if button.hovered() {
+                                p.own_bubble.gamma_multiply(0.85)
+                            } else {
+                                p.own_bubble
+                            },
+                        );
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            glyph,
+                            theme::icon_font(22.0),
+                            Color32::WHITE,
+                        );
                         let button = button.on_hover_text(hint);
                         if button.clicked() {
                             if has_text {
@@ -1529,7 +1932,13 @@ impl SeresApp {
                         }
                         if has_text
                             && self.view.editing.is_none()
-                            && theme::icon_button(ui, icon::SCHEDULE_SEND, 22.0, &t("schedule.button")).clicked()
+                            && theme::icon_button(
+                                ui,
+                                icon::SCHEDULE_SEND,
+                                22.0,
+                                &t("schedule.button"),
+                            )
+                            .clicked()
                         {
                             self.open_schedule();
                         }
@@ -1539,7 +1948,10 @@ impl SeresApp {
         if attach {
             if let Some(paths) = rfd::FileDialog::new().pick_files() {
                 self.view.sending = true;
-                self.send(Cmd::SendFiles { chat_id: chat_id.to_string(), paths });
+                self.send(Cmd::SendFiles {
+                    chat_id: chat_id.to_string(),
+                    paths,
+                });
             }
         }
         // Files dropped onto the window.
@@ -1553,7 +1965,10 @@ impl SeresApp {
         });
         if !dropped.is_empty() {
             self.view.sending = true;
-            self.send(Cmd::SendFiles { chat_id: chat_id.to_string(), paths: dropped });
+            self.send(Cmd::SendFiles {
+                chat_id: chat_id.to_string(),
+                paths: dropped,
+            });
         }
         if send_now {
             self.send_composer(chat_id);
@@ -1564,7 +1979,9 @@ impl SeresApp {
     /// throw away on the left, time and level, send on the right.
     fn recording_bar(&mut self, ui: &mut egui::Ui, chat_id: &str) {
         let p = pal();
-        let Some(recorder) = &self.recorder else { return };
+        let Some(recorder) = &self.recorder else {
+            return;
+        };
         let seconds = recorder.seconds();
         let level = recorder.level();
         let mut cancel = ui.input(|i| i.key_pressed(Key::Escape));
@@ -1580,18 +1997,47 @@ impl SeresApp {
                     }
                     let blink = (ui.input(|i| i.time) * 2.0).sin() > 0.0;
                     let (dot, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                    ui.painter().circle_filled(dot.center(), 6.0, if blink { p.danger } else { p.danger.gamma_multiply(0.4) });
+                    ui.painter().circle_filled(
+                        dot.center(),
+                        6.0,
+                        if blink {
+                            p.danger
+                        } else {
+                            p.danger.gamma_multiply(0.4)
+                        },
+                    );
                     ui.label(RichText::new(t("voice.recording").trim()).color(p.text));
-                    ui.label(RichText::new(crate::client::call_length(seconds as i64)).strong().color(p.text));
+                    ui.label(
+                        RichText::new(crate::client::call_length(seconds as i64))
+                            .strong()
+                            .color(p.text),
+                    );
                     let (meter, _) = ui.allocate_exact_size(Vec2::new(120.0, 8.0), Sense::hover());
-                    ui.painter().rect_filled(meter, CornerRadius::same(4), p.raised);
+                    ui.painter()
+                        .rect_filled(meter, CornerRadius::same(4), p.raised);
                     let mut loud = meter;
                     loud.set_width(meter.width() * level.sqrt());
-                    ui.painter().rect_filled(loud, CornerRadius::same(4), p.own_bubble);
+                    ui.painter()
+                        .rect_filled(loud, CornerRadius::same(4), p.own_bubble);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let (rect, button) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
-                        ui.painter().circle_filled(rect.center(), 20.0, if button.hovered() { p.own_bubble.gamma_multiply(0.85) } else { p.own_bubble });
-                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, icon::SEND, theme::icon_font(22.0), Color32::WHITE);
+                        let (rect, button) =
+                            ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
+                        ui.painter().circle_filled(
+                            rect.center(),
+                            20.0,
+                            if button.hovered() {
+                                p.own_bubble.gamma_multiply(0.85)
+                            } else {
+                                p.own_bubble
+                            },
+                        );
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            icon::SEND,
+                            theme::icon_font(22.0),
+                            Color32::WHITE,
+                        );
                         if button.on_hover_text(t("chat.send")).clicked() {
                             send = true;
                         }
@@ -1606,7 +2052,11 @@ impl SeresApp {
                 let (wav, seconds) = recorder.finish();
                 if seconds >= crate::audio::MIN_RECORDING_SECONDS {
                     self.view.sending = true;
-                    self.send(Cmd::SendVoice { chat_id: chat_id.to_string(), wav, seconds });
+                    self.send(Cmd::SendVoice {
+                        chat_id: chat_id.to_string(),
+                        wav,
+                        seconds,
+                    });
                 }
             }
         }
@@ -1626,11 +2076,15 @@ impl SeresApp {
                     ui.vertical(|ui| {
                         ui.label(RichText::new(title).strong().size(13.0).color(p.text));
                         if !text.is_empty() {
-                            ui.add(egui::Label::new(RichText::new(text).size(13.0).color(p.muted)).truncate());
+                            ui.add(
+                                egui::Label::new(RichText::new(text).size(13.0).color(p.muted))
+                                    .truncate(),
+                            );
                         }
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if theme::icon_button(ui, icon::CLOSE, 16.0, &t("common.cancel")).clicked() {
+                        if theme::icon_button(ui, icon::CLOSE, 16.0, &t("common.cancel")).clicked()
+                        {
                             *cancel = true;
                         }
                     });
@@ -1653,7 +2107,13 @@ impl SeresApp {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
                             for emoji in category {
-                                if ui.add(egui::Button::new(RichText::new(emoji).size(20.0)).frame(false)).clicked() {
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new(emoji).size(20.0))
+                                            .frame(false),
+                                    )
+                                    .clicked()
+                                {
                                     self.view.composer.push_str(emoji);
                                 }
                             }
@@ -1682,9 +2142,7 @@ impl SeresApp {
             self.view.error = tf("msg.tooLong", &[("limit", &MESSAGE_LIMIT.to_string())]);
             return;
         }
-        let reply = self
-            .reply_ref()
-            .map(|r| (r.id, r.sender_id, r.preview));
+        let reply = self.reply_ref().map(|r| (r.id, r.sender_id, r.preview));
         self.view.sending = true;
         self.view.error.clear();
         self.view.emoji_open = false;
@@ -1704,12 +2162,19 @@ impl SeresApp {
 /// The name being typed after an "@" at the end of the text ("hi @an" → "an").
 fn mention_query(text: &str) -> Option<String> {
     let at = text.rfind('@')?;
-    if text[..at].chars().next_back().is_some_and(|c| !c.is_whitespace()) {
+    if text[..at]
+        .chars()
+        .next_back()
+        .is_some_and(|c| !c.is_whitespace())
+    {
         return None;
     }
     let name = &text[at + 1..];
-    (name.chars().count() <= 32 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
-        .then(|| name.to_lowercase())
+    (name.chars().count() <= 32
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+    .then(|| name.to_lowercase())
 }
 
 fn insert_mention(text: &mut String, username: &str) {
@@ -1719,6 +2184,18 @@ fn insert_mention(text: &mut String, username: &str) {
         text.push_str(username);
         text.push(' ');
     }
+}
+
+/// Counts of the reactions per emoji (used by tests of the layout).
+#[allow(dead_code)]
+fn reaction_counts(rows: &[MsgRow]) -> HashMap<String, usize> {
+    let mut map = HashMap::new();
+    for row in rows {
+        for (emoji, count, _) in &row.reactions {
+            *map.entry(emoji.clone()).or_default() += count;
+        }
+    }
+    map
 }
 
 #[cfg(test)]
@@ -1735,16 +2212,4 @@ mod tests {
         insert_mention(&mut text, "anna");
         assert_eq!(text, "hi @anna ");
     }
-}
-
-/// Counts of the reactions per emoji (used by tests of the layout).
-#[allow(dead_code)]
-fn reaction_counts(rows: &[MsgRow]) -> HashMap<String, usize> {
-    let mut map = HashMap::new();
-    for row in rows {
-        for (emoji, count, _) in &row.reactions {
-            *map.entry(emoji.clone()).or_default() += count;
-        }
-    }
-    map
 }

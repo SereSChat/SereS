@@ -66,12 +66,16 @@ impl Worker {
         }
         self.engine_events();
         let my_id = self.my_id();
-        let ringing = self.calls.calls.iter().any(|c| c.state_of(&my_id) == Some("ringing"));
-        let connecting = self
+        let ringing = self
             .calls
-            .active
-            .as_ref()
-            .is_some_and(|a| a.peers.iter().any(|p| a.states.get(p) != Some(&PeerState::Connected)));
+            .calls
+            .iter()
+            .any(|c| c.state_of(&my_id) == Some("ringing"));
+        let connecting = self.calls.active.as_ref().is_some_and(|a| {
+            a.peers
+                .iter()
+                .any(|p| a.states.get(p) != Some(&PeerState::Connected))
+        });
         let every = if connecting {
             400
         } else if self.calls.active.is_some() || ringing {
@@ -79,7 +83,11 @@ impl Worker {
         } else {
             3000
         };
-        if self.calls.last_poll.is_some_and(|l| l.elapsed() < Duration::from_millis(every)) {
+        if self
+            .calls
+            .last_poll
+            .is_some_and(|l| l.elapsed() < Duration::from_millis(every))
+        {
             return;
         }
         self.calls.last_poll = Some(Instant::now());
@@ -113,7 +121,9 @@ impl Worker {
         }
         // A new incoming call: tell the user even when the window is hidden.
         for call in &self.calls.calls {
-            if call.state_of(&my_id) == Some("ringing") && self.calls.announced.insert(call.id.clone()) {
+            if call.state_of(&my_id) == Some("ringing")
+                && self.calls.announced.insert(call.id.clone())
+            {
                 let caller = call
                     .participants
                     .iter()
@@ -121,7 +131,10 @@ impl Worker {
                     .map(|p| p.name().to_string())
                     .unwrap_or_default();
                 let text = if call.chat_type == "group" {
-                    tf("call.incomingGroup", &[("name", &caller), ("group", &call.chat_name)])
+                    tf(
+                        "call.incomingGroup",
+                        &[("name", &caller), ("group", &call.chat_name)],
+                    )
                 } else {
                     tf("call.incoming", &[("name", &caller)])
                 };
@@ -171,9 +184,16 @@ impl Worker {
     /// Everyone is connected with everyone; the one with the smaller id offers.
     fn sync_peers(&mut self) {
         let my_id = self.my_id();
-        let Some(active) = &mut self.calls.active else { return };
+        let Some(active) = &mut self.calls.active else {
+            return;
+        };
         let joined: HashSet<String> = active.call.joined().map(|p| p.id.clone()).collect();
-        let gone: Vec<String> = active.peers.iter().filter(|p| !joined.contains(*p)).cloned().collect();
+        let gone: Vec<String> = active
+            .peers
+            .iter()
+            .filter(|p| !joined.contains(*p))
+            .cloned()
+            .collect();
         for peer in gone {
             active.engine.close_peer(&peer);
             active.peers.remove(&peer);
@@ -196,14 +216,17 @@ impl Worker {
 
     fn call_signal(&mut self, signal: crate::models::CallSignal) {
         let my_id = self.my_id();
-        let Some(active) = &self.calls.active else { return };
+        let Some(active) = &self.calls.active else {
+            return;
+        };
         if signal.call_id != active.call.id || signal.from == my_id {
             return;
         }
         if active.call.state_of(&signal.from) != Some("joined") {
             return;
         }
-        let valid_role = (signal.kind == "offer" && signal.from < my_id) || (signal.kind == "answer" && my_id < signal.from);
+        let valid_role = (signal.kind == "offer" && signal.from < my_id)
+            || (signal.kind == "answer" && my_id < signal.from);
         if !valid_role {
             return;
         }
@@ -216,15 +239,29 @@ impl Worker {
             }
             return;
         };
-        if !crypto::verify_call(&key, &signal.call_id, &signal.from, &my_id, &signal.kind, &signal.data.sdp, &signal.data.sig) {
+        if !crypto::verify_call(
+            &key,
+            &signal.call_id,
+            &signal.from,
+            &my_id,
+            &signal.kind,
+            &signal.data.sdp,
+            &signal.data.sig,
+        ) {
             crate::log::warn("call: ignored a signal with a wrong signature");
             return;
         }
-        let Some(active) = &mut self.calls.active else { return };
+        let Some(active) = &mut self.calls.active else {
+            return;
+        };
         if signal.kind == "offer" {
             active.peers.insert(signal.from.clone());
-            active.states.insert(signal.from.clone(), PeerState::Connecting);
-            active.engine.remote_offer(&signal.from, signal.data.sdp, active.ice.clone());
+            active
+                .states
+                .insert(signal.from.clone(), PeerState::Connecting);
+            active
+                .engine
+                .remote_offer(&signal.from, signal.data.sdp, active.ice.clone());
         } else if active.peers.contains(&signal.from) {
             active.engine.remote_answer(&signal.from, signal.data.sdp);
         }
@@ -233,8 +270,12 @@ impl Worker {
     fn engine_events(&mut self) {
         let mut changed = false;
         loop {
-            let Some(active) = &mut self.calls.active else { return };
-            let Ok(event) = active.events.try_recv() else { break };
+            let Some(active) = &mut self.calls.active else {
+                return;
+            };
+            let Ok(event) = active.events.try_recv() else {
+                break;
+            };
             match event {
                 EngineEvent::Local { peer, kind, sdp } => {
                     let call_id = active.call.id.clone();
@@ -251,7 +292,10 @@ impl Worker {
                             active.lost_since.remove(&peer);
                         }
                         PeerState::Lost => {
-                            active.lost_since.entry(peer.clone()).or_insert_with(Instant::now);
+                            active
+                                .lost_since
+                                .entry(peer.clone())
+                                .or_insert_with(Instant::now);
                         }
                         PeerState::Failed => {
                             // Closed; the side that offers starts again with the next check.
@@ -289,7 +333,9 @@ impl Worker {
 
     /// Renews the relay login in long calls and reconnects what dropped.
     fn call_upkeep(&mut self) {
-        let Some(active) = &mut self.calls.active else { return };
+        let Some(active) = &mut self.calls.active else {
+            return;
+        };
         if active.ice_at.elapsed() > Duration::from_secs(30 * 60) {
             active.ice_at = Instant::now();
             if let Ok(ice) = self.client.call_ice() {
@@ -299,7 +345,9 @@ impl Worker {
             }
         }
         let my_id = self.my_id();
-        let Some(active) = &mut self.calls.active else { return };
+        let Some(active) = &mut self.calls.active else {
+            return;
+        };
         // A connection that stays lost for a while is made again by the side that offers.
         let lost: Vec<String> = active
             .lost_since
@@ -315,7 +363,11 @@ impl Worker {
         self.sync_peers();
     }
 
-    fn enter_call(&mut self, call: CallInfo, engine: Option<(Engine, mpsc::Receiver<EngineEvent>)>) {
+    fn enter_call(
+        &mut self,
+        call: CallInfo,
+        engine: Option<(Engine, mpsc::Receiver<EngineEvent>)>,
+    ) {
         let ice = self.client.call_ice().unwrap_or_default();
         let (engine, events) = match engine {
             Some(pair) => pair,
@@ -366,7 +418,12 @@ impl Worker {
     }
 
     pub(super) fn call_start(&mut self, chat_id: &str) {
-        if self.calls.active.as_ref().is_some_and(|a| a.call.chat_id == chat_id) {
+        if self
+            .calls
+            .active
+            .as_ref()
+            .is_some_and(|a| a.call.chat_id == chat_id)
+        {
             return;
         }
         let engine = match self.take_engine() {
@@ -427,11 +484,18 @@ impl Worker {
     }
 
     pub(super) fn call_add(&mut self, usernames: Vec<String>) {
-        let Some(active) = self.calls.active.take() else { return };
+        let Some(active) = self.calls.active.take() else {
+            return;
+        };
         match self.client.call_add(&active.call.id, &usernames) {
             Ok((chat_id, call)) => {
                 // The same microphone goes on in the new call.
-                let ActiveCall { engine, events, peers, .. } = active;
+                let ActiveCall {
+                    engine,
+                    events,
+                    peers,
+                    ..
+                } = active;
                 for peer in peers {
                     engine.close_peer(&peer);
                 }

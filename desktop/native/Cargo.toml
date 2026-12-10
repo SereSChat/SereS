@@ -1,6 +1,6 @@
 [package]
 name = "seres-native"
-version = "2.0.1"
+version = "2.1.0"
 description = "SereS for Windows, a native app (no web view)"
 authors = ["SereS"]
 license = "MIT"
@@ -57,6 +57,10 @@ openh264 = "0.9.10"
 rtc = "0.21.3"
 async-trait = "0.1.92"
 bytes = "1.12.2"
+matrix-sdk = { version = "0.20", default-features = false, features = ["e2e-encryption", "sqlite", "bundled-sqlite", "automatic-room-key-forwarding", "sso-login"] }
+mime = "0.3.18"
+# The Matrix library speaks TLS with rustls and needs a crypto provider chosen.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 
 [target.'cfg(windows)'.dependencies]
 tray-icon = { version = "0.21", default-features = false }
@@ -77,7 +81,7 @@ windows = { version = "0.62", features = [
 ] }
 
 # Reads the old app's login (WebView2 cookie file) when replacing it.
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 nokhwa = { version = "0.10", features = ["input-native"] }
 xcap = "0.9.11"
 
