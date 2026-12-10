@@ -48,6 +48,9 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 directories = "6"
+cpal = "0.16"
+symphonia = { version = "0.5", default-features = false, features = ["mkv", "ogg", "isomp4", "aac", "mp3", "wav", "pcm", "vorbis", "flac"] }
+unsafe-libopus = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 tray-icon = { version = "0.21", default-features = false }

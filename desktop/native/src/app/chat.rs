@@ -594,7 +594,22 @@ impl SeresApp {
                 } else {
                     (p.bubble, p.bubble_text)
                 };
-                let response = egui::Frame::new()
+                // The click area for the message menu lies below the bubble's
+                // own widgets (poll options, links), so it does not take their clicks.
+                let menu_id = egui::Id::unique(("bubble", &row.id));
+                let before: Option<egui::Rect> = ui.ctx().data(|d| d.get_temp(menu_id));
+                let below = before.map(|rect| ui.interact(rect, menu_id, Sense::click()));
+                // Own bubbles sit on the right and must hug their content: the width
+                // is known from the frame before.
+                let known = before.map(|rect| rect.width());
+                let width = if row.mine { known.unwrap_or(max_width) } else { max_width };
+                let response = ui
+                    .allocate_ui_with_layout(Vec2::new(width, 0.0), Layout::top_down(Align::Min), |ui| {
+                        if row.mine && known.is_none() {
+                            ui.set_invisible();
+                            ui.ctx().request_repaint();
+                        }
+                        egui::Frame::new()
                     .fill(fill)
                     .stroke(if highlight {
                         Stroke::new(2.0, p.warn)
@@ -604,13 +619,17 @@ impl SeresApp {
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
-                        ui.set_max_width(max_width);
+                        ui.set_max_width(max_width - 24.0);
                         ui.with_layout(Layout::top_down(Align::Min), |ui| {
                             ui.visuals_mut().override_text_color = Some(text_color);
+                            // Selectable text would take the right click meant for the menu.
+                            ui.style_mut().interaction.selectable_labels = false;
                             self.bubble_content(ui, row, chat_id, my_id, text_color, need_images, actions);
                         });
                     })
-                    .response;
+                    .response
+                    })
+                    .inner;
                 if !row.reactions.is_empty() {
                     ui.horizontal_wrapped(|ui| {
                         for (emoji, count, mine) in &row.reactions {
@@ -635,7 +654,8 @@ impl SeresApp {
                         }
                     });
                 }
-                response
+                ui.ctx().data_mut(|d| d.insert_temp(menu_id, response.rect));
+                below.unwrap_or(response)
             })
             .inner
         })
@@ -687,7 +707,12 @@ impl SeresApp {
                 self.poll_view(ui, row, poll, chat_id, my_id, actions);
             }
             if let Some(location) = &content.location {
-                Self::location_view(ui, location, content.live.is_some(), soft);
+                self.location_view(ui, row, chat_id, location, content.live.as_ref(), soft, actions);
+            }
+            if let Some(preview) = &content.preview {
+                if self.settings.link_previews {
+                    Self::preview_card(ui, &row.id, preview, &row.shown.text, soft);
+                }
             }
         }
         match row.shown.kind {
@@ -699,7 +724,7 @@ impl SeresApp {
             }
             ShownKind::Legacy => {
                 ui.label(RichText::new(format!("⚠ {}", t("msg.notEncrypted"))).size(12.0).color(soft));
-                ui.add(egui::Label::new(&row.shown.text).selectable(true));
+                ui.add(egui::Label::new(&row.shown.text).selectable(false));
             }
             _ => {
                 let poll_or_location = row
@@ -710,7 +735,7 @@ impl SeresApp {
                 if !row.shown.text.is_empty() && !poll_or_location {
                     ui.add(
                         egui::Label::new(RichText::new(&row.shown.text).size(15.0))
-                            .selectable(true)
+                            .selectable(false)
                             .wrap(),
                     );
                     for url in find_urls(&row.shown.text) {
@@ -727,7 +752,9 @@ impl SeresApp {
             meta.push(tf("disappear.expires", &[("time", &super::format_date_time(expires))]));
         }
         if !meta.is_empty() || row.mine {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            // Only as wide as the bubble's content, so the bubble does not stretch.
+            let width = ui.min_rect().width().max(40.0);
+            ui.allocate_ui_with_layout(Vec2::new(width, 16.0), Layout::right_to_left(Align::Center), |ui| {
                 if row.mine {
                     let read = self.view.read_seq >= row.seq;
                     ui.label(
@@ -739,6 +766,107 @@ impl SeresApp {
                     ui.label(RichText::new(meta.join(" · ")).size(11.0).color(soft));
                 }
             });
+        }
+    }
+
+    /// A picture shown large over the whole window; a click beside it or Esc closes it.
+    pub(super) fn lightbox_window(&mut self, ctx: &egui::Context) {
+        let Some((file, chat_id)) = self.lightbox.clone() else {
+            return;
+        };
+        let Some(texture) = self.images.get(&file.id).cloned() else {
+            self.lightbox = None;
+            return;
+        };
+        let screen = ctx.content_rect();
+        let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
+        let mut save = false;
+        egui::Area::new(egui::Id::unique("lightbox"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let background = ui.allocate_rect(screen, Sense::click());
+                ui.painter().rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(225));
+                let room = screen.shrink2(Vec2::new(40.0, 64.0));
+                let size = texture.resolution_vec2();
+                let scale = (room.width() / size.x).min(room.height() / size.y).min(1.0);
+                let rect = egui::Rect::from_center_size(room.center(), size * scale);
+                egui::Image::new(&texture).corner_radius(6).paint_at(ui, rect);
+                let on_picture = ui.interact(rect, egui::Id::unique("lightbox-picture"), Sense::click());
+                let bar = egui::Rect::from_min_size(screen.min + Vec2::new(16.0, 12.0), Vec2::new(screen.width() - 32.0, 40.0));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(bar), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&file.name).color(Color32::WHITE).size(15.0));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if theme::icon_button(ui, icon::CLOSE, 22.0, &t("common.close")).clicked() {
+                                close = true;
+                            }
+                            if theme::icon_button(ui, icon::DOWNLOAD, 22.0, &t("file.download")).clicked() {
+                                save = true;
+                            }
+                        });
+                    });
+                });
+                if background.clicked() && !on_picture.hovered() && !save {
+                    close = true;
+                }
+            });
+        if save {
+            if let Some(path) = rfd::FileDialog::new().set_file_name(&file.name).save_file() {
+                self.send(Cmd::SaveFile { chat_id, file, path });
+            }
+        } else if close {
+            self.lightbox = None;
+        }
+    }
+
+    /// The card under a message with a link: site, title, description, picture.
+    /// It only shows for a link that is really in the text and opens that link.
+    fn preview_card(ui: &mut egui::Ui, message_id: &str, preview: &serde_json::Value, text: &str, soft: Color32) {
+        let (Some(url), Some(title)) = (preview["url"].as_str(), preview["title"].as_str()) else {
+            return;
+        };
+        let typed = crate::client::first_url(text);
+        let Some(host) = crate::client::url_host(url) else {
+            return;
+        };
+        if typed.as_deref() != Some(url) || title.trim().is_empty() {
+            return;
+        }
+        let id = egui::Id::unique(("link-preview", message_id));
+        let texture: Option<TextureHandle> = ui.ctx().data(|d| d.get_temp(id)).or_else(|| {
+            let data = preview["image"].as_str()?.split_once(";base64,")?.1;
+            use base64::Engine as _;
+            let bytes = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
+            let image = image::load_from_memory(&bytes).ok()?.thumbnail(480, 480).to_rgba8();
+            let color = egui::ColorImage::from_rgba_unmultiplied(
+                [image.width() as usize, image.height() as usize],
+                image.as_raw(),
+            );
+            let texture = ui.ctx().load_texture(format!("preview-{message_id}"), color, egui::TextureOptions::LINEAR);
+            ui.ctx().data_mut(|d| d.insert_temp(id, texture.clone()));
+            Some(texture)
+        });
+        let response = egui::Frame::new()
+            .fill(Color32::from_black_alpha(40))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_max_width(320.0);
+                if let Some(texture) = &texture {
+                    ui.add(egui::Image::new(texture).max_size(Vec2::new(320.0, 180.0)).corner_radius(6));
+                }
+                ui.label(RichText::new(host).size(11.5).color(soft));
+                ui.label(RichText::new(title).strong().size(14.0));
+                if let Some(description) = preview["description"].as_str().filter(|d| !d.trim().is_empty()) {
+                    ui.label(RichText::new(description).size(12.5).color(soft));
+                }
+            })
+            .response
+            .interact(Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if response.clicked() {
+            platform::open_url(url);
         }
     }
 
@@ -761,15 +889,20 @@ impl SeresApp {
                             .sense(Sense::click()),
                     );
                     if response.clicked() {
-                        let texture: TextureHandle = texture.clone();
-                        let name = file.name.clone();
-                        let _ = (texture, name);
+                        let (file, chat) = (file.clone(), chat_id.to_string());
+                        actions.push(Box::new(move |app: &mut SeresApp| app.lightbox = Some((file, chat))));
                     }
                 }
                 None => {
                     need.push(file.clone());
                     ui.spinner();
                 }
+            }
+        }
+        if file.kind == "voice" || file.kind == "audio" || file.mime.starts_with("audio/") {
+            self.voice_view(ui, file, chat_id, actions);
+            if file.kind == "voice" {
+                return;
             }
         }
         egui::Frame::new()
@@ -819,6 +952,72 @@ impl SeresApp {
                     }
                 });
             });
+    }
+
+    /// A voice message or sound file: play/pause, a bar to jump, the time.
+    fn voice_view(&self, ui: &mut egui::Ui, file: &FileRef, chat_id: &str, actions: &mut Vec<Action>) {
+        let active = self.player.as_ref().filter(|(id, _)| *id == file.id).map(|(_, p)| p);
+        let playing = active.is_some_and(|p| p.playing());
+        let (position, length) = match active {
+            Some(player) => player.progress(),
+            None => (
+                0.0,
+                self.voices.get(&file.id).map(|p| p.seconds()).or(file.duration).unwrap_or(0.0),
+            ),
+        };
+        let loading = self.voice_loading.contains(&file.id);
+        ui.horizontal(|ui| {
+            let color = ui.visuals().override_text_color.unwrap_or(Color32::WHITE);
+            let (rect, button) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
+            ui.painter().circle_filled(rect.center(), 18.0, Color32::from_black_alpha(if button.hovered() { 80 } else { 50 }));
+            if loading {
+                egui::Spinner::new().size(18.0).paint_at(ui, rect.shrink(9.0));
+            } else {
+                let glyph = if playing { icon::PAUSE } else { icon::PLAY };
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, theme::icon_font(24.0), color);
+            }
+            if file.kind == "voice" {
+                ui.label(theme::icon_text(icon::MIC, 16.0));
+            }
+            // The bar: a click jumps to that place.
+            let (bar, seek) = ui.allocate_exact_size(Vec2::new(170.0, 22.0), Sense::click_and_drag());
+            let line = egui::Rect::from_center_size(bar.center(), Vec2::new(bar.width(), 4.0));
+            ui.painter().rect_filled(line, CornerRadius::same(2), Color32::from_black_alpha(70));
+            let part = if length > 0.0 { (position / length).clamp(0.0, 1.0) as f32 } else { 0.0 };
+            let mut done = line;
+            done.set_width(line.width() * part);
+            ui.painter().rect_filled(done, CornerRadius::same(2), color);
+            ui.painter().circle_filled(egui::pos2(done.right(), line.center().y), 6.0, color);
+            let shown = if active.is_some() { position } else { length };
+            ui.label(RichText::new(crate::client::call_length(shown.round() as i64)).size(12.5));
+
+            let file_c = file.clone();
+            let chat = chat_id.to_string();
+            let ctx = ui.ctx().clone();
+            let jump = seek
+                .interact_pointer_pos()
+                .filter(|_| seek.clicked() || seek.dragged())
+                .map(|pos| f64::from(((pos.x - bar.left()) / bar.width()).clamp(0.0, 1.0)));
+            if button.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !loading {
+                actions.push(Box::new(move |app: &mut SeresApp| {
+                    match &app.player {
+                        Some((id, player)) if *id == file_c.id && !player.finished() => player.toggle(),
+                        _ if app.voices.contains_key(&file_c.id) => app.play_voice(&ctx, &file_c.id),
+                        _ => {
+                            app.voice_loading.insert(file_c.id.clone());
+                            app.send(Cmd::LoadVoice { chat_id: chat, file: file_c });
+                        }
+                    }
+                }));
+            } else if let Some(part) = jump {
+                let id = file.id.clone();
+                actions.push(Box::new(move |app: &mut SeresApp| {
+                    if let Some((_, player)) = app.player.as_ref().filter(|(playing, _)| *playing == id) {
+                        player.seek(part);
+                    }
+                }));
+            }
+        });
     }
 
     fn poll_view(
@@ -926,28 +1125,107 @@ impl SeresApp {
         ui.label(RichText::new(total).size(12.0));
     }
 
-    fn location_view(ui: &mut egui::Ui, location: &serde_json::Value, live: bool, soft: Color32) {
-        let (Some(lat), Some(lng)) = (location["lat"].as_f64(), location["lng"].as_f64()) else {
+    /// A location: a small map of OpenStreetMap tiles with a pin, and for a
+    /// live location until when it runs and its latest position.
+    fn location_view(
+        &self,
+        ui: &mut egui::Ui,
+        row: &MsgRow,
+        chat_id: &str,
+        location: &serde_json::Value,
+        live: Option<&serde_json::Value>,
+        soft: Color32,
+        actions: &mut Vec<Action>,
+    ) {
+        let (Some(mut lat), Some(mut lng)) = (location["lat"].as_f64(), location["lng"].as_f64()) else {
             return;
         };
-        ui.horizontal(|ui| {
-            ui.label(theme::icon_text(icon::PIN_DROP, 30.0));
-            ui.vertical(|ui| {
-                ui.label(RichText::new(t(if live { "location.live" } else { "location.title" })).strong());
-                ui.label(RichText::new(format!("{lat:.5}, {lng:.5}")).size(12.5).color(soft));
-                if let Some(acc) = location["acc"].as_f64() {
-                    ui.label(
-                        RichText::new(tf("location.accuracy", &[("meters", &format!("{acc:.0}"))]))
-                            .size(12.0)
-                            .color(soft),
-                    );
+        if lat.abs() > 85.05 || lng.abs() > 180.0 {
+            return;
+        }
+        let mut acc = location["acc"].as_f64();
+        let mut updated = None;
+        let mut stopped = false;
+        if let Some((new_lat, new_lng, new_acc, stop, at)) = &row.live_update {
+            (lat, lng, acc, stopped) = (*new_lat, *new_lng, *new_acc, *stop);
+            updated = Some(at.clone());
+        }
+        let until = live.and_then(|l| l["until"].as_str());
+        let running = until
+            .and_then(crate::client::parse_time)
+            .is_some_and(|u| u > chrono::Utc::now())
+            && !stopped;
+        let osm = format!("https://www.openstreetmap.org/?mlat={lat}&mlon={lng}#map=17/{lat}/{lng}");
+
+        // The map.
+        const ZOOM: u8 = 16;
+        let size = Vec2::new(260.0, 150.0);
+        let (rect, map) = ui.allocate_exact_size(size, Sense::click());
+        let scale = 256.0 * f64::from(1u32 << ZOOM);
+        let px = (lng + 180.0) / 360.0 * scale;
+        let sin = lat.to_radians().sin();
+        let py = (0.5 - ((1.0 + sin) / (1.0 - sin)).ln() / (4.0 * std::f64::consts::PI)) * scale;
+        let (left, top) = (px - f64::from(size.x) / 2.0, py - f64::from(size.y) / 2.0);
+        let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+        painter.rect_filled(rect, CornerRadius::same(8), Color32::from_black_alpha(50));
+        let max = 1i64 << ZOOM;
+        for tx in (left / 256.0).floor() as i64..=((left + f64::from(size.x)) / 256.0).floor() as i64 {
+            for ty in (top / 256.0).floor() as i64..=((top + f64::from(size.y)) / 256.0).floor() as i64 {
+                if ty < 0 || ty >= max {
+                    continue;
                 }
-            });
+                let x = tx.rem_euclid(max) as u32;
+                let key = format!("tile-{ZOOM}-{x}-{ty}");
+                match self.images.get(&key) {
+                    Some(texture) => {
+                        let min = rect.min + Vec2::new((tx as f64 * 256.0 - left) as f32, (ty as f64 * 256.0 - top) as f32);
+                        painter.image(
+                            texture.id(),
+                            egui::Rect::from_min_size(min, Vec2::splat(256.0)),
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    }
+                    None => {
+                        let y = ty as u32;
+                        actions.push(Box::new(move |app: &mut SeresApp| {
+                            if app.requested_images.insert(key) {
+                                app.send(Cmd::LoadTile(ZOOM, x, y));
+                            }
+                        }));
+                    }
+                }
+            }
+        }
+        painter.text(rect.center(), egui::Align2::CENTER_BOTTOM, icon::LOCATION_ON, theme::icon_font(34.0), Color32::from_rgb(0xe5, 0x39, 0x35));
+        painter.text(rect.right_bottom() - Vec2::new(4.0, 2.0), egui::Align2::RIGHT_BOTTOM, "© OpenStreetMap", egui::FontId::proportional(10.0), Color32::from_black_alpha(200));
+        if map.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            platform::open_url(&osm);
+        }
+
+        let title = match (until, running) {
+            (Some(until), true) => tf("location.liveUntil", &[("time", &format_time(until))]),
+            (Some(_), false) => t("location.liveEnded"),
+            (None, _) => t("location.title"),
+        };
+        ui.horizontal(|ui| {
+            ui.label(theme::icon_text(if until.is_some() { icon::SHARE_LOCATION } else { icon::LOCATION_ON }, 18.0));
+            ui.label(RichText::new(title).strong());
         });
+        let mut details = Vec::new();
+        if let Some(acc) = acc {
+            details.push(tf("location.accuracy", &[("meters", &format!("{acc:.0}"))]));
+        }
+        if let Some(at) = updated.filter(|_| until.is_some()) {
+            details.push(tf("location.updated", &[("time", &format_time(&at))]));
+        }
+        if !details.is_empty() {
+            ui.label(RichText::new(details.join(" · ")).size(12.0).color(soft));
+        }
         ui.horizontal(|ui| {
             for (label, url) in [
-                ("OpenStreetMap", format!("https://www.openstreetmap.org/?mlat={lat}&mlon={lng}#map=17/{lat}/{lng}")),
-                ("Google Maps", format!("https://www.google.com/maps?q={lat},{lng}")),
+                ("OpenStreetMap", osm.clone()),
+                ("Google Maps", format!("https://www.google.com/maps/search/?api=1&query={lat},{lng}")),
             ] {
                 if ui
                     .add(egui::Button::new(RichText::new(label).size(13.0)).fill(Color32::from_black_alpha(40)).corner_radius(8))
@@ -957,6 +1235,19 @@ impl SeresApp {
                 }
             }
         });
+        if running && row.mine {
+            if self.live_shares.contains(&row.id) {
+                if ui
+                    .add(egui::Button::new(RichText::new(t("location.stop")).size(13.0)).fill(Color32::from_black_alpha(40)).corner_radius(8))
+                    .clicked()
+                {
+                    let (chat_id, message_id) = (chat_id.to_string(), row.id.clone());
+                    actions.push(Box::new(move |app: &mut SeresApp| app.send(Cmd::StopLive { chat_id, message_id })));
+                }
+            } else {
+                ui.label(RichText::new(t("native.liveOtherDevice")).size(12.0).color(soft));
+            }
+        }
     }
 
     fn message_menu(
@@ -970,8 +1261,9 @@ impl SeresApp {
         let p = pal();
         let row_c = row.clone();
         let chat = chat_id.to_string();
-        response.interact(Sense::click()).context_menu(|ui| {
+        response.context_menu(|ui| {
             ui.set_min_width(230.0);
+            ui.set_max_width(260.0);
             let deleted = matches!(row_c.shown.kind, ShownKind::Deleted | ShownKind::Error);
             if !deleted {
                 ui.horizontal(|ui| {
@@ -1115,6 +1407,49 @@ impl SeresApp {
         if self.view.emoji_open {
             self.emoji_picker(ui);
         }
+        // In groups, "@na" suggests members; a click or Tab inserts the username.
+        let mentions: Vec<(String, String)> = match (&self.view.opened, mention_query(&self.view.composer)) {
+            (Some(opened), Some(query)) if opened.chat.is_group() => {
+                let me = self.me.as_ref().map(|m| m.id.clone()).unwrap_or_default();
+                opened
+                    .chat
+                    .members
+                    .iter()
+                    .filter(|m| m.id != me)
+                    .filter(|m| {
+                        m.username.to_lowercase().starts_with(&query)
+                            || m.display_name.as_deref().unwrap_or_default().to_lowercase().starts_with(&query)
+                    })
+                    .take(6)
+                    .map(|m| (m.username.clone(), m.display_name.clone().unwrap_or_else(|| m.username.clone())))
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        let mut mention = None;
+        if !mentions.is_empty() {
+            theme::card(ui, |ui| {
+                for (username, name) in &mentions {
+                    ui.horizontal(|ui| {
+                        self.avatar(ui, username, name, 26.0, false);
+                        let label = format!("{name}  @{username}");
+                        if ui.add(egui::Button::new(RichText::new(label).size(14.0)).frame(false)).clicked() {
+                            mention = Some(username.clone());
+                        }
+                    });
+                }
+            });
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Tab)) {
+                mention = Some(mentions[0].0.clone());
+            }
+        }
+        if let Some(username) = mention {
+            insert_mention(&mut self.view.composer, &username);
+        }
+        if self.recorder.is_some() {
+            self.recording_bar(ui, chat_id);
+            return;
+        }
         let mut send_now = false;
         let mut attach = false;
         egui::Frame::new()
@@ -1184,7 +1519,10 @@ impl SeresApp {
                             if has_text {
                                 send_now = true;
                             } else {
-                                self.toast(t("native.voiceInBrowser"));
+                                match crate::audio::Recorder::start() {
+                                    Ok(recorder) => self.recorder = Some(recorder),
+                                    Err(e) => self.toast(e),
+                                }
                             }
                         }
                         if has_text
@@ -1217,6 +1555,58 @@ impl SeresApp {
         }
         if send_now {
             self.send_composer(chat_id);
+        }
+    }
+
+    /// Shown instead of the text field while a voice message is recorded:
+    /// throw away on the left, time and level, send on the right.
+    fn recording_bar(&mut self, ui: &mut egui::Ui, chat_id: &str) {
+        let p = pal();
+        let Some(recorder) = &self.recorder else { return };
+        let seconds = recorder.seconds();
+        let level = recorder.level();
+        let mut cancel = ui.input(|i| i.key_pressed(Key::Escape));
+        let mut send = seconds >= crate::audio::MAX_RECORDING_SECONDS;
+        egui::Frame::new()
+            .fill(p.control)
+            .corner_radius(CornerRadius::same(18))
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if theme::icon_button(ui, icon::DELETE, 22.0, &t("common.cancel")).clicked() {
+                        cancel = true;
+                    }
+                    let blink = (ui.input(|i| i.time) * 2.0).sin() > 0.0;
+                    let (dot, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 6.0, if blink { p.danger } else { p.danger.gamma_multiply(0.4) });
+                    ui.label(RichText::new(t("voice.recording").trim()).color(p.text));
+                    ui.label(RichText::new(crate::client::call_length(seconds as i64)).strong().color(p.text));
+                    let (meter, _) = ui.allocate_exact_size(Vec2::new(120.0, 8.0), Sense::hover());
+                    ui.painter().rect_filled(meter, CornerRadius::same(4), p.raised);
+                    let mut loud = meter;
+                    loud.set_width(meter.width() * level.sqrt());
+                    ui.painter().rect_filled(loud, CornerRadius::same(4), p.own_bubble);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (rect, button) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
+                        ui.painter().circle_filled(rect.center(), 20.0, if button.hovered() { p.own_bubble.gamma_multiply(0.85) } else { p.own_bubble });
+                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, icon::SEND, theme::icon_font(22.0), Color32::WHITE);
+                        if button.on_hover_text(t("chat.send")).clicked() {
+                            send = true;
+                        }
+                    });
+                });
+            });
+        ui.ctx().request_repaint_after(Duration::from_millis(100));
+        if cancel {
+            self.recorder = None;
+        } else if send {
+            if let Some(recorder) = self.recorder.take() {
+                let (wav, seconds) = recorder.finish();
+                if seconds >= crate::audio::MIN_RECORDING_SECONDS {
+                    self.view.sending = true;
+                    self.send(Cmd::SendVoice { chat_id: chat_id.to_string(), wav, seconds });
+                }
+            }
         }
     }
 
@@ -1302,8 +1692,46 @@ impl SeresApp {
             text,
             reply,
             edit,
+            preview: self.settings.link_previews,
         });
         self.view.composer.clear();
+        self.drafts.remove(chat_id);
+    }
+}
+
+/// The name being typed after an "@" at the end of the text ("hi @an" → "an").
+fn mention_query(text: &str) -> Option<String> {
+    let at = text.rfind('@')?;
+    if text[..at].chars().next_back().is_some_and(|c| !c.is_whitespace()) {
+        return None;
+    }
+    let name = &text[at + 1..];
+    (name.chars().count() <= 32 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .then(|| name.to_lowercase())
+}
+
+fn insert_mention(text: &mut String, username: &str) {
+    if let Some(at) = text.rfind('@') {
+        text.truncate(at);
+        text.push('@');
+        text.push_str(username);
+        text.push(' ');
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mentions_are_found_at_the_end() {
+        assert_eq!(mention_query("hi @an").as_deref(), Some("an"));
+        assert_eq!(mention_query("@").as_deref(), Some(""));
+        assert_eq!(mention_query("mail@example"), None);
+        assert_eq!(mention_query("hi @an na"), None);
+        let mut text = "hi @an".to_string();
+        insert_mention(&mut text, "anna");
+        assert_eq!(text, "hi @anna ");
     }
 }
 

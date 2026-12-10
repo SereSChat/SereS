@@ -405,3 +405,83 @@ impl Client {
         )
     }
 }
+
+/// The first link in a text (punctuation at the end belongs to the sentence).
+pub fn first_url(text: &str) -> Option<String> {
+    text.split_whitespace()
+        .filter_map(|word| {
+            let start = word.find("https://").or_else(|| word.find("http://"))?;
+            let url = word[start..].trim_end_matches(['.', ',', ';', ':', '!', '?', ')']);
+            let rest = url.split_once("://")?.1;
+            (!rest.is_empty()).then(|| url.to_string())
+        })
+        .next()
+}
+
+/// Host of a link without "www." (shown on the preview card).
+pub fn url_host(url: &str) -> Option<String> {
+    let rest = url.split_once("://")?.1;
+    let host = rest.split(['/', '?', '#']).next()?;
+    let host = host.rsplit('@').next()?.split(':').next()?;
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    (!host.is_empty()).then(|| host.to_lowercase())
+}
+
+/// The picture of a preview travels inside the message, so it has to stay small.
+const PREVIEW_IMAGE_LIMIT: usize = 120 * 1024;
+
+impl Client {
+    /// Preview of a link, fetched by the server (so the page never sees this
+    /// device). The card links to what was typed, never to what the server says.
+    pub fn link_preview(&mut self, url: &str) -> Option<Value> {
+        if url.starts_with(&self.api.base()) {
+            return None;
+        }
+        let data = self
+            .api
+            .get(&format!("/api/link-preview?url={}", enc(url)))
+            .ok()?;
+        let title: String = data["title"].as_str()?.chars().take(200).collect();
+        if title.trim().is_empty() {
+            return None;
+        }
+        let cut = |key: &str, max: usize| {
+            data[key]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.chars().take(max).collect::<String>())
+        };
+        let image = data["image"].as_str().filter(|s| {
+            s.len() <= PREVIEW_IMAGE_LIMIT
+                && ["data:image/png;base64,", "data:image/jpeg;base64,", "data:image/webp;base64,", "data:image/gif;base64,"]
+                    .iter()
+                    .any(|prefix| s.starts_with(prefix))
+        });
+        Some(json!({
+            "url": url,
+            "title": title,
+            "description": cut("description", 300),
+            "site": cut("site", 80),
+            "image": image,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_first_link() {
+        assert_eq!(first_url("look at https://example.com/a?b=1, nice").as_deref(), Some("https://example.com/a?b=1"));
+        assert_eq!(first_url("(https://example.com).").as_deref(), Some("https://example.com"));
+        assert_eq!(first_url("no link here https://"), None);
+    }
+
+    #[test]
+    fn host_of_a_link() {
+        assert_eq!(url_host("https://www.Example.com:8443/x").as_deref(), Some("example.com"));
+        assert_eq!(url_host("https://user@example.org?x").as_deref(), Some("example.org"));
+        assert_eq!(url_host("nothing"), None);
+    }
+}

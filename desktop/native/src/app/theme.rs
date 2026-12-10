@@ -169,6 +169,18 @@ pub mod icon {
     pub const PLAY: &str = "\u{e037}";
     pub const UNARCHIVE: &str = "\u{e169}";
     pub const DONE: &str = "\u{e876}";
+    pub const SHARE_LOCATION: &str = "\u{f05f}";
+    pub const PAUSE: &str = "\u{e034}";
+    pub const CALL_END: &str = "\u{f0bc}";
+    pub const MIC_OFF: &str = "\u{e02b}";
+    pub const VIDEOCAM_OFF: &str = "\u{e04c}";
+    pub const SCREEN_SHARE: &str = "\u{e0e2}";
+    pub const STOP_SCREEN_SHARE: &str = "\u{e0e3}";
+    pub const VOLUME_UP: &str = "\u{e050}";
+    pub const FULLSCREEN: &str = "\u{e5d0}";
+    pub const REFRESH: &str = "\u{e5d5}";
+    pub const HEADPHONES: &str = "\u{f01f}";
+    pub const LOCATION_ON: &str = "\u{f1db}";
 }
 
 pub fn icon_family() -> FontFamily {
@@ -508,7 +520,6 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
         v.menu_corner_radius = CornerRadius::same(12);
         v.extreme_bg_color = p.control;
         v.faint_bg_color = p.raised;
-        v.code_bg_color = p.control;
         v.selection.bg_fill = p.accent;
         v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
         v.hyperlink_color = p.accent_soft;

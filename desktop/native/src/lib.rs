@@ -1,6 +1,7 @@
 //! SereS for Windows: a native client (egui), no web view.
 
 pub mod api;
+pub mod audio;
 pub mod app;
 pub mod client;
 pub mod crypto;

@@ -34,6 +34,8 @@ pub struct Settings {
     /// Closing the window keeps the app running in the background.
     pub close_to_tray: bool,
     pub dark: bool,
+    /// Make a preview of links in own messages (sent along encrypted).
+    pub link_previews: bool,
 }
 
 impl Default for Settings {
@@ -46,6 +48,7 @@ impl Default for Settings {
             autostart: false,
             close_to_tray: true,
             dark: true,
+            link_previews: true,
         }
     }
 }

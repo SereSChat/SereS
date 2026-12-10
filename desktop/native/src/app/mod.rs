@@ -15,12 +15,12 @@ use std::{
 
 use chrono::Local;
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, FontId, Key, Layout, Margin, RichText, ScrollArea, Stroke,
+    self, Color32, CornerRadius, Key, Margin, RichText, ScrollArea, Stroke,
     TextEdit, TextureHandle, Vec2,
 };
 
 use crate::{
-    client::{parse_time, LinkRequest, LoginStep, Scheduled, Social, TwofaStatus},
+    client::{parse_time, LinkRequest, LoginStep, Scheduled, Social},
     i18n::{self, t, tf, Lang},
     models::{Content, DeviceInfo, Me, UserRef},
     platform,
@@ -194,6 +194,24 @@ pub struct SeresApp {
     confirm: Option<Confirm>,
     settings_ui: Option<settings::SettingsUi>,
     images: HashMap<String, TextureHandle>,
+    /// Messages found in all chats for the text in the search box.
+    search_hits: Vec<crate::worker::SearchHit>,
+    /// (query, chats done, chats in all, still running)
+    search_state: (String, usize, usize, bool),
+    search_sent: String,
+    /// Decoded sounds (voice messages), by file id.
+    voices: HashMap<String, std::sync::Arc<crate::audio::Pcm>>,
+    voice_loading: HashSet<String>,
+    /// The sound that is playing or paused.
+    player: Option<(String, crate::audio::Player)>,
+    /// A voice message being recorded.
+    recorder: Option<crate::audio::Recorder>,
+    /// Messages whose live location this app is sending.
+    live_shares: HashSet<String>,
+    /// The picture shown large (file and its chat).
+    lightbox: Option<(crate::models::FileRef, String)>,
+    /// Text typed but not sent yet, per chat.
+    drafts: HashMap<String, String>,
     requested_images: HashSet<String>,
     avatars: HashMap<String, Option<TextureHandle>>,
     avatar_requested: std::cell::RefCell<HashSet<String>>,
@@ -361,6 +379,16 @@ impl SeresApp {
             confirm: None,
             settings_ui: None,
             images: HashMap::new(),
+            lightbox: None,
+            voices: HashMap::new(),
+            voice_loading: HashSet::new(),
+            player: None,
+            recorder: None,
+            live_shares: HashSet::new(),
+            search_hits: Vec::new(),
+            search_state: Default::default(),
+            search_sent: String::new(),
+            drafts: HashMap::new(),
             requested_images: HashSet::new(),
             avatars: HashMap::new(),
             avatar_requested: Default::default(),
@@ -533,7 +561,7 @@ impl SeresApp {
                 Event::Toast(message) => self.toast(message),
                 Event::Image { file_id, bytes } => {
                     if let Ok(image) = image::load_from_memory(&bytes) {
-                        let image = image.thumbnail(640, 640).to_rgba8();
+                        let image = image.thumbnail(1600, 1600).to_rgba8();
                         let size = [image.width() as usize, image.height() as usize];
                         let color = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
                         let texture = ctx.load_texture(
@@ -544,6 +572,22 @@ impl SeresApp {
                         self.images.insert(file_id, texture);
                     }
                 }
+                Event::SearchHits { query, hits, done, total, running } => {
+                    self.search_hits = hits;
+                    self.search_state = (query, done, total, running);
+                }
+                Event::JumpTo(id) => self.view.jump_to = Some(id),
+                Event::Voice { file_id, sound } => {
+                    self.voice_loading.remove(&file_id);
+                    match sound {
+                        Ok(pcm) => {
+                            self.voices.insert(file_id.clone(), pcm);
+                            self.play_voice(ctx, &file_id);
+                        }
+                        Err(e) => self.toast(e),
+                    }
+                }
+                Event::LiveShares(ids) => self.live_shares = ids.into_iter().collect(),
                 Event::Friends(friends) => self.social.friends = friends,
                 Event::OpenChat(id) => {
                     self.nav = View::Chats;
@@ -604,6 +648,7 @@ impl SeresApp {
                         ui.totp = Some((qr_texture(ctx, &uri), secret));
                         ui.busy = false;
                         ui.twofa_message = (String::new(), false);
+                        ui.totp_started();
                     }
                 }
                 Event::FormResult { form, result } => self.form_result(form, result),
@@ -642,13 +687,41 @@ impl SeresApp {
         if self.selected.as_deref() == Some(id.as_str()) {
             return;
         }
+        self.keep_draft();
         self.view = ChatView {
             scroll_to_bottom: true,
+            composer: self.drafts.get(&id).cloned().unwrap_or_default(),
             ..Default::default()
         };
         self.selected = Some(id.clone());
         self.send(Cmd::OpenChat(id.clone()));
         self.send(Cmd::LoadScheduled(id));
+    }
+
+    /// Plays a decoded sound from the start (stops any other).
+    fn play_voice(&mut self, ctx: &egui::Context, file_id: &str) {
+        let Some(pcm) = self.voices.get(file_id).cloned() else {
+            return;
+        };
+        self.player = None;
+        let repaint = ctx.clone();
+        match crate::audio::Player::new(pcm, move || repaint.request_repaint()) {
+            Ok(player) => self.player = Some((file_id.to_string(), player)),
+            Err(e) => self.toast(e),
+        }
+    }
+
+    /// Remembers what is typed in the open chat (not an edit) for later.
+    fn keep_draft(&mut self) {
+        let Some(chat) = self.selected.clone() else {
+            return;
+        };
+        let text = self.view.composer.trim();
+        if text.is_empty() || self.view.editing.is_some() {
+            self.drafts.remove(&chat);
+        } else {
+            self.drafts.insert(chat, self.view.composer.clone());
+        }
     }
 
     fn form_result(&mut self, form: Form, result: Result<String, String>) {
@@ -742,7 +815,7 @@ impl SeresApp {
     }
 
     fn logo(ui: &mut egui::Ui, size: f32) {
-        let id = egui::Id::new("seres-logo");
+        let id = egui::Id::unique("seres-logo");
         let texture = ui.ctx().data(|d| d.get_temp::<TextureHandle>(id)).or_else(|| {
             let img = image::load_from_memory(include_bytes!("../../assets/icon-256.png"))
                 .ok()?
@@ -1239,7 +1312,7 @@ impl SeresApp {
             return;
         }
         let p = pal();
-        egui::Area::new(egui::Id::new("toasts"))
+        egui::Area::new(egui::Id::unique("toasts"))
             .order(egui::Order::Tooltip)
             .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-24.0, -96.0))
             .show(ctx, |ui| {
@@ -1415,6 +1488,7 @@ impl eframe::App for SeresApp {
                 self.dialogs(&ctx);
                 self.settings_window(&ctx);
                 self.link_confirm(&ctx);
+                self.lightbox_window(&ctx);
                 self.confirm_window(&ctx);
             }
         }

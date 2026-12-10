@@ -53,11 +53,17 @@ pub enum Cmd {
     OpenChat(String),
     CloseChat,
     LoadOlder,
+    /// Search the messages of all chats (empty text stops the search).
+    SearchAll(String),
+    /// Open a chat at one message (a hit of the search).
+    OpenChatAt { chat_id: String, message_id: String },
     Send {
         chat_id: String,
         text: String,
         reply: Option<(String, Option<String>, String)>,
         edit: Option<String>,
+        /// Look up a preview for the first link in the text.
+        preview: bool,
     },
     SendFiles {
         chat_id: String,
@@ -95,6 +101,9 @@ pub enum Cmd {
         allow: bool,
     },
     LogOutDevice(String),
+    MakeMain(String),
+    /// Hands the main device role to this device, then logs out.
+    LogoutHandover(String),
     FindLink(String),
     ApproveLink(LinkRequest),
     DenyLink(LinkRequest),
@@ -182,7 +191,20 @@ pub enum Cmd {
     },
     ShareLocation {
         chat_id: String,
+        /// Share live for this many seconds (None: only once).
+        live: Option<i64>,
     },
+    /// Stop a live location (id of its message).
+    StopLive {
+        chat_id: String,
+        message_id: String,
+    },
+    /// Download and decode a voice message or sound file for playing.
+    LoadVoice { chat_id: String, file: crate::models::FileRef },
+    /// Send a recorded voice message (WAV file, length in seconds).
+    SendVoice { chat_id: String, wav: Vec<u8>, seconds: f64 },
+    /// Load a map tile from OpenStreetMap (zoom, x, y).
+    LoadTile(u8, u32, u32),
 }
 
 /// Which form a result belongs to (its message is shown there).
@@ -201,6 +223,35 @@ pub enum Form {
     Location,
     ChatInfo,
 }
+
+/// A message found by the search over all chats.
+#[derive(Clone, Debug)]
+pub struct SearchHit {
+    pub chat_id: String,
+    pub chat_name: String,
+    pub message_id: String,
+    pub sender: String,
+    pub text: String,
+    pub created_at: String,
+}
+
+struct IndexedMessage {
+    id: String,
+    sender: String,
+    text: String,
+    lower: String,
+    created_at: String,
+}
+
+struct SearchJob {
+    query: String,
+    chats: std::collections::VecDeque<(String, String)>,
+    total: usize,
+    hits: Vec<SearchHit>,
+}
+
+/// How many messages per chat the search looks through (like the website).
+const SEARCH_DEPTH: usize = 1000;
 
 #[derive(Clone)]
 pub struct ChatRow {
@@ -222,6 +273,8 @@ pub struct MsgRow {
     pub reactions: Vec<(String, usize, bool)>,
     /// Poll votes: latest choices per member.
     pub votes: Vec<(String, Vec<i64>)>,
+    /// Latest update of a live location: (lat, lng, acc, stopped, time).
+    pub live_update: Option<(f64, f64, Option<f64>, bool, String)>,
     pub expires_at: Option<String>,
 }
 
@@ -234,6 +287,21 @@ pub struct OpenedChat {
 }
 
 pub enum Event {
+    /// A sound ready to play (or why it can't be played).
+    Voice {
+        file_id: String,
+        sound: Result<std::sync::Arc<crate::audio::Pcm>, String>,
+    },
+    /// Messages whose live location this app is sending right now.
+    LiveShares(Vec<String>),
+    SearchHits {
+        query: String,
+        hits: Vec<SearchHit>,
+        done: usize,
+        total: usize,
+        running: bool,
+    },
+    JumpTo(String),
     LoggedOut {
         reason: Option<String>,
     },
@@ -340,6 +408,12 @@ pub struct Worker {
     last_devices: Instant,
     last_update_check: Option<Instant>,
     pending_devices: usize,
+    search: Option<SearchJob>,
+    /// Live locations this app is sending: (chat, message, until, last update).
+    live: Vec<(String, String, chrono::DateTime<chrono::Utc>, Instant)>,
+    http: Option<reqwest::blocking::Client>,
+    /// Decrypted text per chat for the search, kept for two minutes.
+    index: HashMap<String, (Instant, Vec<IndexedMessage>)>,
 }
 
 const NEVER: Duration = Duration::from_secs(3600 * 24);
@@ -377,6 +451,10 @@ impl Worker {
                     last_devices: past,
                     last_update_check: None,
                     pending_devices: 0,
+                    search: None,
+                    live: Vec::new(),
+                    http: None,
+                    index: HashMap::new(),
                 };
                 worker.run(cmds);
             })
@@ -390,11 +468,15 @@ impl Worker {
 
     fn run(&mut self, cmds: Receiver<Cmd>) {
         loop {
-            match cmds.recv_timeout(Duration::from_millis(400)) {
+            // While a search runs, it gets one chat per round.
+            let wait = if self.search.is_some() { 5 } else { 400 };
+            match cmds.recv_timeout(Duration::from_millis(wait)) {
                 Ok(cmd) => self.handle(cmd),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
+            self.search_step();
+            self.live_step();
             self.tick();
         }
     }
@@ -547,21 +629,47 @@ impl Worker {
             Cmd::OpenChat(id) => self.open_chat(id),
             Cmd::CloseChat => self.current = None,
             Cmd::LoadOlder => self.load_older(),
+            Cmd::SearchAll(query) => self.start_search(query),
+            Cmd::OpenChatAt { chat_id, message_id } => {
+                self.open_chat(chat_id);
+                // Load further back until the message is there.
+                for _ in 0..(SEARCH_DEPTH / 50) {
+                    let Some(current) = &self.current else { break };
+                    if current.messages.contains_key(&message_id) || !current.more {
+                        break;
+                    }
+                    self.load_older();
+                }
+                self.emit(Event::JumpTo(message_id));
+            }
             Cmd::Send {
                 chat_id,
                 text,
                 reply,
                 edit,
+                preview,
             } => {
-                let content = Content {
-                    text: Some(text),
-                    reply: reply.map(|(id, sender_id, preview)| crate::models::ReplyRef {
+                // An edit keeps everything else of the message (file, reply, poll).
+                let before = edit.as_deref().and_then(|id| {
+                    let current = self.current.as_ref().filter(|c| c.id == chat_id)?;
+                    let message = current.messages.get(id)?.clone();
+                    self.client.show(&chat_id, &message).content
+                });
+                let mut content = before.unwrap_or_default();
+                if edit.is_none() {
+                    content.reply = reply.map(|(id, sender_id, preview)| crate::models::ReplyRef {
                         id,
                         sender_id,
                         preview,
-                    }),
-                    ..Default::default()
-                };
+                    });
+                }
+                content.preview = None;
+                if preview {
+                    if let Some(url) = crate::client::first_url(&text) {
+                        content.preview = self.client.link_preview(&url);
+                    }
+                }
+                content.text = Some(text);
                 self.send(&chat_id, content, Vec::new(), edit.as_deref());
             }
             Cmd::SendFiles { chat_id, paths } => {
@@ -678,6 +786,24 @@ impl Worker {
                 Err(e) => self.emit(Event::Toast(e)),
             },
             Cmd::DenyLink(request) => self.client.deny_link(&request),
+            Cmd::MakeMain(id) => {
+                if let Err(e) = self.client.make_main(&id) {
+                    self.emit(Event::Toast(e.message));
+                }
+                self.check_devices();
+            }
+            Cmd::LogoutHandover(id) => match self
+                .client
+                .make_main(&id)
+                .map_err(|e| e.message)
+                .and_then(|_| self.client.logout())
+            {
+                Ok(()) => {
+                    self.reset();
+                    self.emit(Event::LoggedOut { reason: None });
+                }
+                Err(e) => self.emit(Event::Toast(e)),
+            },
             Cmd::Logout => match self.client.logout() {
                 Ok(()) => {
                     self.reset();
@@ -1002,27 +1128,93 @@ impl Worker {
                     result,
                 });
             }
-            Cmd::ShareLocation { chat_id } => match platform::current_location() {
+            Cmd::ShareLocation { chat_id, live } => match platform::current_location() {
                 Ok((lat, lng, acc)) => {
+                    let until = live.map(|seconds| chrono::Utc::now() + chrono::Duration::seconds(seconds));
                     let content = Content {
                         location: Some(serde_json::json!({
                             "lat": (lat * 1e6).round() / 1e6,
                             "lng": (lng * 1e6).round() / 1e6,
                             "acc": acc.round(),
                         })),
+                        live: until.map(|u| serde_json::json!({ "until": u.to_rfc3339_opts(chrono::SecondsFormat::Millis, true) })),
                         ..Default::default()
                     };
                     self.emit(Event::FormResult {
                         form: Form::Location,
                         result: Ok(String::new()),
                     });
-                    self.send(&chat_id, content, Vec::new(), None);
+                    match self.client.send(&chat_id, &content, &[], None) {
+                        Ok(id) => {
+                            if let Some(until) = until {
+                                self.live.push((chat_id.clone(), id, until, Instant::now()));
+                                self.emit_live();
+                            }
+                            self.emit(Event::Sent { chat_id: chat_id.clone() });
+                            if self.current.as_ref().is_some_and(|c| c.id == chat_id) {
+                                self.sync_current();
+                            }
+                            self.refresh_chats();
+                        }
+                        Err(e) => self.emit(Event::SendFailed(e)),
+                    }
                 }
                 Err(e) => self.emit(Event::FormResult {
                     form: Form::Location,
                     result: Err(e),
                 }),
             },
+            Cmd::StopLive { chat_id, message_id } => {
+                self.live.retain(|(_, id, _, _)| *id != message_id);
+                self.emit_live();
+                let content = Content {
+                    kind: Some("location".into()),
+                    target: Some(message_id),
+                    stopped: Some(true),
+                    ..Default::default()
+                };
+                self.send(&chat_id, content, Vec::new(), None);
+            }
+            Cmd::LoadVoice { chat_id, file } => {
+                let sound = self
+                    .client
+                    .download_file(&chat_id, &file)
+                    .and_then(|bytes| crate::audio::decode(bytes, &file.name))
+                    .map(std::sync::Arc::new);
+                self.emit(Event::Voice { file_id: file.id, sound });
+            }
+            Cmd::SendVoice { chat_id, wav, seconds } => {
+                let name = format!("{}.wav", t("voice.fileName"));
+                match self.client.upload_file(&chat_id, &name, &wav) {
+                    Ok(mut file) => {
+                        file.kind = "voice".into();
+                        file.duration = Some((seconds * 10.0).round() / 10.0);
+                        let id = file.id.clone();
+                        let content = Content {
+                            file: Some(file),
+                            ..Default::default()
+                        };
+                        self.send(&chat_id, content, vec![id], None);
+                    }
+                    Err(e) => self.emit(Event::SendFailed(e)),
+                }
+            }
+            Cmd::LoadTile(zoom, x, y) => {
+                let http = self.http.get_or_insert_with(|| {
+                    reqwest::blocking::Client::builder()
+                        .user_agent(concat!("SereS-Desktop/", env!("CARGO_PKG_VERSION")))
+                        .timeout(Duration::from_secs(10))
+                        .build()
+                        .unwrap_or_default()
+                });
+                let url = format!("https://tile.openstreetmap.org/{zoom}/{x}/{y}.png");
+                if let Ok(bytes) = http.get(url).send().and_then(|r| r.error_for_status()).and_then(|r| r.bytes()) {
+                    self.emit(Event::Image {
+                        file_id: format!("tile-{zoom}-{x}-{y}"),
+                        bytes: bytes.to_vec(),
+                    });
+                }
+            }
             Cmd::Update(release) => {
                 let events = self.events.clone();
                 let progress = move |p: u8| {
@@ -1258,6 +1450,169 @@ impl Worker {
         self.last_sync = Instant::now();
     }
 
+    fn emit_live(&mut self) {
+        let ids = self.live.iter().map(|(_, id, _, _)| id.clone()).collect();
+        self.emit(Event::LiveShares(ids));
+    }
+
+    /// Sends the position of the running live locations every 30 seconds.
+    fn live_step(&mut self) {
+        if self.live.is_empty() {
+            return;
+        }
+        let now = chrono::Utc::now();
+        let before = self.live.len();
+        self.live.retain(|(_, _, until, _)| *until > now);
+        if self.live.len() != before {
+            self.emit_live();
+        }
+        let due: Vec<(String, String)> = self
+            .live
+            .iter_mut()
+            .filter(|(_, _, _, last)| last.elapsed() >= Duration::from_secs(30))
+            .map(|(chat, id, _, last)| {
+                *last = Instant::now();
+                (chat.clone(), id.clone())
+            })
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        let Ok((lat, lng, acc)) = platform::current_location() else {
+            return;
+        };
+        for (chat_id, target) in due {
+            let content = Content {
+                kind: Some("location".into()),
+                target: Some(target),
+                lat: Some((lat * 1e6).round() / 1e6),
+                lng: Some((lng * 1e6).round() / 1e6),
+                acc: Some(acc.round()),
+                ..Default::default()
+            };
+            self.send(&chat_id, content, Vec::new(), None);
+        }
+    }
+
+    fn start_search(&mut self, query: String) {
+        let query = query.trim().to_lowercase();
+        if query.chars().count() < 2 {
+            self.search = None;
+            return;
+        }
+        let chats: std::collections::VecDeque<(String, String)> = self
+            .client
+            .chats()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| (c.id, c.name))
+            .collect();
+        self.search = Some(SearchJob {
+            query,
+            total: chats.len(),
+            chats,
+            hits: Vec::new(),
+        });
+    }
+
+    /// Looks through the next chat of a running search.
+    fn search_step(&mut self) {
+        let Some(mut job) = self.search.take() else { return };
+        let Some((chat_id, chat_name)) = job.chats.pop_front() else {
+            return;
+        };
+        if !self
+            .index
+            .get(&chat_id)
+            .is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(120))
+        {
+            let rows = self.index_chat(&chat_id);
+            self.index.insert(chat_id.clone(), (Instant::now(), rows));
+        }
+        if let Some((_, rows)) = self.index.get(&chat_id) {
+            job.hits.extend(rows.iter().filter(|r| r.lower.contains(&job.query)).take(20).map(|r| SearchHit {
+                chat_id: chat_id.clone(),
+                chat_name: chat_name.clone(),
+                message_id: r.id.clone(),
+                sender: r.sender.clone(),
+                text: r.text.clone(),
+                created_at: r.created_at.clone(),
+            }));
+        }
+        let running = !job.chats.is_empty();
+        job.hits.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        self.emit(Event::SearchHits {
+            query: job.query.clone(),
+            hits: job.hits.clone(),
+            done: job.total - job.chats.len(),
+            total: job.total,
+            running,
+        });
+        if running {
+            self.search = Some(job);
+        }
+    }
+
+    fn index_chat(&mut self, chat_id: &str) -> Vec<IndexedMessage> {
+        let my_id = self.client.me().map(|m| m.id.clone()).unwrap_or_default();
+        let mut rows = Vec::new();
+        let mut before = String::new();
+        let mut loaded = 0;
+        while loaded < SEARCH_DEPTH {
+            let Ok(page) = self.client.messages(chat_id, &format!("limit=200{before}")) else {
+                break;
+            };
+            let count = page.messages.len();
+            loaded += count;
+            let oldest = page.messages.iter().map(|m| m.seq).min();
+            for message in &page.messages {
+                let shown = self.client.show(chat_id, message);
+                if !matches!(shown.kind, ShownKind::Text | ShownKind::Legacy) {
+                    continue;
+                }
+                let mut parts = vec![shown.text.clone()];
+                if let Some(content) = &shown.content {
+                    if content.is_silent_kind() {
+                        continue;
+                    }
+                    if let Some(poll) = &content.poll {
+                        parts.push(poll["question"].as_str().unwrap_or_default().to_string());
+                        if let Some(options) = poll["options"].as_array() {
+                            parts.extend(options.iter().filter_map(|o| o.as_str().map(str::to_string)));
+                        }
+                    }
+                    if let Some(file) = content.file.as_ref().filter(|f| f.kind != "voice") {
+                        parts.push(file.name.clone());
+                    }
+                    if let Some(title) = content.preview.as_ref().and_then(|p| p["title"].as_str()) {
+                        parts.push(title.to_string());
+                    }
+                }
+                parts.retain(|p| !p.trim().is_empty());
+                let text = parts.join(" \n");
+                if text.trim().is_empty() {
+                    continue;
+                }
+                rows.push(IndexedMessage {
+                    id: message.id.clone(),
+                    sender: if message.sender_id.as_deref() == Some(my_id.as_str()) {
+                        t("msg.you")
+                    } else {
+                        message.sender_name().unwrap_or_default().to_string()
+                    },
+                    lower: text.to_lowercase(),
+                    text,
+                    created_at: message.created_at.clone(),
+                });
+            }
+            match oldest {
+                Some(seq) if count >= 200 => before = format!("&before_seq={seq}"),
+                _ => break,
+            }
+        }
+        rows
+    }
+
     fn load_older(&mut self) {
         let Some(current) = &self.current else { return };
         if !current.more || current.oldest_seq == i64::MAX {
@@ -1338,6 +1693,9 @@ impl Worker {
         let mut reactions: HashMap<String, HashMap<String, (String, i64)>> = HashMap::new();
         // Latest vote per member and poll.
         let mut votes: HashMap<String, HashMap<String, (Vec<i64>, i64)>> = HashMap::new();
+        // Live location updates per message: (sender, position, stopped, time, seq).
+        type Live = (String, Option<(f64, f64, Option<f64>)>, bool, String, i64);
+        let mut lives: HashMap<String, Live> = HashMap::new();
         let mut rows = Vec::new();
         let mut max_seq = 0;
         for message in ordered {
@@ -1361,6 +1719,22 @@ impl Worker {
                         let entry = votes.entry(target.clone()).or_default();
                         if entry.get(sender).is_none_or(|(_, seq)| *seq < message.seq) {
                             entry.insert(sender.clone(), (choices.clone(), message.seq));
+                        }
+                    }
+                    continue;
+                }
+                if content.kind.as_deref() == Some("location") {
+                    if let (Some(target), Some(sender)) = (&content.target, &message.sender_id) {
+                        let entry = lives.entry(target.clone()).or_insert_with(|| (sender.clone(), None, false, String::new(), 0));
+                        if entry.0 == *sender && entry.4 <= message.seq {
+                            if let (Some(lat), Some(lng)) = (content.lat, content.lng) {
+                                if lat.abs() <= 85.05 && lng.abs() <= 180.0 {
+                                    entry.1 = Some((lat, lng, content.acc));
+                                }
+                            }
+                            entry.2 = entry.2 || content.stopped == Some(true);
+                            entry.3 = message.created_at.clone();
+                            entry.4 = message.seq;
                         }
                     }
                     continue;
@@ -1395,10 +1769,21 @@ impl Worker {
                 shown,
                 reactions: Vec::new(),
                 votes: Vec::new(),
+                live_update: None,
                 expires_at: message.expires_at.clone(),
             });
         }
         for row in &mut rows {
+            if let Some((sender, position, stopped, at, _)) = lives.get(&row.id) {
+                // Only the one who shares may move or stop the location.
+                if row.sender_id.as_deref() == Some(sender.as_str()) {
+                    let base = row.shown.content.as_ref().and_then(|c| c.location.as_ref());
+                    let fallback = base.and_then(|l| Some((l["lat"].as_f64()?, l["lng"].as_f64()?, l["acc"].as_f64())));
+                    if let Some((lat, lng, acc)) = position.or(fallback) {
+                        row.live_update = Some((lat, lng, acc, *stopped, at.clone()));
+                    }
+                }
+            }
             if let Some(map) = votes.get(&row.id) {
                 row.votes = map
                     .iter()

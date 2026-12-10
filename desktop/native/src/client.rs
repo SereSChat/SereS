@@ -19,7 +19,7 @@ use crate::{
 
 #[path = "client_extra.rs"]
 mod extra;
-pub use extra::{Scheduled, Social, TwofaStatus};
+pub use extra::{first_url, url_host, Scheduled, Social, TwofaStatus};
 
 pub const MESSAGE_LIMIT: usize = 4000;
 pub const MAX_FILE_SIZE: usize = 16 * 1024 * 1024;
@@ -703,6 +703,12 @@ impl Client {
             .map(|_| ())
     }
 
+    pub fn make_main(&mut self, id: &str) -> ApiResult<()> {
+        self.api
+            .post("/api/devices/main", &json!({ "id": id }))
+            .map(|_| ())
+    }
+
     pub fn find_link(&mut self, code: &str) -> ApiResult<LinkRequest> {
         let body = if code.contains("link=") {
             let token = code
@@ -941,7 +947,7 @@ impl Client {
         if user.id != own_id {
             let fp = crypto::fingerprint(ecdh, sign);
             match self.trust.pins.get(&user.id) {
-                Some(pinned) if *pinned != fp => return Err(t("msg.untrustedKey")),
+                Some(pinned) if *pinned != fp => return Err(t("msg.keyChanged")),
                 Some(_) => {}
                 None => {
                     self.trust.pins.insert(user.id.clone(), fp.clone());

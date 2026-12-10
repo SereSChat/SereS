@@ -13,6 +13,16 @@ const FR: &str = include_str!("../../../src/public/language/fr.js");
 
 /// Texts only the desktop app uses: (key, en, de, fr).
 const NATIVE: &[(&str, &str, &str, &str)] = &[
+    ("native.locationHint", "Your location is end-to-end encrypted. A live location is updated while SereS is running on this computer; the map pictures come from OpenStreetMap.", "Dein Standort ist Ende-zu-Ende-verschlüsselt. Ein Live-Standort wird aktualisiert, solange SereS auf diesem Computer läuft; die Kartenbilder kommen von OpenStreetMap.", "Ta position est chiffrée de bout en bout. Une position en direct est mise à jour tant que SereS tourne sur cet ordinateur ; les images de la carte viennent d'OpenStreetMap."),
+    ("native.liveOtherDevice", "Updates come from the device where you started sharing.", "Aktualisiert wird von dem Gerät, auf dem du das Teilen gestartet hast.", "Les mises à jour viennent de l'appareil où tu as lancé le partage."),
+    ("native.showLastSeen", "Show others when I was last online", "Anderen zeigen, wann ich zuletzt online war", "Montrer aux autres ma dernière connexion"),
+    ("native.linkPreviews", "Show link previews", "Link-Vorschau anzeigen", "Afficher les aperçus de liens"),
+    ("native.appSection", "App", "App", "Application"),
+    ("native.fingerprint", "Security key", "Sicherheitsschlüssel", "Clé de sécurité"),
+    ("native.passkeySettings", "Passkeys can only be added on the website. You can remove them here.", "Passkeys kannst du nur auf der Website hinzufügen. Entfernen geht hier.", "Les passkeys s'ajoutent uniquement sur le site web. Tu peux les supprimer ici."),
+    ("native.displayNameHint", "Display name", "Anzeigename", "Nom affiché"),
+    ("native.nameTooLong", "The name is too long (max. 32 characters).", "Der Name ist zu lang (max. 32 Zeichen).", "Le nom est trop long (32 caractères max.)."),
+    ("native.locationDenied", "Your location could not be read. Allow location access in the Windows settings.", "Dein Standort konnte nicht gelesen werden. Erlaube den Standortzugriff in den Windows-Einstellungen.", "Impossible de lire ta position. Autorise l'accès à la position dans les paramètres Windows."),
     ("native.server", "Server", "Server", "Serveur"),
     ("native.serverInvalid", "Enter an https:// address.", "Gib eine https://-Adresse ein.", "Saisis une adresse https://."),
     ("native.serverSaved", "Server saved.", "Server gespeichert.", "Serveur enregistré."),

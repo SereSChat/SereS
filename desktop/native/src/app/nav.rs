@@ -174,10 +174,10 @@ impl SeresApp {
                             .stroke(Stroke::new(1.0, p.border))
                             .inner_margin(Margin::symmetric(10, 8)),
                     )
-                    .show_inside(ui, |ui| self.account_menu(ui));
+                    .show(ui, |ui| self.account_menu(ui));
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new().inner_margin(Margin::symmetric(14, 14)))
-                    .show_inside(ui, |ui| {
+                    .show(ui, |ui| {
                         if self.pending_devices() > 0 {
                             let count = self.pending_devices().to_string();
                             let clicked = egui::Frame::new()
@@ -251,6 +251,13 @@ impl SeresApp {
         }
         self.search_box(ui);
         let query = self.search.trim().to_lowercase();
+        if query != self.search_sent {
+            self.search_sent = query.clone();
+            self.search_hits.clear();
+            self.search_state = Default::default();
+            self.send(Cmd::SearchAll(query.clone()));
+        }
+        let mut open_hit = None;
         let archived_count = self
             .chats
             .iter()
@@ -279,7 +286,7 @@ impl SeresApp {
                     .filter(|r| query.is_empty() || r.chat.name.to_lowercase().contains(&query))
                     .collect();
                 rows.sort_by_key(|r| std::cmp::Reverse(r.chat.pinned == Some(true)));
-                if rows.is_empty() {
+                if rows.is_empty() && query.chars().count() < 2 {
                     ui.add_space(20.0);
                     ui.vertical_centered(|ui| {
                         theme::hint(
@@ -361,9 +368,51 @@ impl SeresApp {
                         }
                     });
                 }
+                // Messages found in all chats.
+                if query.chars().count() >= 2 && self.search_state.0 == query {
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(t("search.messages")).strong().size(13.0).color(p.muted));
+                        if self.search_state.3 {
+                            let (done, total) = (self.search_state.1.to_string(), self.search_state.2.to_string());
+                            ui.label(RichText::new(tf("search.progress", &[("done", &done), ("total", &total)])).size(12.0).color(p.muted));
+                        }
+                    });
+                    if self.search_hits.is_empty() && !self.search_state.3 {
+                        theme::hint(ui, &t("search.noMessages"));
+                    }
+                    for hit in self.search_hits.iter().take(60) {
+                        let response = egui::Frame::new()
+                            .fill(p.raised)
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::Label::new(RichText::new(&hit.chat_name).strong().size(13.5).color(p.text)).truncate().selectable(false));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(RichText::new(super::format_time(&hit.created_at)).size(11.0).color(p.muted));
+                                    });
+                                });
+                                let line = format!("{}: {}", hit.sender, hit.text.replace('\n', " "));
+                                ui.add(egui::Label::new(RichText::new(line).size(13.0).color(p.muted)).truncate().selectable(false));
+                            })
+                            .response
+                            .interact(Sense::click())
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if response.clicked() {
+                            open_hit = Some((hit.chat_id.clone(), hit.message_id.clone()));
+                        }
+                        ui.add_space(4.0);
+                    }
+                }
             });
         for cmd in actions {
             self.send(cmd);
+        }
+        if let Some((chat_id, message_id)) = open_hit {
+            self.open_chat(chat_id.clone());
+            self.send(Cmd::OpenChatAt { chat_id, message_id });
         }
         if let Some(id) = open {
             self.open_chat(id);
@@ -469,9 +518,11 @@ impl SeresApp {
         ui: &mut egui::Ui,
         user: &UserRef,
         sub: &str,
+        stack: bool,
         add_buttons: impl FnOnce(&mut egui::Ui),
     ) -> egui::Response {
         let p = pal();
+        let mut add_buttons = Some(add_buttons);
         let response = egui::Frame::new()
             .fill(p.raised)
             .stroke(Stroke::new(1.0, p.border))
@@ -493,8 +544,17 @@ impl SeresApp {
                         };
                         ui.add(egui::Label::new(RichText::new(sub).size(13.0).color(p.muted)).truncate());
                     });
-                    ui.with_layout(Layout::right_to_left(Align::Center), add_buttons);
+                    if !stack {
+                        if let Some(add) = add_buttons.take() {
+                            ui.with_layout(Layout::right_to_left(Align::Center), add);
+                        }
+                    }
                 });
+                // Rows with text buttons (requests) put them below the name.
+                if let Some(add) = add_buttons.take() {
+                    ui.add_space(4.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), add);
+                }
             })
             .response;
         ui.add_space(6.0);
@@ -534,7 +594,7 @@ impl SeresApp {
                     }
                 }
                 for user in friends.iter().filter(matches) {
-                    let response = self.user_row(ui, user, "", |ui| {
+                    let response = self.user_row(ui, user, "", false, |ui| {
                         if theme::icon_button(ui, icon::PERSON_REMOVE, 18.0, &t("friends.remove"))
                             .clicked()
                         {
@@ -560,7 +620,7 @@ impl SeresApp {
                     ui.add_space(10.0);
                     theme::section_title(ui, "", &t("friends.sent"));
                     for user in outgoing.iter().filter(matches) {
-                        self.user_row(ui, user, &t("friends.waiting"), |ui| {
+                        self.user_row(ui, user, &t("friends.waiting"), false, |ui| {
                             if theme::secondary_button(ui, &t("common.cancel")).clicked() {
                                 cmds.push(Cmd::Friend {
                                     action: "cancel".into(),
@@ -576,7 +636,7 @@ impl SeresApp {
                     theme::hint(ui, &t("friends.blockedHint"));
                     ui.add_space(4.0);
                     for user in blocked.iter().filter(matches) {
-                        self.user_row(ui, user, "", |ui| {
+                        self.user_row(ui, user, "", false, |ui| {
                             if theme::secondary_button(ui, &t("friends.unblock")).clicked() {
                                 cmds.push(Cmd::Friend {
                                     action: "unblock".into(),
@@ -615,7 +675,7 @@ impl SeresApp {
                     });
                 }
                 for user in &incoming {
-                    self.user_row(ui, user, &t("requests.wants"), |ui| {
+                    self.user_row(ui, user, &t("requests.wants"), true, |ui| {
                         if theme::icon_button(ui, icon::BLOCK, 18.0, &t("friends.blockShort"))
                             .clicked()
                         {
@@ -730,7 +790,7 @@ impl SeresApp {
             }
             Some("privacy") => platform::open_url(&format!("{}/privacy.html", self.settings.server)),
             Some("github") => platform::open_url(GITHUB),
-            Some("logout") => self.send(Cmd::Logout),
+            Some("logout") => self.start_logout(),
             _ => {}
         }
     }

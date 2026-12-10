@@ -71,6 +71,7 @@ pub struct UserRef {
     pub username: String,
     pub display_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "status")]
     pub status_text: Option<String>,
 }
 
@@ -265,6 +266,15 @@ pub struct Content {
     pub location: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lossy")]
     pub live: Option<Value>,
+    /// Update of a live location (silent message with `type: "location"`).
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lossy")]
+    pub lat: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lossy")]
+    pub lng: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lossy")]
+    pub acc: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lossy")]
+    pub stopped: Option<bool>,
 }
 
 impl Content {

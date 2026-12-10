@@ -28,7 +28,7 @@ fn modal<R>(
     add: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::ModalResponse<R> {
     let p = pal();
-    egui::Modal::new(egui::Id::new(id))
+    egui::Modal::new(egui::Id::unique(id))
         .backdrop_color(p.overlay)
         .frame(
             egui::Frame::new()
@@ -36,7 +36,7 @@ fn modal<R>(
                 .stroke(Stroke::new(1.0, p.border))
                 .corner_radius(CornerRadius::same(20))
                 .inner_margin(Margin::same(26))
-                .shadow(ctx.style().visuals.popup_shadow),
+                .shadow(ctx.global_style().visuals.popup_shadow),
         )
         .show(ctx, |ui| {
             ui.set_width(width);
@@ -800,9 +800,10 @@ impl SeresApp {
     }
 
     fn location_dialog(&mut self, ctx: &egui::Context, busy: &mut bool, error: &mut String) -> bool {
-        let response = modal(ctx, "location", 420.0, |ui| {
+        let mut share = None;
+        let response = modal(ctx, "location", 440.0, |ui| {
             title(ui, icon::PIN_DROP, &t("location.share"));
-            theme::hint(ui, &t("location.hint"));
+            theme::hint(ui, &t("native.locationHint"));
             if *busy {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -810,14 +811,33 @@ impl SeresApp {
                 });
             }
             theme::warning(ui, error);
+            ui.add_space(6.0);
+            ui.add_enabled_ui(!*busy, |ui| {
+                ui.label(RichText::new(t("location.shareLive")).strong());
+                ui.horizontal(|ui| {
+                    for (seconds, label) in [
+                        (15 * 60, tf("location.minutes", &[("count", "15")])),
+                        (60 * 60, tf("location.hours", &[("count", "1")])),
+                        (8 * 60 * 60, tf("location.hours", &[("count", "8")])),
+                    ] {
+                        if theme::secondary_button(ui, &label).clicked() {
+                            share = Some(Some(seconds));
+                        }
+                    }
+                });
+            });
+            ui.add_space(6.0);
             buttons(ui, &t("common.cancel"), Some(&t("location.sendNow")), !*busy)
         });
         let (cancel, confirm) = response.inner;
         if confirm {
+            share = Some(None);
+        }
+        if let Some(live) = share {
             if let Some(chat_id) = self.selected.clone() {
                 *busy = true;
                 error.clear();
-                self.send(Cmd::ShareLocation { chat_id });
+                self.send(Cmd::ShareLocation { chat_id, live });
             }
         }
         !(cancel || response.should_close())

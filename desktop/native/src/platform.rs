@@ -345,6 +345,15 @@ pub fn current_location() -> Result<(f64, f64, f64), String> {
 
 #[cfg(not(windows))]
 pub fn current_location() -> Result<(f64, f64, f64), String> {
+    // Tests on other systems give a position by hand.
+    #[cfg(debug_assertions)]
+    if let Some((lat, lng)) = std::env::var("SERES_TEST_LOCATION")
+        .ok()
+        .and_then(|v| v.split_once(',').map(|(a, b)| (a.parse::<f64>(), b.parse::<f64>())))
+        .and_then(|(a, b)| Some((a.ok()?, b.ok()?)))
+    {
+        return Ok((lat, lng, 10.0));
+    }
     Err(crate::i18n::t("location.unsupported"))
 }
 
