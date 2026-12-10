@@ -391,6 +391,8 @@ pub enum Event {
     },
     LinkFound(LinkRequest),
     UpdateRequired(Release),
+    /// A new version with "Later" (required from `required_at` on).
+    UpdateOffered(Release),
     UpdateProgress(u8),
     UpdateFailed(String),
     Social(Social),
@@ -536,8 +538,14 @@ impl Worker {
             .is_none_or(|l| l.elapsed() >= Duration::from_secs(600))
         {
             self.last_update_check = Some(Instant::now());
-            if let Ok(Some(release)) = update::check(&self.client.api.base()) {
-                self.emit(Event::UpdateRequired(release));
+            match update::check(&self.client.api.base()) {
+                Ok(Some(update::Found::Required(release))) => {
+                    self.emit(Event::UpdateRequired(release))
+                }
+                Ok(Some(update::Found::Offered(release))) => {
+                    self.emit(Event::UpdateOffered(release))
+                }
+                _ => {}
             }
         }
         if let Some((link, started)) = &self.link {

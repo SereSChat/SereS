@@ -242,6 +242,10 @@ pub struct SeresApp {
     link_found: Option<LinkRequest>,
     backup_codes: Option<Vec<String>>,
     update: Option<Release>,
+    /// "New version available" popup (not required yet).
+    update_offer: Option<Release>,
+    /// Version whose popup was closed with "Later" (until the app restarts).
+    update_offer_later: Option<String>,
     update_progress: Option<u8>,
     update_error: String,
     toasts: Vec<(String, Instant)>,
@@ -426,6 +430,8 @@ impl SeresApp {
             link_found: None,
             backup_codes: None,
             update: None,
+            update_offer: None,
+            update_offer_later: None,
             update_progress: None,
             update_error: String::new(),
             toasts: Vec::new(),
@@ -643,7 +649,15 @@ impl SeresApp {
                     self.is_main = is_main;
                 }
                 Event::LinkFound(request) => self.link_found = Some(request),
-                Event::UpdateRequired(release) => self.update = Some(release),
+                Event::UpdateRequired(release) => {
+                    self.update_offer = None;
+                    self.update = Some(release);
+                }
+                Event::UpdateOffered(release) => {
+                    if self.update_offer_later.as_deref() != Some(release.version.as_str()) {
+                        self.update_offer = Some(release);
+                    }
+                }
                 Event::UpdateProgress(p) => self.update_progress = Some(p),
                 Event::UpdateFailed(e) => {
                     self.update_progress = None;
@@ -1385,6 +1399,48 @@ impl SeresApp {
         true
     }
 
+    /// "A new version is available" with "Later": the update is required
+    /// from `required_at` on (then the server locks the app).
+    fn update_offer_window(&mut self, ctx: &egui::Context) {
+        let Some(release) = self.update_offer.clone() else {
+            return;
+        };
+        let mut later = false;
+        let mut now = false;
+        dialogs::modal(ctx, "update-offer", 400.0, |ui| {
+            dialogs::title(ui, icon::DOWNLOAD, &t("native.updateTitle"));
+            ui.label(RichText::new(format!("{VERSION} → {}", release.version)).weak());
+            let text = match release.required_at.as_deref() {
+                Some(at) if parse_time(at).is_some() => {
+                    tf("native.updateDeadline", &[("time", &format_date_time(at))])
+                }
+                _ => t("native.updateSoon"),
+            };
+            ui.label(text);
+            let (cancel, confirm) = dialogs::buttons(
+                ui,
+                &t("native.updateLater"),
+                Some(&t("native.updateNow")),
+                true,
+            );
+            later = cancel;
+            now = confirm;
+        });
+        if later {
+            self.update_offer_later = Some(release.version.clone());
+            self.update_offer = None;
+        }
+        if now {
+            self.update_offer_later = Some(release.version.clone());
+            self.update_offer = None;
+            if !cfg!(feature = "store") {
+                self.update = Some(release.clone());
+                self.update_progress = Some(0);
+            }
+            self.send(Cmd::Update(release));
+        }
+    }
+
     fn toasts(&mut self, ctx: &egui::Context) {
         self.toasts
             .retain(|(_, at)| at.elapsed() < Duration::from_secs(4));
@@ -1584,6 +1640,7 @@ impl eframe::App for SeresApp {
             }
         }
         self.backup_codes_window(&ctx);
+        self.update_offer_window(&ctx);
         self.toasts(&ctx);
         // Keep the list fresh while the window is open (the worker sends events).
         ctx.request_repaint_after(Duration::from_secs(2));

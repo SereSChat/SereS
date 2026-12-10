@@ -153,3 +153,9 @@ hochladen. Die Store-Version lädt nie selbst Updates: Sie folgt
 selbst ein, sobald die neue Version im Store live ist (er fragt den Store
 alle 30 Minuten, `src/backend-rs/src/api/desktop.rs`; aus mit
 `SERES_MSSTORE_CHECK=0`; von Hand festlegen mit `SERES_MSSTORE_VERSION` in der `.env`).
+Er fragt auch direkt nach jedem Neustart; das Admin-Panel (Reiter System)
+zeigt die Store-Version und kann sofort abfragen. Eine neue Store-Version
+ist erst nach einer Schonfrist Pflicht (`SERES_MSSTORE_GRACE_HOURS`,
+Standard 1 Stunde): bis dahin zeigt die App nur „Eine neue Version ist
+verfügbar“ mit „Später“, weil der Store sie nicht auf allen PCs sofort
+anbietet.
