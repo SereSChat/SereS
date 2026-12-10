@@ -204,10 +204,29 @@ jobs:
           fi
 
       - uses: actions/download-artifact@v8
-        if: steps.version.outputs.skip != 'true'
         with:
           name: SereS-Native-Windows
           path: dist
+
+      # The app without installer (one .exe, nothing to install).
+      - name: Name the portable exe
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: cp dist/seres-native.exe "dist/SereS-$VERSION-portable.exe"
+
+      # Releases made before the portable exe was attached get it now.
+      - name: Attach portable exe to the existing release
+        if: steps.version.outputs.skip == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -qx "SereS-$VERSION-portable.exe"; then
+            echo "Portable exe is already attached."
+          else
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" "dist/SereS-$VERSION-portable.exe"
+          fi
 
       - uses: actions/download-artifact@v8
         if: steps.version.outputs.skip != 'true'
@@ -224,8 +243,8 @@ jobs:
         run: |
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --title "SereS for Windows $VERSION" \
-            --notes "Installer for Windows 10 and 11. Replaces the previous SereS app; the .msix is the Microsoft Store package (upload it in Partner Center)." \
-            dist/SereS-Native-Setup-*.exe dist-store/*.msix
+            --notes "Installer for Windows 10 and 11 (replaces the previous SereS app). The -portable.exe runs without installing. The .msix is the Microsoft Store package (upload it in Partner Center)." \
+            dist/SereS-Native-Setup-*.exe "dist/SereS-$VERSION-portable.exe" dist-store/*.msix
 
       - name: Push branch with the new desktop/version.json
         if: steps.version.outputs.skip != 'true'
