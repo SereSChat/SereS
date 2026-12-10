@@ -1,9 +1,9 @@
 {
-  "version": "2.1.0",
+  "version": "2.2.0",
   "notes": "Erste Windows-Version.",
   "windows": {
-    "url": "https://github.com/SereSChat/SereS/releases/download/desktop-native-v2.1.0/SereS-Native-Setup-2.1.0.exe",
-    "sha256": "1da53b8d5fdae8c9f884a244c45c365bb2937718db7f0a84fc9f4c020b0ea77a"
+    "url": "https://github.com/SereSChat/SereS/releases/download/desktop-native-v2.2.0/SereS-Native-Setup-2.2.0.exe",
+    "sha256": "1e8de288a7e4e840446ac35b8edc153372175d709a15b01965d6d4367ee1130a"
   },
   "msstore": {
     "version": "1.6.1",
@@ -11,10 +11,10 @@
     "identity": "FyralSMP.SereSChat"
   },
   "native": {
-    "version": "2.1.0",
+    "version": "2.2.0",
     "windows": {
-      "url": "https://github.com/SereSChat/SereS/releases/download/desktop-native-v2.1.0/SereS-Native-Setup-2.1.0.exe",
-      "sha256": "1da53b8d5fdae8c9f884a244c45c365bb2937718db7f0a84fc9f4c020b0ea77a"
+      "url": "https://github.com/SereSChat/SereS/releases/download/desktop-native-v2.2.0/SereS-Native-Setup-2.2.0.exe",
+      "sha256": "1e8de288a7e4e840446ac35b8edc153372175d709a15b01965d6d4367ee1130a"
     }
   }
 }
