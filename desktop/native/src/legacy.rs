@@ -67,10 +67,23 @@ pub fn host_of(server: &str) -> Option<String> {
         .map(|h| h.to_ascii_lowercase())
 }
 
+/// Hosts the old app may have used: this app's server first, then the old
+/// app's default (`seres-chat.com`) and the beta server.
+pub fn candidate_hosts(server: &str) -> Vec<String> {
+    let mut hosts: Vec<String> = host_of(server).into_iter().collect();
+    for known in ["seres-chat.com", "beta.seres-chat.com"] {
+        if !hosts.iter().any(|h| h == known) {
+            hosts.push(known.to_string());
+        }
+    }
+    hosts
+}
+
 /// The old app's login cookie for this server, if the old app left one.
+/// (If it belongs to another address of the same server, the server simply
+/// refuses it and the normal login goes on.)
 pub fn old_session(server: &str) -> Option<Zeroizing<String>> {
-    let host = host_of(server)?;
-    imp::old_session(&host).map(Zeroizing::new)
+    imp::old_session(&candidate_hosts(server)).map(Zeroizing::new)
 }
 
 /// After a successful takeover: remove the old app's web data (it holds the
@@ -120,7 +133,7 @@ mod imp {
         }
     }
 
-    pub fn old_session(host: &str) -> Option<String> {
+    pub fn old_session(hosts: &[String]) -> Option<String> {
         let profile = old_dir()?.join("EBWebView");
         let local_state = std::fs::read_to_string(profile.join("Local State")).ok()?;
         let key = unprotect(&super::encrypted_key(&local_state)?)?;
@@ -133,7 +146,7 @@ mod imp {
         // Read a copy: the file may still be locked or have a journal.
         let copy = std::env::temp_dir().join(format!("seres-old-cookies-{}", std::process::id()));
         std::fs::copy(&db, &copy).ok()?;
-        let found = read_cookie(&copy, host, &key);
+        let found = hosts.iter().find_map(|host| read_cookie(&copy, host, &key));
         let _ = std::fs::remove_file(&copy);
         found
     }
@@ -219,7 +232,7 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     /// Only Windows had the old app.
-    pub fn old_session(_host: &str) -> Option<String> {
+    pub fn old_session(_hosts: &[String]) -> Option<String> {
         None
     }
 
@@ -290,6 +303,18 @@ mod tests {
         assert_eq!(decrypt_value(&key, "seres-chat.com", &v20), None);
         let enc = encrypt(&key, b"token; with spaces");
         assert_eq!(decrypt_value(&key, "seres-chat.com", &enc), None);
+    }
+
+    #[test]
+    fn looks_at_the_old_default_server_too() {
+        assert_eq!(
+            candidate_hosts("https://beta.seres-chat.com"),
+            vec!["beta.seres-chat.com", "seres-chat.com"]
+        );
+        assert_eq!(
+            candidate_hosts("https://chat.example.org"),
+            vec!["chat.example.org", "seres-chat.com", "beta.seres-chat.com"]
+        );
     }
 
     #[test]

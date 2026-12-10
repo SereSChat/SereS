@@ -82,6 +82,12 @@ Die App liest `/desktop/version.json` vom Server, aber nur den Teil
 Weicht `native.version` von der App ab, ist sie gesperrt, bis der Installer
 geladen, seine SHA-256 geprüft und er (still) gestartet wurde.
 
+## Server
+
+Die App nutzt fest **https://beta.seres-chat.com** (`storage::DEFAULT_SERVER`),
+eine Serverwahl gibt es nicht mehr. Gesperrt wird nur, wenn der Server eine
+**neuere** Version verlangt, nie bei einer älteren.
+
 ## Umstieg von der alten App
 
 Die alte App braucht dafür kein eigenes Update: ihr Pflicht-Update lädt
@@ -114,4 +120,4 @@ hochladen. Die Store-Version lädt nie selbst Updates: Sie folgt
 `msstore.version` und öffnet die Store-Seite. Diese Nummer trägt der Server
 selbst ein, sobald die neue Version im Store live ist (er fragt den Store
 alle 30 Minuten, `src/backend-rs/src/api/desktop.rs`; aus mit
-`SERES_MSSTORE_CHECK=0`).
+`SERES_MSSTORE_CHECK=0`; von Hand festlegen mit `SERES_MSSTORE_VERSION` in der `.env`).

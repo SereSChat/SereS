@@ -18,7 +18,8 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::crypto::StoredIdentity;
 
-pub const DEFAULT_SERVER: &str = "https://seres-chat.com";
+/// The SereS server. The app always uses it (no server choice any more).
+pub const DEFAULT_SERVER: &str = "https://beta.seres-chat.com";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]

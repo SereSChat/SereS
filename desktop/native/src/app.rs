@@ -18,7 +18,6 @@ use eframe::egui::{
 };
 
 use crate::{
-    api::clean_server,
     client::{device_name, parse_time, LinkRequest, LoginStep, ShownKind, MESSAGE_LIMIT},
     i18n::{self, t, tf, Lang},
     models::{DeviceInfo, FileRef, Me, Member, UserRef},
@@ -70,8 +69,6 @@ struct LoginForm {
     use_backup: bool,
     error: String,
     busy: bool,
-    editing_server: bool,
-    server: String,
 }
 
 #[derive(Default)]
@@ -295,10 +292,7 @@ impl SeresApp {
             });
         }
 
-        let form = LoginForm {
-            server: settings.server.clone(),
-            ..Default::default()
-        };
+        let form = LoginForm::default();
         Self {
             #[cfg(windows)]
             _tray: create_tray(&cc.egui_ctx),
@@ -376,10 +370,7 @@ impl SeresApp {
                         }
                     }
                     self.me = Some(me);
-                    self.form = LoginForm {
-                        server: self.settings.server.clone(),
-                        ..Default::default()
-                    };
+                    self.form = LoginForm::default();
                     self.screen = Screen::Main;
                 }
                 Event::LoginStep(LoginStep::TwoFactor {
@@ -655,7 +646,6 @@ impl SeresApp {
         let mut start_link = false;
         let form = &mut self.form;
         let settings = &mut self.settings;
-        let mut server_changed: Option<String> = None;
         Self::centered(ui, 420.0, |ui| {
             Self::brand(ui);
             ui.heading(t(if form.register {
@@ -795,31 +785,6 @@ impl SeresApp {
             }
             ui.separator();
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!("{}:", t("native.server")))
-                        .small()
-                        .weak(),
-                );
-                if form.editing_server {
-                    ui.add(TextEdit::singleline(&mut form.server).desired_width(200.0));
-                    if ui.small_button("✔").clicked() {
-                        match clean_server(&form.server) {
-                            Some(server) => {
-                                form.editing_server = false;
-                                form.server = server.clone();
-                                server_changed = Some(server);
-                            }
-                            None => form.error = t("native.serverInvalid"),
-                        }
-                    }
-                } else {
-                    ui.label(RichText::new(&settings.server).small().weak());
-                    if ui.small_button(t("settings.edit")).clicked() {
-                        form.editing_server = true;
-                    }
-                }
-            });
-            ui.horizontal(|ui| {
                 for lang in Lang::ALL {
                     if ui
                         .selectable_label(i18n::lang() == lang, RichText::new(lang.label()).small())
@@ -831,12 +796,6 @@ impl SeresApp {
                 }
             });
         });
-        if let Some(server) = server_changed {
-            self.settings.server = server.clone();
-            self.save_settings();
-            self.send(Cmd::SetServer(server));
-            self.toast(t("native.serverSaved"));
-        }
         if let Some(cmd) = action {
             self.send(cmd);
         }
