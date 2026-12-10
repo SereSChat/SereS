@@ -91,6 +91,9 @@ pub fn router() -> Router<AppState> {
         .route("/api/admin/users/{id}/export", get(user_export))
         .route("/api/admin/system", get(system_info))
         .route("/api/admin/system/cleanup", post(system_cleanup))
+        .route("/api/admin/store", get(store_info))
+        .route("/api/admin/store/check", post(store_check))
+        .route("/api/admin/store/release", post(store_release))
         .route("/api/admin/admin_sessions", get(list_admin_sessions))
         .route(
             "/api/admin/admin_sessions/{id}/delete",
@@ -2353,6 +2356,87 @@ async fn system_info(
 }
 
 /// Removes expired sessions, reset links, device links and 2FA challenges.
+/// Microsoft Store version of the Windows app (what `version.json` gives).
+async fn store_info(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let _admin = admin_or_return!(state, headers, peer, false);
+    json_ok(super::desktop::store_status(&state.db).await)
+}
+
+/// Ends the grace period of a new Store version: it is required now.
+async fn store_release(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let admin = admin_or_return!(state, headers, peer, true);
+    match super::desktop::release_now(&state.db).await {
+        Ok(status) => {
+            audit(
+                &state,
+                Some(&admin),
+                admin.ip,
+                "store_release",
+                None,
+                status["live_version"].as_str(),
+            )
+            .await;
+            json_ok(status)
+        }
+        Err(code) => fail(
+            "No new Store version is waiting",
+            code,
+            StatusCode::CONFLICT,
+        ),
+    }
+}
+
+/// Asks the Microsoft Store now; the chat server uses the result within 30 s.
+async fn store_check(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let admin = admin_or_return!(state, headers, peer, true);
+    if state.rate_limited(format!("admin-store-check:{}", admin.oid), 10, 60) {
+        return fail(
+            "Too many checks, try again in a minute",
+            "rate_limited",
+            StatusCode::TOO_MANY_REQUESTS,
+        );
+    }
+    match super::desktop::check_store_now(&state.db).await {
+        Ok(status) => {
+            let detail = status["error"]
+                .as_str()
+                .map(|e| format!("error: {e}"))
+                .or_else(|| status["live_version"].as_str().map(str::to_string));
+            audit(
+                &state,
+                Some(&admin),
+                admin.ip,
+                "store_check",
+                None,
+                detail.as_deref(),
+            )
+            .await;
+            json_ok(status)
+        }
+        Err(code) => fail(
+            if code == "store_check_off" {
+                "The Store check is turned off (SERES_MSSTORE_CHECK=0)"
+            } else {
+                "version.json has no msstore.identity / msstore.url"
+            },
+            code,
+            StatusCode::CONFLICT,
+        ),
+    }
+}
+
 async fn system_cleanup(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
