@@ -317,6 +317,49 @@ pub use other::{
     single_instance,
 };
 
+/// The device's position (latitude, longitude, accuracy in metres) from the
+/// Windows location service.
+#[cfg(windows)]
+pub fn current_location() -> Result<(f64, f64, f64), String> {
+    use windows::Devices::Geolocation::{GeolocationAccessStatus, Geolocator};
+    let failed = |_| crate::i18n::t("location.failed");
+    let access = Geolocator::RequestAccessAsync()
+        .and_then(|op| op.join())
+        .map_err(failed)?;
+    if access != GeolocationAccessStatus::Allowed {
+        return Err(crate::i18n::t("native.locationDenied"));
+    }
+    let locator = Geolocator::new().map_err(failed)?;
+    let position = locator
+        .GetGeopositionAsync()
+        .and_then(|op| op.join())
+        .map_err(failed)?;
+    let coordinate = position.Coordinate().map_err(failed)?;
+    let point = coordinate
+        .Point()
+        .and_then(|p| p.Position())
+        .map_err(failed)?;
+    let accuracy = coordinate.Accuracy().unwrap_or(0.0);
+    Ok((point.Latitude, point.Longitude, accuracy))
+}
+
+#[cfg(not(windows))]
+pub fn current_location() -> Result<(f64, f64, f64), String> {
+    // Tests on other systems give a position by hand.
+    #[cfg(debug_assertions)]
+    if let Some((lat, lng)) = std::env::var("SERES_TEST_LOCATION")
+        .ok()
+        .and_then(|v| {
+            v.split_once(',')
+                .map(|(a, b)| (a.parse::<f64>(), b.parse::<f64>()))
+        })
+        .and_then(|(a, b)| Some((a.ok()?, b.ok()?)))
+    {
+        return Ok((lat, lng, 10.0));
+    }
+    Err(crate::i18n::t("location.unsupported"))
+}
+
 /// The number of unread chats, shown in the tray tooltip.
 pub fn set_badge(count: i64) {
     if let Ok(mut b) = badge().lock() {

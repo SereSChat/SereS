@@ -19,6 +19,14 @@ fn main() -> eframe::Result {
         settings.server = seres_native::storage::DEFAULT_SERVER.into();
         storage.save_settings(&settings);
     }
+    // Development builds only: a local test server.
+    #[cfg(debug_assertions)]
+    if let Some(server) = std::env::var("SERES_DEV_SERVER")
+        .ok()
+        .and_then(|s| seres_native::api::clean_server(&s))
+    {
+        settings.server = server;
+    }
     i18n::set_lang(i18n::Lang::parse(&settings.lang).unwrap_or_else(i18n::system_lang));
 
     let icon = image::load_from_memory(include_bytes!("../assets/icon-256.png"))

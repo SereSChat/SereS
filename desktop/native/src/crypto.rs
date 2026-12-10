@@ -504,6 +504,20 @@ pub fn unlock_identity_with_kem(
     Ok((identity, Some(updated)))
 }
 
+/// Opens keys locked with one key (a backup code) so they can be locked with
+/// another one. The identity has no account id here: backup codes store the
+/// keys in the form that is not bound to one.
+pub fn rewrap_private_keys<T>(
+    enc_private: &str,
+    old_wrap_key: &[u8],
+    pub_ecdh: &str,
+    pub_sign: &str,
+    seal: impl FnOnce(&Identity) -> Result<(String, T)>,
+) -> Result<(String, T)> {
+    let identity = unlock_identity("", enc_private, old_wrap_key, pub_ecdh, pub_sign)?;
+    seal(&identity)
+}
+
 /// Encrypts the private keys in format 1 (what the server stores for now; the apps only read format 1).
 pub fn encrypt_private_keys(identity: &Identity, wrap_key: &[u8]) -> Result<String> {
     let plain = Zeroizing::new(

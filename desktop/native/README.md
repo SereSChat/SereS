@@ -24,8 +24,29 @@ Fenster) ab, siehe „Umstieg von der alten App“ unten.
   `src/public/language/*.js`, also dieselben wie auf der Website)
 - Pflicht-Update über `desktop/version.json` (Teil `native`, siehe unten)
 
-Noch nicht (dafür Browser oder Handy-App): Anrufe, Umfragen anlegen,
-Standort, Sprachnachrichten, Matrix, Einstellungen wie Passwort/2FA ändern.
+- Einstellungen wie auf der Website: Name, Status, Profilbild, Design,
+  Privatsphäre, Sprache, Geräte, Passwort, Zwei-Faktor, Backup-Codes, Konto
+  löschen
+- Umfragen, geplante Nachrichten, angepinnte Nachrichten, Weiterleiten,
+  Melden, Link-Vorschau, Erwähnungen, Suche über alle Chats, Entwürfe
+- Standort senden (einmalig oder live), Karte von OpenStreetMap
+- Sprachnachrichten aufnehmen und abspielen (`src/audio.rs`)
+- Anrufe mit Ton, Kamera und Bildschirm, auch in Gruppen und mit der Website
+  und der Handy-App (`src/calls.rs`, WebRTC; Video nur H.264). Das Mikrofon
+  wird wie im Browser bereinigt: Echo-Unterdrückung, Rauschfilter,
+  Lautstärke-Ausgleich (`src/echo.rs`)
+- Matrix: mit einem Matrix-Konto anmelden (Passwort oder im Browser), Räume,
+  Einladungen, verschlüsselt schreiben, Dateien, Wiederherstellungsschlüssel
+  (`src/matrix.rs`, matrix-sdk). Anrufe zu zweit mit Ton und Video
+  (`src/matrix_call.rs`); Element Call und Jitsi öffnen wie auf der Website
+  den Browser
+- Passwort vergessen: neues Passwort mit einem Backup-Code setzen (alle
+  Chats bleiben lesbar) oder den Link per E-Mail anfordern
+- Passkeys (Windows Hello, Sicherheitsschlüssel, Handy) anlegen und beim
+  Anmelden als zweiten Faktor nutzen (`src/passkey.rs`, über Windows)
+
+Noch nicht: Matrix-Threads und Matrix-Geräteverifizierung per Emoji (dafür
+gibt es den Wiederherstellungsschlüssel).
 
 ## Sicherheit
 
@@ -58,6 +79,17 @@ SERES_DATA_DIR=$(mktemp -d) SERES_PUBLIC_DIR=src/public PORT=5055 \
 SERES_TEST_SERVER=<Adresse dieses Servers> cargo test --release \
   --manifest-path desktop/native/Cargo.toml --test live_server
 ```
+
+Weitere Tests:
+
+- `cargo test --test calls_loopback`: zwei Anruf-Seiten verbinden sich im
+  selben Programm (Ton, Bild, Steuerkanal). Braucht ein Tongerät; ohne wird
+  der Test übersprungen.
+- `cargo test --test matrix_live`: zwei Matrix-Konten schreiben sich
+  verschlüsselt. Läuft nur mit `SERES_TEST_MATRIX` (Adresse eines
+  Test-Servers, z. B. ein lokales Synapse) und `SERES_TEST_MATRIX_USERS`
+  (`name:passwort,name:passwort`).
+- Unter Linux braucht der Bau `libasound2-dev`.
 
 Die CI (`.github/workflows/desktop-native.yml`) macht das alles, baut auf
 Windows die `.exe` und den Installer (NSIS, `installer/seres.nsi`) und lädt

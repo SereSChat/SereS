@@ -1,6 +1,6 @@
 [package]
 name = "seres-native"
-version = "2.0.1"
+version = "2.1.0"
 description = "SereS for Windows, a native app (no web view)"
 authors = ["SereS"]
 license = "MIT"
@@ -41,25 +41,41 @@ zeroize = "1"
 base64 = "0.22"
 
 # Server
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "native-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 directories = "6"
+cpal = "0.16"
+symphonia = { version = "0.5", default-features = false, features = ["mkv", "ogg", "isomp4", "aac", "mp3", "wav", "pcm", "vorbis", "flac"] }
+unsafe-libopus = "0.2"
+webrtc = "0.21.3"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+openh264 = "0.9.10"
+rtc = "0.21.3"
+async-trait = "0.1.92"
+bytes = "1.12.2"
+matrix-sdk = { version = "0.20", default-features = false, features = ["e2e-encryption", "sqlite", "bundled-sqlite", "automatic-room-key-forwarding", "sso-login"] }
+mime = "0.3.18"
+sonora = "0.3"
+# The Matrix library speaks TLS with rustls and needs a crypto provider chosen.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 
 [target.'cfg(windows)'.dependencies]
 tray-icon = { version = "0.21", default-features = false }
 raw-window-handle = "0.6"
 windows = { version = "0.62", features = [
   "Win32_Foundation",
+  "Win32_Networking_WindowsWebServices",
   "Win32_Security_Cryptography",
   "Win32_System_Memory",
   "Win32_System_Registry",
   "Win32_System_Threading",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
+  "Devices_Geolocation",
   "Globalization",
   "Foundation_Collections",
   "Data_Xml_Dom",
@@ -67,7 +83,9 @@ windows = { version = "0.62", features = [
 ] }
 
 # Reads the old app's login (WebView2 cookie file) when replacing it.
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
+nokhwa = { version = "0.10", features = ["input-native"] }
+xcap = "0.9.11"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

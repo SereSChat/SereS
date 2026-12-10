@@ -49,6 +49,9 @@ pub struct Me {
     /// This device already said it holds that key.
     #[serde(default)]
     pub kem_ready: bool,
+    /// Others may see when this account was last online.
+    #[serde(default)]
+    pub show_last_seen: Option<bool>,
 }
 
 impl Me {
@@ -67,6 +70,9 @@ pub struct UserRef {
     pub id: String,
     pub username: String,
     pub display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "status")]
+    pub status_text: Option<String>,
 }
 
 impl UserRef {
@@ -182,6 +188,17 @@ pub struct ChatSummary {
     pub archived: Option<bool>,
     #[serde(deserialize_with = "lossy")]
     pub presence: Option<Presence>,
+    pub owner_id: Option<String>,
+    pub disappear_seconds: Option<i64>,
+    #[serde(deserialize_with = "lossy_vec")]
+    pub pins: Vec<Pin>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Pin {
+    pub message_id: String,
+    pub seq: i64,
 }
 
 impl ChatSummary {
@@ -249,6 +266,15 @@ pub struct Content {
     pub location: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lossy")]
     pub live: Option<Value>,
+    /// Update of a live location (silent message with `type: "location"`).
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lossy")]
+    pub lat: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lossy")]
+    pub lng: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lossy")]
+    pub acc: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "lossy")]
+    pub stopped: Option<bool>,
 }
 
 impl Content {
@@ -277,6 +303,70 @@ pub struct DeviceInfo {
     pub approved: bool,
     pub current: bool,
     pub main: bool,
+}
+
+/// A call as the server lists it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CallInfo {
+    pub id: String,
+    pub chat_id: String,
+    pub chat_name: String,
+    pub chat_type: String,
+    pub started_by: String,
+    pub started_at: String,
+    pub answered_at: Option<String>,
+    pub participants: Vec<CallParticipant>,
+}
+
+impl CallInfo {
+    /// "ringing", "joined", "declined", "missed" or "left".
+    pub fn state_of(&self, user_id: &str) -> Option<&str> {
+        self.participants
+            .iter()
+            .find(|p| p.id == user_id)
+            .map(|p| p.state.as_str())
+    }
+
+    pub fn joined(&self) -> impl Iterator<Item = &CallParticipant> {
+        self.participants.iter().filter(|p| p.state == "joined")
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CallParticipant {
+    pub id: String,
+    pub username: String,
+    pub display_name: Option<String>,
+    pub state: String,
+}
+
+impl CallParticipant {
+    pub fn name(&self) -> &str {
+        self.display_name
+            .as_deref()
+            .filter(|n| !n.is_empty())
+            .unwrap_or(&self.username)
+    }
+}
+
+/// An offer or answer of another member, passed on by the server.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct CallSignal {
+    pub id: i64,
+    pub call_id: String,
+    pub from: String,
+    pub kind: String,
+    pub data: CallSignalData,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct CallSignalData {
+    pub sdp: String,
+    pub sig: String,
 }
 
 #[cfg(test)]
