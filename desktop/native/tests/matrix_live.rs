@@ -5,7 +5,7 @@
 use std::time::{Duration, Instant};
 
 use seres_native::{
-    matrix::{Matrix, MatrixCmd, MatrixEvent, MatrixMessage, MatrixRoom},
+    matrix::{Matrix, MatrixCmd, MatrixEvent, MatrixMessage, MatrixRoom, VerifyStep, VerifyUpdate},
     matrix_call::{MatrixCalls, Phase},
     storage::Storage,
 };
@@ -15,6 +15,9 @@ struct Side {
     user: String,
     rooms: Vec<MatrixRoom>,
     messages: Vec<MatrixMessage>,
+    thread: Vec<MatrixMessage>,
+    verify: Option<VerifyUpdate>,
+    verified: Option<bool>,
     notices: Vec<String>,
     opened: Option<String>,
     logged_out: bool,
@@ -28,6 +31,9 @@ impl Side {
             user: String::new(),
             rooms: Vec::new(),
             messages: Vec::new(),
+            thread: Vec::new(),
+            verify: None,
+            verified: None,
             notices: Vec::new(),
             opened: None,
             logged_out: false,
@@ -51,6 +57,9 @@ impl Side {
                 }
                 MatrixEvent::Rooms(rooms) => self.rooms = rooms,
                 MatrixEvent::Messages { messages, .. } => self.messages = messages,
+                MatrixEvent::Thread { messages, .. } => self.thread = messages,
+                MatrixEvent::Verify(update) => self.verify = Some(update),
+                MatrixEvent::Verified(verified) => self.verified = Some(verified),
                 MatrixEvent::Notice(text) => self.notices.push(text),
                 MatrixEvent::Opened(room) => self.opened = Some(room),
                 MatrixEvent::LoggedOut(reason) => {
@@ -278,6 +287,7 @@ fn two_accounts_chat_encrypted() {
     alice.matrix.send(MatrixCmd::Send {
         room: room.clone(),
         text: "Hello Bob".into(),
+        thread: None,
     });
     bob.wait("message arrives decrypted", |s| {
         s.messages
@@ -287,6 +297,7 @@ fn two_accounts_chat_encrypted() {
     bob.matrix.send(MatrixCmd::Send {
         room: room.clone(),
         text: "Hello Alice".into(),
+        thread: None,
     });
     alice.wait("answer arrives", |s| {
         s.messages
@@ -298,12 +309,64 @@ fn two_accounts_chat_encrypted() {
         .iter()
         .any(|m| m.text == "Hello Bob" && m.mine));
 
+    // Bob answers in a thread: the answer is kept out of the room's own flow
+    // and shows up in the thread on both sides.
+    let root = bob
+        .messages
+        .iter()
+        .find(|m| m.text == "Hello Bob")
+        .unwrap()
+        .id
+        .clone();
+    bob.matrix.send(MatrixCmd::OpenThread {
+        room: room.clone(),
+        root: root.clone(),
+    });
+    bob.wait("thread opens with its first message", |s| {
+        s.thread.len() == 1 && s.thread[0].id == root && s.thread[0].thread.is_none()
+    });
+    bob.matrix.send(MatrixCmd::Send {
+        room: room.clone(),
+        text: "In the thread".into(),
+        thread: Some(root.clone()),
+    });
+    bob.wait("own answer shows in the thread", |s| {
+        s.thread.len() == 2 && s.thread[1].text == "In the thread"
+    });
+    alice.wait("the first message counts its answer", |s| {
+        s.messages.iter().any(|m| m.id == root && m.replies == 1)
+            && s.messages
+                .iter()
+                .any(|m| m.text == "In the thread" && m.thread.as_deref() == Some(root.as_str()))
+    });
+    alice.matrix.send(MatrixCmd::OpenThread {
+        room: room.clone(),
+        root: root.clone(),
+    });
+    alice.wait("thread readable on the other side", |s| {
+        s.thread.len() == 2 && s.thread[1].text == "In the thread" && !s.thread[1].locked
+    });
+    alice.matrix.send(MatrixCmd::Send {
+        room: room.clone(),
+        text: "Second answer".into(),
+        thread: Some(root.clone()),
+    });
+    bob.wait("second answer arrives in the open thread", |s| {
+        s.thread.len() == 3 && s.thread[2].text == "Second answer" && !s.thread[2].mine
+    });
+    bob.wait("the count follows", |s| {
+        s.messages.iter().any(|m| m.id == root && m.replies == 2)
+    });
+    alice.matrix.send(MatrixCmd::CloseThread);
+    bob.matrix.send(MatrixCmd::CloseThread);
+
     // A file goes there and comes back unchanged.
     let file = alice_dir.path().join("note.txt");
     std::fs::write(&file, b"file over matrix").unwrap();
     alice.matrix.send(MatrixCmd::SendFile {
         room: room.clone(),
         path: file,
+        thread: None,
     });
     bob.wait("file arrives", |s| {
         s.messages
@@ -347,4 +410,109 @@ fn two_accounts_chat_encrypted() {
     bob.wait("signed out", |s| s.logged_out);
     alice.matrix.send(MatrixCmd::Logout);
     alice.wait("signed out", |s| s.logged_out);
+}
+
+/// Two devices of one account compare emojis: both show the same seven, and
+/// after both said yes the check is done on both.
+#[test]
+fn two_devices_compare_emojis() {
+    let Some((server, users)) = setup() else {
+        return;
+    };
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let old_dir = tempfile::tempdir().unwrap();
+    let new_dir = tempfile::tempdir().unwrap();
+    let mut old = Side::new(old_dir.path());
+    let mut new = Side::new(new_dir.path());
+    let (name, secret) = &users[0];
+    for side in [&mut old, &mut new] {
+        side.matrix.send(MatrixCmd::Login {
+            server: server.clone(),
+            user: name.clone(),
+            password: secret.clone(),
+        });
+        side.wait("login", |s| !s.user.is_empty());
+        // The first sync tells whether the device is confirmed.
+        side.wait("first sync", |s| s.verified.is_some());
+    }
+
+    // Saying no ends a check for both.
+    new.matrix.send(MatrixCmd::VerifyStart { user: None });
+    old.wait("first request arrives", |s| {
+        s.verify
+            .as_ref()
+            .is_some_and(|v| v.step == VerifyStep::Incoming)
+    });
+    let refused = old.verify.clone().unwrap();
+    old.matrix.send(MatrixCmd::VerifyCancel {
+        user: refused.user.clone(),
+        flow: refused.flow.clone(),
+    });
+    for side in [&mut old, &mut new] {
+        side.wait("refusal shows on both", |s| {
+            s.verify
+                .as_ref()
+                .is_some_and(|v| matches!(v.step, VerifyStep::Cancelled(_)))
+        });
+        side.verify = None;
+    }
+
+    new.matrix.send(MatrixCmd::VerifyStart { user: None });
+    new.wait("request is out", |s| {
+        s.verify
+            .as_ref()
+            .is_some_and(|v| v.own && v.step == VerifyStep::Waiting)
+    });
+    old.wait("request arrives on the other device", |s| {
+        s.verify
+            .as_ref()
+            .is_some_and(|v| v.own && v.step == VerifyStep::Incoming)
+    });
+    let request = old.verify.clone().unwrap();
+    assert_eq!(request.user, old.user);
+    old.matrix.send(MatrixCmd::VerifyAccept {
+        user: request.user.clone(),
+        flow: request.flow.clone(),
+    });
+
+    let emojis = |side: &Side| match side.verify.as_ref().map(|v| &v.step) {
+        Some(VerifyStep::Emojis(list)) => Some(list.clone()),
+        _ => None,
+    };
+    old.wait("emojis on the old device", |s| emojis(s).is_some());
+    new.wait("emojis on the new device", |s| emojis(s).is_some());
+    let shown = emojis(&old).unwrap();
+    assert_eq!(shown.len(), 7);
+    assert_eq!(
+        Some(shown.clone()),
+        emojis(&new),
+        "both devices show the same emojis"
+    );
+    assert!(shown
+        .iter()
+        .all(|(symbol, name)| !symbol.is_empty() && !name.is_empty()));
+
+    for side in [&mut old, &mut new] {
+        let check = side.verify.clone().unwrap();
+        side.matrix.send(MatrixCmd::VerifyConfirm {
+            user: check.user,
+            flow: check.flow,
+            same: true,
+        });
+    }
+    old.wait("done on the old device", |s| {
+        s.verify
+            .as_ref()
+            .is_some_and(|v| v.step == VerifyStep::Done)
+    });
+    new.wait("done on the new device", |s| {
+        s.verify
+            .as_ref()
+            .is_some_and(|v| v.step == VerifyStep::Done)
+    });
+
+    for side in [&mut old, &mut new] {
+        side.matrix.send(MatrixCmd::Logout);
+        side.wait("signed out", |s| s.logged_out);
+    }
 }

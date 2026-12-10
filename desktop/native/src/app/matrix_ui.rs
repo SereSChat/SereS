@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     i18n::{t, tf},
-    matrix::{Matrix, MatrixCmd, MatrixEvent, MatrixMessage, MatrixRoom},
+    matrix::{Matrix, MatrixCmd, MatrixEvent, MatrixMessage, MatrixRoom, VerifyStep, VerifyUpdate},
     matrix_call::MatrixCalls,
 };
 
@@ -46,6 +46,14 @@ pub(super) struct MatrixUi {
     messages: Vec<MatrixMessage>,
     loading: bool,
     draft: String,
+    /// The message the shown thread began with.
+    thread: Option<String>,
+    thread_messages: Vec<MatrixMessage>,
+    thread_draft: String,
+    /// Whether this device is confirmed as mine (unknown until the first sync).
+    verified: Option<bool>,
+    /// The comparison of emojis that is on the screen.
+    verify: Option<VerifyUpdate>,
     dialog: Option<MatrixDialog>,
     pub(super) calls: Option<MatrixCalls>,
     /// Pictures of the call: number of the picture, texture, when it changed.
@@ -165,6 +173,10 @@ impl SeresApp {
                     m.open = None;
                     m.user.clear();
                     m.dialog = None;
+                    m.thread = None;
+                    m.thread_messages.clear();
+                    m.verified = None;
+                    m.verify = None;
                 }
                 MatrixEvent::Connecting => self.matrix.phase = Phase::Connecting,
                 MatrixEvent::CallReady { .. } | MatrixEvent::Call { .. } => {}
@@ -183,8 +195,40 @@ impl SeresApp {
                     {
                         m.open = None;
                         m.messages.clear();
+                        m.thread = None;
+                        m.thread_messages.clear();
                     }
                     m.rooms = rooms;
+                }
+                MatrixEvent::Thread {
+                    room,
+                    root,
+                    messages,
+                } => {
+                    let m = &mut self.matrix;
+                    if m.open.as_deref() == Some(room.as_str())
+                        && m.thread.as_deref() == Some(root.as_str())
+                    {
+                        m.thread_messages = messages;
+                    }
+                }
+                MatrixEvent::Verified(verified) => self.matrix.verified = Some(verified),
+                MatrixEvent::Verify(update) => {
+                    // One comparison at a time: a second request waits its turn out.
+                    let busy = self.matrix.verify.as_ref().is_some_and(|shown| {
+                        shown.flow != update.flow
+                            && !matches!(shown.step, VerifyStep::Done | VerifyStep::Cancelled(_))
+                    });
+                    if busy {
+                        if update.step == VerifyStep::Incoming {
+                            self.matrix_send(MatrixCmd::VerifyCancel {
+                                user: update.user,
+                                flow: update.flow,
+                            });
+                        }
+                    } else {
+                        self.matrix.verify = Some(update);
+                    }
                 }
                 MatrixEvent::Messages { room, messages } => {
                     if self.matrix.open.as_deref() == Some(room.as_str()) {
@@ -207,9 +251,45 @@ impl SeresApp {
         }
         self.matrix.messages.clear();
         self.matrix.draft.clear();
+        self.matrix.thread = None;
+        self.matrix.thread_messages.clear();
+        self.matrix.thread_draft.clear();
         self.matrix.loading = true;
         self.matrix.open = Some(room.clone());
         self.matrix_send(MatrixCmd::OpenRoom(room));
+    }
+
+    /// Shows a thread: the message it began with and the answers.
+    fn matrix_open_thread(&mut self, room: &str, root: String) {
+        let m = &mut self.matrix;
+        // The first message is known already; the answers follow.
+        m.thread_messages = m
+            .messages
+            .iter()
+            .filter(|message| message.id == root)
+            .cloned()
+            .collect();
+        m.thread_draft.clear();
+        m.thread = Some(root.clone());
+        self.matrix_send(MatrixCmd::OpenThread {
+            room: room.to_string(),
+            root,
+        });
+    }
+
+    fn matrix_close_thread(&mut self) {
+        self.matrix.thread = None;
+        self.matrix.thread_messages.clear();
+        self.matrix_send(MatrixCmd::CloseThread);
+    }
+
+    /// Asks to compare emojis, with my other devices or with a person.
+    fn matrix_verify_start(&mut self, user: Option<String>) {
+        if user.is_none() && self.matrix.verified == Some(true) {
+            self.toast(t("native.matrixVerified"));
+            return;
+        }
+        self.matrix_send(MatrixCmd::VerifyStart { user });
     }
 
     // ------------------------------------------------------------ side list
@@ -303,6 +383,11 @@ impl SeresApp {
                     {
                         self.matrix.dialog = Some(MatrixDialog::Recover(String::new()));
                     }
+                    if theme::menu_item(ui, icon::SHIELD, &t("native.matrixVerifyDevice"), None)
+                        .clicked()
+                    {
+                        self.matrix_verify_start(None);
+                    }
                     if theme::menu_item(ui, icon::LOGOUT, &t("native.matrixLogout"), Some(p.danger))
                         .clicked()
                     {
@@ -332,6 +417,21 @@ impl SeresApp {
                     .truncate(),
             );
         });
+        if self.matrix.verified == Some(false) {
+            ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                let text = RichText::new(t("native.matrixUnverified"))
+                    .size(12.5)
+                    .color(p.danger);
+                if ui
+                    .add(egui::Button::new(text).frame(false))
+                    .on_hover_text(t("native.matrixVerifyDevice"))
+                    .clicked()
+                {
+                    self.matrix_verify_start(None);
+                }
+            });
+        }
         ui.add_space(8.0);
         if self.matrix.rooms.is_empty() {
             theme::hint(ui, &t("native.matrixNoRooms"));
@@ -452,6 +552,8 @@ impl SeresApp {
             return;
         };
         let mut call = None;
+        let in_thread = self.matrix.thread.is_some();
+        let mut back = false;
         egui::Panel::top("matrix-header")
             .show_separator_line(false)
             .frame(
@@ -461,6 +563,20 @@ impl SeresApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    if in_thread {
+                        back = theme::icon_button(ui, icon::ARROW_BACK, 22.0, &t("native.back"))
+                            .clicked();
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(t("native.matrixThread"))
+                                    .size(17.0)
+                                    .strong()
+                                    .color(p.text),
+                            );
+                            ui.label(RichText::new(&room.name).size(12.5).color(p.muted));
+                        });
+                        return;
+                    }
                     self.avatar(ui, "", &room.name, 40.0, !room.direct);
                     ui.vertical(|ui| {
                         ui.label(RichText::new(&room.name).size(17.0).strong().color(p.text));
@@ -505,6 +621,18 @@ impl SeresApp {
                             {
                                 self.matrix.dialog = Some(MatrixDialog::Invite(String::new()));
                             }
+                            if let Some(peer) = &room.peer {
+                                if theme::menu_item(
+                                    ui,
+                                    icon::SHIELD,
+                                    &t("native.matrixVerifyPerson"),
+                                    None,
+                                )
+                                .clicked()
+                                {
+                                    self.matrix_verify_start(Some(peer.clone()));
+                                }
+                            }
                             if theme::menu_item(ui, icon::COPY, &t("native.matrixCopyId"), None)
                                 .clicked()
                             {
@@ -530,6 +658,9 @@ impl SeresApp {
                     });
                 });
             });
+        if back {
+            self.matrix_close_thread();
+        }
         if let Some(video) = call {
             let commands = match self.matrix.calls.as_mut() {
                 Some(calls) => calls.start(&room.id, video),
@@ -572,21 +703,34 @@ impl SeresApp {
                                 self.matrix_send(MatrixCmd::SendFile {
                                     room: room.to_string(),
                                     path,
+                                    thread: self.matrix.thread.clone(),
                                 });
                             }
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let ready = !self.matrix.draft.trim().is_empty();
+                        let in_thread = self.matrix.thread.is_some();
+                        // A thread keeps its own unsent text.
+                        let draft = if in_thread {
+                            &mut self.matrix.thread_draft
+                        } else {
+                            &mut self.matrix.draft
+                        };
+                        let hint = if in_thread {
+                            "native.matrixThreadMessage"
+                        } else {
+                            "native.matrixMessage"
+                        };
+                        let ready = !draft.trim().is_empty();
                         if theme::icon_button(ui, icon::SEND, 22.0, &t("chat.send")).clicked()
                             && ready
                         {
                             send = true;
                         }
                         let edit = ui.add(
-                            egui::TextEdit::multiline(&mut self.matrix.draft)
+                            egui::TextEdit::multiline(draft)
                                 .id(egui::Id::unique("matrix-draft"))
-                                .hint_text(t("native.matrixMessage"))
+                                .hint_text(t(hint))
                                 .desired_rows(1)
                                 .desired_width(f32::INFINITY)
                                 .frame(egui::Frame::NONE)
@@ -605,17 +749,35 @@ impl SeresApp {
                 });
             });
         if send {
-            let text = std::mem::take(&mut self.matrix.draft).trim().to_string();
+            let thread = self.matrix.thread.clone();
+            let draft = if thread.is_some() {
+                &mut self.matrix.thread_draft
+            } else {
+                &mut self.matrix.draft
+            };
+            let text = std::mem::take(draft).trim().to_string();
             self.matrix_send(MatrixCmd::Send {
                 room: room.to_string(),
                 text,
+                thread,
             });
         }
     }
 
     fn matrix_messages(&mut self, ui: &mut egui::Ui, room: &str) {
         let p = pal();
-        if self.matrix.messages.is_empty() {
+        let in_thread = self.matrix.thread.is_some();
+        // Answers of threads are shown in their thread, not between the rest.
+        let shown: Vec<&MatrixMessage> = if in_thread {
+            self.matrix.thread_messages.iter().collect()
+        } else {
+            self.matrix
+                .messages
+                .iter()
+                .filter(|message| message.thread.is_none())
+                .collect()
+        };
+        if shown.is_empty() {
             ui.vertical_centered(|ui| {
                 ui.add_space(40.0);
                 if self.matrix.loading {
@@ -627,14 +789,16 @@ impl SeresApp {
             return;
         }
         let mut save = None;
+        let mut thread = None;
         ScrollArea::vertical()
+            .id_salt(("matrix-messages", in_thread))
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(ui, |ui| {
                 let width = (ui.available_width() * 0.72).min(560.0);
                 let mut last_day = String::new();
                 let mut last_sender = String::new();
-                for message in &self.matrix.messages {
+                for message in shown {
                     let date = day(message.time);
                     if date != last_day {
                         ui.vertical_centered(|ui| {
@@ -650,13 +814,32 @@ impl SeresApp {
                     } else {
                         (p.bubble, p.bubble_text)
                     };
-                    let layout = if message.mine {
-                        Layout::right_to_left(Align::Min)
-                    } else {
-                        Layout::left_to_right(Align::Min)
-                    };
-                    ui.with_layout(layout, |ui| {
-                        egui::Frame::new()
+                    // Own messages sit on the right. Their width is known from
+                    // the frame before, so the space in front can be set.
+                    let measure = ui.make_persistent_id(("matrix-bubble", &message.id, in_thread));
+                    let known: Option<f32> = ui.data(|data| data.get_temp(measure));
+                    ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
+                        if message.mine {
+                            let button = if in_thread { 8.0 } else { 44.0 };
+                            let taken = known.unwrap_or(0.0) + button;
+                            ui.add_space((ui.available_width() - taken).max(0.0));
+                            if known.is_none() {
+                                ui.set_invisible();
+                                ui.ctx().request_repaint();
+                            }
+                            if !in_thread
+                                && theme::icon_button(
+                                    ui,
+                                    icon::REPLY,
+                                    17.0,
+                                    &t("native.matrixThreadReply"),
+                                )
+                                .clicked()
+                            {
+                                thread = Some(message.id.clone());
+                            }
+                        }
+                        let bubble = egui::Frame::new()
                             .fill(fill)
                             .corner_radius(CornerRadius::same(14))
                             .inner_margin(Margin::symmetric(12, 8))
@@ -707,19 +890,51 @@ impl SeresApp {
                                     if !message.text.is_empty() {
                                         ui.label(RichText::new(&message.text).color(color));
                                     }
+                                    if !in_thread && message.replies > 0 {
+                                        let count = message.replies.to_string();
+                                        let label = if message.replies == 1 {
+                                            t("native.matrixThreadOne")
+                                        } else {
+                                            tf("native.matrixThreadMany", &[("count", &count)])
+                                        };
+                                        let text = RichText::new(label)
+                                            .size(12.5)
+                                            .underline()
+                                            .color(color);
+                                        if ui.add(egui::Button::new(text).frame(false)).clicked() {
+                                            thread = Some(message.id.clone());
+                                        }
+                                    }
                                     ui.label(
                                         RichText::new(clock(message.time))
                                             .size(11.0)
                                             .color(color.gamma_multiply(0.7)),
                                     );
                                 });
-                            });
+                            })
+                            .response;
+                        ui.data_mut(|data| data.insert_temp(measure, bubble.rect.width()));
+                        if !in_thread
+                            && !message.mine
+                            && theme::icon_button(
+                                ui,
+                                icon::REPLY,
+                                17.0,
+                                &t("native.matrixThreadReply"),
+                            )
+                            .clicked()
+                        {
+                            thread = Some(message.id.clone());
+                        }
                     });
                     ui.add_space(3.0);
                     last_sender = message.sender.clone();
                 }
                 ui.add_space(6.0);
             });
+        if let Some(root) = thread {
+            self.matrix_open_thread(room, root);
+        }
         if let Some((event, name)) = save {
             if let Some(path) = rfd::FileDialog::new().set_file_name(&name).save_file() {
                 self.matrix_send(MatrixCmd::SaveFile {
@@ -733,7 +948,116 @@ impl SeresApp {
 
     // -------------------------------------------------------------- dialogs
 
+    /// The comparison of emojis, from the request to the result.
+    fn matrix_verify_dialog(&mut self, ctx: &egui::Context) {
+        let Some(shown) = self.matrix.verify.clone() else {
+            return;
+        };
+        let p = pal();
+        let who = if shown.own {
+            t("native.matrixVerifyOwn")
+        } else {
+            tf("native.matrixVerifyWith", &[("name", &shown.user)])
+        };
+        // (close the dialog, command to send)
+        let mut close = false;
+        let mut command = None;
+        let name = |user: &str, flow: &str| (user.to_string(), flow.to_string());
+        let (user, flow) = name(&shown.user, &shown.flow);
+        modal(ctx, "matrix-verify", 480.0, |ui| {
+            title(ui, icon::SHIELD, &t("native.matrixVerifyTitle"));
+            theme::hint(ui, &who);
+            ui.add_space(6.0);
+            match &shown.step {
+                VerifyStep::Incoming => {
+                    ui.label(RichText::new(t("native.matrixVerifyIncoming")).color(p.text));
+                    let (no, yes) = buttons(
+                        ui,
+                        &t("native.matrixDecline"),
+                        Some(&t("native.matrixAccept")),
+                        true,
+                    );
+                    if yes {
+                        command = Some(MatrixCmd::VerifyAccept { user, flow });
+                    } else if no {
+                        command = Some(MatrixCmd::VerifyCancel { user, flow });
+                        close = true;
+                    }
+                }
+                VerifyStep::Waiting | VerifyStep::Confirmed => {
+                    let text = if shown.step == VerifyStep::Confirmed {
+                        "native.matrixVerifyConfirmed"
+                    } else if shown.own {
+                        "native.matrixVerifyWaitingOwn"
+                    } else {
+                        "native.matrixVerifyWaiting"
+                    };
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new(t(text)).color(p.text));
+                    });
+                    if buttons(ui, &t("common.cancel"), None, true).0 {
+                        command = Some(MatrixCmd::VerifyCancel { user, flow });
+                        close = true;
+                    }
+                }
+                VerifyStep::Emojis(list) => {
+                    ui.label(RichText::new(t("native.matrixVerifyCompare")).color(p.text));
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 10.0);
+                        for (symbol, text) in list {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(98.0, 78.0),
+                                Layout::top_down(Align::Center),
+                                |ui| {
+                                    ui.set_width(98.0);
+                                    ui.label(RichText::new(symbol).size(34.0).color(p.text));
+                                    ui.label(RichText::new(text).size(12.5).color(p.muted));
+                                },
+                            );
+                        }
+                    });
+                    let (no, yes) = buttons(
+                        ui,
+                        &t("native.matrixVerifyDifferent"),
+                        Some(&t("native.matrixVerifySame")),
+                        true,
+                    );
+                    if yes || no {
+                        command = Some(MatrixCmd::VerifyConfirm {
+                            user,
+                            flow,
+                            same: yes,
+                        });
+                    }
+                }
+                VerifyStep::Done => {
+                    ui.horizontal(|ui| {
+                        ui.label(theme::icon_text(icon::CHECK_CIRCLE, 26.0).color(p.accent));
+                        ui.label(RichText::new(t("native.matrixVerifyDone")).color(p.text));
+                    });
+                    close = buttons(ui, &t("common.close"), None, true).0;
+                }
+                VerifyStep::Cancelled(reason) => {
+                    theme::warning(
+                        ui,
+                        &tf("native.matrixVerifyCancelled", &[("reason", reason)]),
+                    );
+                    close = buttons(ui, &t("common.close"), None, true).0;
+                }
+            }
+        });
+        if let Some(command) = command {
+            self.matrix_send(command);
+        }
+        if close {
+            self.matrix.verify = None;
+        }
+    }
+
     pub(super) fn matrix_dialogs(&mut self, ctx: &egui::Context) {
+        self.matrix_verify_dialog(ctx);
         let Some(mut dialog) = self.matrix.dialog.take() else {
             return;
         };

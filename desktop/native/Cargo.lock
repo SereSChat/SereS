@@ -7756,7 +7756,7 @@ dependencies = [
 
 [[package]]
 name = "seres-native"
-version = "2.1.0"
+version = "2.2.0"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -7769,6 +7769,7 @@ dependencies = [
  "egui",
  "egui_extras",
  "epaint",
+ "futures-util",
  "hkdf 0.12.4",
  "image",
  "matrix-sdk",

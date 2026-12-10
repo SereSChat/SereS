@@ -1,6 +1,6 @@
 [package]
 name = "seres-native"
-version = "2.1.0"
+version = "2.2.0"
 description = "SereS for Windows, a native app (no web view)"
 authors = ["SereS"]
 license = "MIT"
@@ -57,6 +57,7 @@ openh264 = "0.9.10"
 rtc = "0.21.3"
 async-trait = "0.1.92"
 bytes = "1.12.2"
+futures-util = { version = "0.3", default-features = false }
 matrix-sdk = { version = "0.20", default-features = false, features = ["e2e-encryption", "sqlite", "bundled-sqlite", "automatic-room-key-forwarding", "sso-login"] }
 mime = "0.3.18"
 sonora = "0.3"
