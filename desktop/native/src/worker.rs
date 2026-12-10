@@ -345,6 +345,8 @@ pub enum Event {
         reason: Option<String>,
     },
     Offline(String),
+    /// While signed in: the server stopped (false) or started (true) answering.
+    Connection(bool),
     Ready {
         me: Me,
     },
@@ -441,6 +443,8 @@ pub struct Worker {
     /// Last seen message seq per chat, for notifications.
     seen: HashMap<String, i64>,
     first_chats: bool,
+    /// Whether the last chat list request reached the server.
+    online: bool,
     is_main: bool,
     last_chats: Instant,
     last_sync: Instant,
@@ -492,6 +496,7 @@ impl Worker {
                     waiting_approval: false,
                     seen: HashMap::new(),
                     first_chats: true,
+                    online: true,
                     is_main: false,
                     last_chats: past,
                     last_sync: past,
@@ -1366,6 +1371,7 @@ impl Worker {
         self.current = None;
         self.seen.clear();
         self.first_chats = true;
+        self.online = true;
         self.link = None;
         self.waiting_approval = false;
     }
@@ -1425,10 +1431,18 @@ impl Worker {
         let chats = match self.client.chats() {
             Ok(c) => c,
             Err(e) => {
+                if e.is_offline() && self.online {
+                    self.online = false;
+                    self.emit(Event::Connection(false));
+                }
                 self.session_lost(e.status);
                 return;
             }
         };
+        if !self.online {
+            self.online = true;
+            self.emit(Event::Connection(true));
+        }
         let my_id = self.client.me().map(|m| m.id.clone()).unwrap_or_default();
         let mut rows = Vec::with_capacity(chats.len());
         let mut unread_total = 0;
