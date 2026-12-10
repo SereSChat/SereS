@@ -12,6 +12,13 @@
 //! - Only ever raises the number from the file, never lowers it (a stale
 //!   catalogue answer can't lock newer installs).
 //! - `SERES_MSSTORE_CHECK=0` turns the check off.
+//! - `SERES_MSSTORE_VERSION=2.0.0` (in `.env`) sets the Store version by hand
+//!   instead; it wins over the file and the automatic check.
+//!
+//! The native app 2.0.0 (Store build) locked itself on any other Store
+//! version, also an older one. For it (user agent
+//! `SereS-Desktop/<version> (…; native)`) `msstore.version` is never lower
+//! than its own version, so only a really newer Store version locks it.
 
 use std::{
     path::PathBuf,
@@ -21,7 +28,7 @@ use std::{
 
 use axum::{
     Router,
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -49,18 +56,41 @@ fn check_enabled() -> bool {
         .unwrap_or(true)
 }
 
-async fn version_file() -> Response {
+/// `SERES_MSSTORE_VERSION` from the environment, if it is a version number.
+fn manual_store_version() -> Option<String> {
+    let value = std::env::var("SERES_MSSTORE_VERSION").ok()?;
+    let value = value.trim();
+    let ok = !value.is_empty()
+        && value.len() <= 20
+        && value
+            .split('.')
+            .all(|p| !p.is_empty() && p.parse::<u64>().is_ok());
+    ok.then(|| value.to_string())
+}
+
+async fn version_file(headers: HeaderMap) -> Response {
     let path = public_dir().join("desktop").join("version.json");
     let Ok(text) = tokio::fs::read_to_string(&path).await else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let body = match serde_json::from_str::<Value>(&text) {
         Ok(mut data) => {
-            if check_enabled()
+            if let Some(manual) = manual_store_version() {
+                if let Some(store) = data.get_mut("msstore").and_then(Value::as_object_mut) {
+                    store.insert("version".into(), Value::String(manual));
+                }
+            } else if check_enabled()
                 && let Some((product, identity)) = store_product(&data)
                 && let Some(live) = live_store_version(&product, &identity)
             {
                 apply_store_version(&mut data, &live);
+            }
+            if let Some(own) = headers
+                .get(header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .and_then(native_app_version)
+            {
+                apply_store_version(&mut data, &own);
             }
             serde_json::to_string_pretty(&data).unwrap_or(text)
         }
@@ -115,6 +145,22 @@ fn apply_store_version(data: &mut Value, live: &str) {
     if current.is_empty() || newer(live, &current) {
         store.insert("version".into(), Value::String(live.to_string()));
     }
+}
+
+/// The version of the native app from its user agent
+/// (`SereS-Desktop/2.0.0 (Windows NT 10.0; native)` → `2.0.0`).
+fn native_app_version(user_agent: &str) -> Option<String> {
+    let rest = user_agent.strip_prefix("SereS-Desktop/")?;
+    if !rest.ends_with("; native)") {
+        return None;
+    }
+    let version = rest.split_whitespace().next()?;
+    let ok = !version.is_empty()
+        && version.len() <= 20
+        && version
+            .split('.')
+            .all(|p| !p.is_empty() && p.parse::<u64>().is_ok());
+    ok.then(|| version.to_string())
 }
 
 fn parts(version: &str) -> Vec<u64> {
@@ -318,6 +364,26 @@ mod tests {
             "url": "ms-windows-store://pdp/?productid=9P0ZWNGKB4MD"}});
         assert_eq!(store_product(&bad), None);
         assert_eq!(store_product(&json!({"msstore": {"url": "x"}})), None);
+    }
+
+    #[test]
+    fn native_app_is_never_sent_to_an_older_store_version() {
+        assert_eq!(
+            native_app_version("SereS-Desktop/2.0.0 (Windows NT 10.0; native)").as_deref(),
+            Some("2.0.0")
+        );
+        assert_eq!(native_app_version("SereS-Desktop/1.6.1"), None);
+        assert_eq!(
+            native_app_version("Mozilla/5.0 (Windows NT 10.0; native)"),
+            None
+        );
+        assert_eq!(
+            native_app_version("SereS-Desktop/x.y (Windows NT 10.0; native)"),
+            None
+        );
+        let mut data = json!({"msstore": {"version": "1.6.1"}});
+        apply_store_version(&mut data, "2.0.0");
+        assert_eq!(data["msstore"]["version"], "2.0.0");
     }
 
     #[test]

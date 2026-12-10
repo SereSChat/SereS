@@ -13,7 +13,12 @@ fn main() -> eframe::Result {
     log::init(storage.log_path());
     log::info(&format!("SereS {} starting", env!("CARGO_PKG_VERSION")));
     platform::register_app();
-    let settings = storage.load_settings();
+    let mut settings = storage.load_settings();
+    // Fixed server: older versions could pick another one.
+    if settings.server != seres_native::storage::DEFAULT_SERVER {
+        settings.server = seres_native::storage::DEFAULT_SERVER.into();
+        storage.save_settings(&settings);
+    }
     i18n::set_lang(i18n::Lang::parse(&settings.lang).unwrap_or_else(i18n::system_lang));
 
     let icon = image::load_from_memory(include_bytes!("../assets/icon-256.png"))

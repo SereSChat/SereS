@@ -8,7 +8,7 @@
 //!               "windows": { "url": "https://github.com/…/SereS-Setup-2.0.0.exe", "sha256": "…" } } }
 //! ```
 //!
-//! If `native.version` is set and differs from this app's version, the app is
+//! If `native.version` is set and newer than this app's version, the app is
 //! locked until the new installer is downloaded, its SHA-256 checked and it
 //! is started. Without the `native` part (or the file) nothing is locked, so
 //! the old app's version numbers never affect this one.
@@ -72,10 +72,33 @@ fn required_for(file: &str, current: &str, store: bool) -> Option<Release> {
         parsed.native?
     };
     let wanted = release.version.trim();
-    if wanted.is_empty() || wanted == current {
+    // Only a newer version locks the app, never an older one (for example
+    // the Store build while the Store still has the old app).
+    if wanted.is_empty() || !newer(wanted, current) {
         return None;
     }
     Some(release)
+}
+
+/// `a` is a higher version than `b` ("2.0.1" > "2.0.0"; missing parts are 0).
+pub fn newer(a: &str, b: &str) -> bool {
+    let parts = |v: &str| -> Vec<u64> {
+        v.trim()
+            .split('.')
+            .map(|p| p.trim().parse().unwrap_or(0))
+            .collect()
+    };
+    let (a, b) = (parts(a), parts(b));
+    for i in 0..a.len().max(b.len()) {
+        let (x, y) = (
+            a.get(i).copied().unwrap_or(0),
+            b.get(i).copied().unwrap_or(0),
+        );
+        if x != y {
+            return x > y;
+        }
+    }
+    false
 }
 
 /// `Ok(None)`: nothing to do (same version, or no version for this app).
@@ -181,6 +204,15 @@ mod tests {
             r#"{"native":{"version":"2.0.1","windows":{"url":"https://x/b.exe","sha256":"ab"}}}"#;
         assert_eq!(required(newer, "2.0.0").unwrap().version, "2.0.1");
         assert!(required("not json", "2.0.0").is_none());
+    }
+
+    #[test]
+    fn an_older_version_never_locks() {
+        let older = r#"{"native":{"version":"1.6.1"},"msstore":{"version":"1.6.1"}}"#;
+        assert!(required_for(older, "2.0.0", false).is_none());
+        assert!(required_for(older, "2.0.0", true).is_none());
+        assert!(newer("2.0.10", "2.0.9"));
+        assert!(!newer("2.0.0", "2.0.0.0"));
     }
 
     #[test]
