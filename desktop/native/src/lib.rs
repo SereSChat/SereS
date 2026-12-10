@@ -2,6 +2,8 @@
 
 pub mod api;
 pub mod audio;
+pub mod calls;
+pub mod capture;
 pub mod app;
 pub mod client;
 pub mod crypto;

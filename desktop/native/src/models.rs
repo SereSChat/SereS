@@ -305,6 +305,67 @@ pub struct DeviceInfo {
     pub main: bool,
 }
 
+/// A call as the server lists it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CallInfo {
+    pub id: String,
+    pub chat_id: String,
+    pub chat_name: String,
+    pub chat_type: String,
+    pub started_by: String,
+    pub started_at: String,
+    pub answered_at: Option<String>,
+    pub participants: Vec<CallParticipant>,
+}
+
+impl CallInfo {
+    /// "ringing", "joined", "declined", "missed" or "left".
+    pub fn state_of(&self, user_id: &str) -> Option<&str> {
+        self.participants
+            .iter()
+            .find(|p| p.id == user_id)
+            .map(|p| p.state.as_str())
+    }
+
+    pub fn joined(&self) -> impl Iterator<Item = &CallParticipant> {
+        self.participants.iter().filter(|p| p.state == "joined")
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CallParticipant {
+    pub id: String,
+    pub username: String,
+    pub display_name: Option<String>,
+    pub state: String,
+}
+
+impl CallParticipant {
+    pub fn name(&self) -> &str {
+        self.display_name.as_deref().filter(|n| !n.is_empty()).unwrap_or(&self.username)
+    }
+}
+
+/// An offer or answer of another member, passed on by the server.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct CallSignal {
+    pub id: i64,
+    pub call_id: String,
+    pub from: String,
+    pub kind: String,
+    pub data: CallSignalData,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct CallSignalData {
+    pub sdp: String,
+    pub sig: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

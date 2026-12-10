@@ -51,6 +51,12 @@ directories = "6"
 cpal = "0.16"
 symphonia = { version = "0.5", default-features = false, features = ["mkv", "ogg", "isomp4", "aac", "mp3", "wav", "pcm", "vorbis", "flac"] }
 unsafe-libopus = "0.2"
+webrtc = "0.21.3"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+openh264 = "0.9.10"
+rtc = "0.21.3"
+async-trait = "0.1.92"
+bytes = "1.12.2"
 
 [target.'cfg(windows)'.dependencies]
 tray-icon = { version = "0.21", default-features = false }
@@ -72,6 +78,8 @@ windows = { version = "0.62", features = [
 
 # Reads the old app's login (WebView2 cookie file) when replacing it.
 rusqlite = { version = "0.43", features = ["bundled"] }
+nokhwa = { version = "0.10", features = ["input-native"] }
+xcap = "0.9.11"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

@@ -216,6 +216,7 @@ impl SeresApp {
             Dialog::ScheduledList => self.scheduled_dialog(ctx),
             Dialog::Location { busy, error } => self.location_dialog(ctx, busy, error),
             Dialog::Pins => self.pins_dialog(ctx),
+            Dialog::CallAdd { selected } => self.call_add_dialog(ctx, selected),
             Dialog::MessageInfo(row) => self.message_info_dialog(ctx, row),
             Dialog::Report { user, message, reason, details, include, block, error } => {
                 self.report_dialog(ctx, user, message.as_ref(), reason, details, include, block, error)
@@ -641,6 +642,34 @@ impl SeresApp {
             return true;
         }
         !(response.inner || response.should_close() || close_for_dm)
+    }
+
+    /// Friends to add to the running call (not those who are in it already).
+    fn call_add_dialog(&mut self, ctx: &egui::Context, selected: &mut Vec<String>) -> bool {
+        let Some(view) = &self.call else {
+            return false;
+        };
+        let inside: Vec<String> = view.call.joined().map(|p| p.username.clone()).collect();
+        let friends: Vec<UserRef> = self.social.friends.iter().filter(|f| !inside.contains(&f.username)).cloned().collect();
+        let response = modal(ctx, "call-add", 440.0, |ui| {
+            title(ui, icon::GROUP_ADD, &t("call.addTitle"));
+            theme::hint(ui, &t("call.addText"));
+            ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                for friend in &friends {
+                    let on = selected.contains(&friend.username);
+                    if pick_row(self, ui, &friend.username, friend.name(), "", false, on) {
+                        toggle_in(selected, &friend.username);
+                    }
+                }
+            });
+            buttons(ui, &t("common.cancel"), Some(&t("call.addConfirm")), !selected.is_empty())
+        });
+        let (cancel, confirm) = response.inner;
+        if confirm && !selected.is_empty() {
+            self.send(Cmd::CallAdd(selected.clone()));
+            return false;
+        }
+        !(cancel || response.should_close())
     }
 
     fn forward_dialog(&mut self, ctx: &egui::Context, content: &Content, preview: &str, selected: &mut Vec<String>) -> bool {

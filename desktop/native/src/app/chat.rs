@@ -151,9 +151,11 @@ impl SeresApp {
                             self.view.search = if searching { None } else { Some(String::new()) };
                             self.view.search_index = 0;
                         }
-                        if theme::icon_button(ui, icon::CALL, 22.0, &t("call.start")).clicked() {
-                            self.toast(t("native.callsInBrowser"));
-                            platform::open_url(&self.settings.server);
+                        // Green while a call runs in this chat that can be joined.
+                        let running = self.calls_joinable.iter().any(|c| c.chat_id == chat_id)
+                            || self.call.as_ref().is_some_and(|c| c.call.chat_id == chat_id);
+                        if theme::icon_button_ex(ui, icon::CALL, 22.0, &t("call.start"), running, None).clicked() {
+                            self.send(Cmd::CallStart(chat_id.to_string()));
                         }
                     });
                 });

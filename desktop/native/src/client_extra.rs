@@ -467,6 +467,100 @@ impl Client {
     }
 }
 
+// -------------------------------------------------------------------- calls
+
+impl Client {
+    /// The calls I am part of, and the offers/answers sent to me since `after`.
+    pub fn calls_poll(&mut self, after: i64) -> ApiResult<(Vec<crate::models::CallInfo>, Vec<crate::models::CallSignal>)> {
+        let data = self.api.get(&format!("/api/calls?after={after}"))?;
+        Ok((
+            serde_json::from_value(data["calls"].clone()).unwrap_or_default(),
+            serde_json::from_value(data["signals"].clone()).unwrap_or_default(),
+        ))
+    }
+
+    fn call_from(data: &Value) -> ApiResult<crate::models::CallInfo> {
+        serde_json::from_value(data["call"].clone()).map_err(|e| crate::api::ApiError {
+            status: 0,
+            message: e.to_string(),
+            data: Value::Null,
+        })
+    }
+
+    /// Calls everyone in the chat, or joins the call running there.
+    pub fn call_start(&mut self, chat_id: &str) -> ApiResult<crate::models::CallInfo> {
+        let data = self.api.post(&format!("/api/chats/{}/call", enc(chat_id)), &json!({}))?;
+        Self::call_from(&data)
+    }
+
+    pub fn call_answer(&mut self, call_id: &str) -> ApiResult<crate::models::CallInfo> {
+        let data = self.api.post(&format!("/api/calls/{}/answer", enc(call_id)), &json!({}))?;
+        Self::call_from(&data)
+    }
+
+    pub fn call_decline(&mut self, call_id: &str) {
+        let _ = self.api.post(&format!("/api/calls/{}/decline", enc(call_id)), &json!({}));
+    }
+
+    pub fn call_leave(&mut self, call_id: &str) {
+        let _ = self.api.post(&format!("/api/calls/{}/leave", enc(call_id)), &json!({}));
+    }
+
+    /// More people: the server makes a group with everyone and calls it.
+    pub fn call_add(&mut self, call_id: &str, usernames: &[String]) -> ApiResult<(String, crate::models::CallInfo)> {
+        let data = self.api.post(
+            &format!("/api/calls/{}/add", enc(call_id)),
+            &json!({ "usernames": usernames }),
+        )?;
+        Ok((data["chat_id"].as_str().unwrap_or_default().to_string(), Self::call_from(&data)?))
+    }
+
+    /// STUN/TURN servers with a login that is valid for an hour.
+    pub fn call_ice(&mut self) -> ApiResult<Vec<crate::calls::IceServer>> {
+        let data = self.api.get("/api/calls/ice")?;
+        let servers = data["ice_servers"].as_array().cloned().unwrap_or_default();
+        Ok(servers
+            .iter()
+            .map(|server| crate::calls::IceServer {
+                urls: match &server["urls"] {
+                    Value::String(url) => vec![url.clone()],
+                    Value::Array(urls) => urls.iter().filter_map(|u| u.as_str().map(str::to_string)).collect(),
+                    _ => Vec::new(),
+                },
+                username: server["username"].as_str().unwrap_or_default().to_string(),
+                credential: server["credential"].as_str().unwrap_or_default().to_string(),
+            })
+            .filter(|server| !server.urls.is_empty())
+            .collect())
+    }
+
+    /// Signs my offer or answer and hands it to the server for this member.
+    pub fn call_signal(&mut self, call_id: &str, to: &str, kind: &str, sdp: &str) -> Result<(), String> {
+        let identity = self.identity.as_ref().ok_or_else(|| t("login.unlockFailed"))?;
+        let sig = crypto::sign_call(identity, call_id, to, kind, sdp);
+        self.api
+            .post(
+                &format!("/api/calls/{}/signal", enc(call_id)),
+                &json!({ "to": to, "kind": kind, "data": { "sdp": sdp, "sig": sig } }),
+            )
+            .map(|_| ())
+            .map_err(|e| e.message)
+    }
+
+    /// The signing key of a member of the call's chat, only when it is the
+    /// one remembered for them (a changed key gets no call).
+    pub fn call_sign_key(&mut self, chat_id: &str, user_id: &str) -> Option<String> {
+        let details = self.chat_details(chat_id).ok()?;
+        if details.changed.iter().any(|m| m.id == user_id) {
+            return None;
+        }
+        let member = details.chat.members.iter().find(|m| m.id == user_id)?;
+        let (ecdh, sign) = (member.pub_ecdh.as_ref()?, member.pub_sign.as_ref()?);
+        let pinned = self.trust.pins.get(user_id)?;
+        (*pinned == crypto::fingerprint(ecdh, sign)).then(|| sign.clone())
+    }
+}
+
 #[cfg(test)]
 mod link_tests {
     use super::*;

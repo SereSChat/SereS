@@ -203,6 +203,13 @@ pub enum Cmd {
     LoadVoice { chat_id: String, file: crate::models::FileRef },
     /// Send a recorded voice message (WAV file, length in seconds).
     SendVoice { chat_id: String, wav: Vec<u8>, seconds: f64 },
+    CallStart(String),
+    CallAnswer(String),
+    CallDecline(String),
+    CallHangUp,
+    CallMute(bool),
+    CallVideo(Option<crate::calls::VideoKind>),
+    CallAdd(Vec<String>),
     /// Load a map tile from OpenStreetMap (zoom, x, y).
     LoadTile(u8, u32, u32),
 }
@@ -287,6 +294,12 @@ pub struct OpenedChat {
 }
 
 pub enum Event {
+    /// Calls: ringing for me, running in my chats, and the one I am in.
+    Calls {
+        incoming: Vec<crate::models::CallInfo>,
+        joinable: Vec<crate::models::CallInfo>,
+        active: Option<Box<calls::CallView>>,
+    },
     /// A sound ready to play (or why it can't be played).
     Voice {
         file_id: String,
@@ -409,12 +422,17 @@ pub struct Worker {
     last_update_check: Option<Instant>,
     pending_devices: usize,
     search: Option<SearchJob>,
+    calls: calls::CallState,
+    repaint_handle: std::sync::Arc<dyn Fn() + Send + Sync>,
     /// Live locations this app is sending: (chat, message, until, last update).
     live: Vec<(String, String, chrono::DateTime<chrono::Utc>, Instant)>,
     http: Option<reqwest::blocking::Client>,
     /// Decrypted text per chat for the search, kept for two minutes.
     index: HashMap<String, (Instant, Vec<IndexedMessage>)>,
 }
+
+#[path = "worker_calls.rs"]
+pub mod calls;
 
 const NEVER: Duration = Duration::from_secs(3600 * 24);
 
@@ -424,7 +442,7 @@ impl Worker {
         settings: Settings,
         events: Sender<Event>,
         cmds: Receiver<Cmd>,
-        repaint: Box<dyn Fn() + Send>,
+        repaint: Box<dyn Fn() + Send + Sync>,
     ) {
         std::thread::Builder::new()
             .name("seres-worker".into())
@@ -433,10 +451,13 @@ impl Worker {
                 let past = Instant::now()
                     .checked_sub(NEVER)
                     .unwrap_or_else(Instant::now);
+                let repaint: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::from(repaint);
                 let mut worker = Worker {
                     client: Client::new(api, storage),
                     events,
-                    repaint,
+                    repaint_handle: repaint.clone(),
+                    calls: calls::CallState::default(),
+                    repaint: Box::new(move || repaint()),
                     settings,
                     ready: false,
                     focused: true,
@@ -477,6 +498,7 @@ impl Worker {
             }
             self.search_step();
             self.live_step();
+            self.calls_step();
             self.tick();
         }
     }
@@ -1199,6 +1221,13 @@ impl Worker {
                     Err(e) => self.emit(Event::SendFailed(e)),
                 }
             }
+            Cmd::CallStart(chat_id) => self.call_start(&chat_id),
+            Cmd::CallAnswer(id) => self.call_answer(&id),
+            Cmd::CallDecline(id) => self.call_decline(&id),
+            Cmd::CallHangUp => self.call_hang_up(),
+            Cmd::CallMute(muted) => self.call_mute(muted),
+            Cmd::CallVideo(video) => self.call_video(video),
+            Cmd::CallAdd(usernames) => self.call_add(usernames),
             Cmd::LoadTile(zoom, x, y) => {
                 let http = self.http.get_or_insert_with(|| {
                     reqwest::blocking::Client::builder()
@@ -1246,6 +1275,7 @@ impl Worker {
     }
 
     fn reset(&mut self) {
+        self.calls_reset();
         self.ready = false;
         self.current = None;
         self.seen.clear();

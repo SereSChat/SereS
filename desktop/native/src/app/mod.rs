@@ -29,6 +29,7 @@ use crate::{
     worker::{ChatRow, Cmd, Event, Form, MsgRow, OpenedChat, Worker},
 };
 
+mod call;
 mod chat;
 mod dialogs;
 mod nav;
@@ -165,6 +166,10 @@ enum Dialog {
         error: String,
     },
     Matrix,
+    /// Add people to the running call.
+    CallAdd {
+        selected: Vec<String>,
+    },
 }
 
 /// Something to confirm first ("Remove friend?").
@@ -199,6 +204,14 @@ pub struct SeresApp {
     /// (query, chats done, chats in all, still running)
     search_state: (String, usize, usize, bool),
     search_sent: String,
+    /// Calls ringing for me, calls I could join, and the one I am in.
+    calls_incoming: Vec<crate::models::CallInfo>,
+    calls_joinable: Vec<crate::models::CallInfo>,
+    call: Option<Box<crate::worker::calls::CallView>>,
+    call_textures: HashMap<String, (u64, TextureHandle)>,
+    /// The picture shown large in the call window.
+    call_large: Option<String>,
+    ring: Option<(&'static str, crate::audio::Player)>,
     /// Decoded sounds (voice messages), by file id.
     voices: HashMap<String, std::sync::Arc<crate::audio::Pcm>>,
     voice_loading: HashSet<String>,
@@ -380,6 +393,12 @@ impl SeresApp {
             settings_ui: None,
             images: HashMap::new(),
             lightbox: None,
+            calls_incoming: Vec::new(),
+            calls_joinable: Vec::new(),
+            call: None,
+            call_textures: HashMap::new(),
+            call_large: None,
+            ring: None,
             voices: HashMap::new(),
             voice_loading: HashSet::new(),
             player: None,
@@ -577,6 +596,11 @@ impl SeresApp {
                     self.search_state = (query, done, total, running);
                 }
                 Event::JumpTo(id) => self.view.jump_to = Some(id),
+                Event::Calls { incoming, joinable, active } => {
+                    self.calls_incoming = incoming;
+                    self.calls_joinable = joinable;
+                    self.call = active;
+                }
                 Event::Voice { file_id, sound } => {
                     self.voice_loading.remove(&file_id);
                     match sound {
@@ -1489,6 +1513,9 @@ impl eframe::App for SeresApp {
                 self.settings_window(&ctx);
                 self.link_confirm(&ctx);
                 self.lightbox_window(&ctx);
+                self.call_window(&ctx);
+                self.incoming_calls(&ctx);
+                self.call_tones(&ctx);
                 self.confirm_window(&ctx);
             }
         }
