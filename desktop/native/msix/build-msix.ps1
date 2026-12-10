@@ -31,9 +31,10 @@ New-Item -ItemType Directory -Path (Join-Path $dir "Assets") -Force | Out-Null
 # The manifest starts "SereS.exe".
 Copy-Item target/release/seres-native.exe (Join-Path $dir "SereS.exe")
 Copy-Item assets/seres.ico (Join-Path $dir "seres.ico")
-foreach ($logo in "StoreLogo.png", "Square44x44Logo.png", "Square150x150Logo.png") {
-  Copy-Item (Join-Path ../src-tauri/icons $logo) (Join-Path $dir "Assets/$logo")
-}
+# Logos in every size Windows asks for. The "unplated" ones are what the
+# taskbar and the start menu show: without them Windows puts the logo on a
+# coloured square, which fills its transparent corners.
+Copy-Item msix/assets/*.png (Join-Path $dir "Assets")
 
 $escape = { param($s) [System.Security.SecurityElement]::Escape($s) }
 (Get-Content ../msix/AppxManifest.xml -Raw -Encoding UTF8).
@@ -47,6 +48,17 @@ $escape = { param($s) [System.Security.SecurityElement]::Escape($s) }
 $makeappx = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\makeappx.exe" |
   Sort-Object FullName -Descending | Select-Object -First 1
 if (-not $makeappx) { throw "makeappx.exe nicht gefunden (Windows SDK)" }
+
+# Windows finds the sizes above only through an index of the package's files.
+$makepri = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\makepri.exe" |
+  Sort-Object FullName -Descending | Select-Object -First 1
+if (-not $makepri) { throw "makepri.exe nicht gefunden (Windows SDK)" }
+$priConfig = Join-Path $out "priconfig.xml"
+& $makepri.FullName createconfig /cf $priConfig /dq en-US /o
+if ($LASTEXITCODE -ne 0) { throw "makepri createconfig ist fehlgeschlagen" }
+& $makepri.FullName new /pr $dir /cf $priConfig /mn (Join-Path $dir "AppxManifest.xml") /of (Join-Path $dir "resources.pri") /o
+if ($LASTEXITCODE -ne 0) { throw "makepri new ist fehlgeschlagen" }
+if (-not (Test-Path (Join-Path $dir "resources.pri"))) { throw "resources.pri fehlt" }
 
 $msix = Join-Path $out "SereS_${version}_x64.msix"
 & $makeappx.FullName pack /d $dir /p $msix /o
