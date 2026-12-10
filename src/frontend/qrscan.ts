@@ -6,7 +6,7 @@
 
 const SeresQRScan = (() => {
   const t = SeresI18n.t;
-  const JSQR_SRC = "jsqr.js?v=2026121001";
+  const JSQR_SRC = "jsqr.js?v=2026121002";
 
   type Decoder = (video: HTMLVideoElement, canvas: HTMLCanvasElement) => Promise<string | null>;
 

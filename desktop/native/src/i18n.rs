@@ -354,6 +354,23 @@ pub fn t(key: &str) -> String {
         .unwrap_or_else(|| key.to_string())
 }
 
+/// The facts about SereS (`facts.1`, `facts.2`, … of the website's
+/// dictionaries) in the current language, in order.
+pub fn facts() -> Vec<String> {
+    let d = dictionaries();
+    let dict = match lang() {
+        Lang::En => &d.en,
+        Lang::De => &d.de,
+        Lang::Fr => &d.fr,
+    };
+    (1..)
+        .map_while(|n| {
+            let key = format!("facts.{n}");
+            dict.get(&key).or_else(|| d.en.get(&key)).cloned()
+        })
+        .collect()
+}
+
 /// With placeholders like `{name}`.
 pub fn tf(key: &str, params: &[(&str, &str)]) -> String {
     let mut text = t(key);
@@ -366,6 +383,19 @@ pub fn tf(key: &str, params: &[(&str, &str)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn facts_come_from_the_website() {
+        let d = dictionaries();
+        let count = (1..)
+            .take_while(|n| d.en.contains_key(&format!("facts.{n}")))
+            .count();
+        assert!(count >= 10, "only {count} facts");
+        for n in 1..=count {
+            let key = format!("facts.{n}");
+            assert!(d.de.contains_key(&key) && d.fr.contains_key(&key), "{key}");
+        }
+    }
 
     #[test]
     fn website_dictionaries_load() {

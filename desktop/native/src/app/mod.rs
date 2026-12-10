@@ -32,6 +32,7 @@ use crate::{
 mod call;
 mod chat;
 mod dialogs;
+mod facts;
 mod matrix_call_ui;
 mod matrix_ui;
 mod nav;
@@ -252,6 +253,7 @@ pub struct SeresApp {
     #[cfg(windows)]
     _tray: Option<tray_icon::TrayIcon>,
     start_hidden: bool,
+    facts: facts::Facts,
 }
 
 fn qr_texture(ctx: &egui::Context, text: &str) -> Option<TextureHandle> {
@@ -388,6 +390,7 @@ impl SeresApp {
             cmd: cmd_tx,
             events: event_rx,
             screen: Screen::Loading,
+            facts: facts::Facts::default(),
             form,
             me: None,
             chats: Vec::new(),
@@ -472,7 +475,16 @@ impl SeresApp {
                     self.form.busy = false;
                     self.form.error = reason.unwrap_or_default();
                 }
-                Event::Offline(message) => self.screen = Screen::Offline(message),
+                Event::Offline(message) => {
+                    self.facts.last_retry = Instant::now();
+                    self.screen = Screen::Offline(message);
+                }
+                Event::Connection(online) => {
+                    self.facts.connection_lost = !online;
+                    if online {
+                        self.facts.hidden = false;
+                    }
+                }
                 Event::Ready { me } => {
                     if self.settings.lang.is_empty() {
                         if let Some(lang) = me.lang.as_deref().and_then(Lang::parse) {
@@ -1527,31 +1539,20 @@ impl eframe::App for SeresApp {
         match &self.screen {
             Screen::Loading => {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    ui.centered_and_justified(|ui| {
-                        ui.vertical_centered(|ui| {
-                            Self::logo(ui, 72.0);
-                            ui.label(RichText::new("SereS").size(30.0).strong());
-                            ui.spinner();
-                        });
+                    // Logo, name and spinner in the middle; a fact below them.
+                    ui.add_space((ui.available_height() * 0.5 - 90.0).max(16.0));
+                    ui.vertical_centered(|ui| {
+                        ui.set_max_width(440.0);
+                        Self::logo(ui, 72.0);
+                        ui.label(RichText::new("SereS").size(30.0).strong());
+                        ui.spinner();
+                        self.fact_line(ui);
                     });
                 });
             }
             Screen::Offline(message) => {
                 let message = message.clone();
-                let mut retry = false;
-                Self::centered(ui, 420.0, |ui| {
-                    Self::brand(ui);
-                    ui.label(t("native.offline"));
-                    ui.label(RichText::new(message).small().weak());
-                    if ui.button(t("native.retry")).clicked() {
-                        retry = true;
-                    }
-                });
-                if retry {
-                    self.screen = Screen::Loading;
-                    self.send(Cmd::Restore);
-                }
-                ctx.request_repaint_after(Duration::from_secs(10));
+                self.offline_screen(ui, &message);
             }
             Screen::Login => self.login_screen(ui),
             Screen::TwoFactor { .. } => self.twofa_screen(ui),
@@ -1581,6 +1582,7 @@ impl eframe::App for SeresApp {
                 self.incoming_calls(&ctx);
                 self.call_tones(&ctx);
                 self.confirm_window(&ctx);
+                self.offline_window(&ctx);
             }
         }
         self.backup_codes_window(&ctx);

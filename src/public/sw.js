@@ -1,6 +1,8 @@
 // Service worker of SereS (plain JavaScript, not compiled from src/frontend).
 // It makes SereS installable as an app and shows push notifications while
-// SereS is closed. It doesn't cache anything: the app always loads fresh files.
+// SereS is closed. Pages and app files always load fresh from the network;
+// only the offline page (offline.html with facts about SereS) and its few
+// files are kept, so it can be shown when a page can't be loaded.
 //
 // A push only says who wrote or calls; the message texts stay end-to-end
 // encrypted and are shown once SereS is open.
@@ -16,8 +18,63 @@ function text() {
   return TEXT[lang] || TEXT.en;
 }
 
-self.addEventListener("install", () => self.skipWaiting());
-self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
+// Raise the number when the list changes.
+const OFFLINE_CACHE = "seres-offline-1";
+const OFFLINE_PAGE = "/offline.html";
+const OFFLINE_FILES = [OFFLINE_PAGE, "/facts.js", "/language/en.js", "/language/de.js", "/language/fr.js", "/assets/icons/icon-192.png"];
+
+self.addEventListener("install", (event) => {
+  event.waitUntil(
+    caches
+      .open(OFFLINE_CACHE)
+      .then((cache) => cache.addAll(OFFLINE_FILES))
+      // Push must keep working even if the offline page couldn't be stored.
+      .catch((error) => console.warn("Offline page not cached", error))
+      .then(() => self.skipWaiting()),
+  );
+});
+
+self.addEventListener("activate", (event) => {
+  event.waitUntil(
+    (async () => {
+      for (const name of await caches.keys()) {
+        if (name.startsWith("seres-offline-") && name !== OFFLINE_CACHE) await caches.delete(name);
+      }
+      await self.clients.claim();
+    })(),
+  );
+});
+
+self.addEventListener("fetch", (event) => {
+  const request = event.request;
+  if (request.method !== "GET") return;
+  const url = new URL(request.url);
+  if (url.origin !== self.location.origin) return;
+  if (request.mode === "navigate") {
+    // A page that can't be loaded at all: show the facts page instead.
+    event.respondWith(
+      fetch(request).catch(async () => (await caches.match(OFFLINE_PAGE)) || Response.error()),
+    );
+    return;
+  }
+  if (OFFLINE_FILES.includes(url.pathname) && url.pathname !== OFFLINE_PAGE) {
+    // Network first, so the stored copy stays as new as the last visit.
+    event.respondWith(
+      (async () => {
+        const cache = await caches.open(OFFLINE_CACHE);
+        try {
+          const response = await fetch(request);
+          if (response.ok) await cache.put(url.pathname, response.clone());
+          return response;
+        } catch (error) {
+          const stored = await cache.match(url.pathname);
+          if (stored) return stored;
+          throw error;
+        }
+      })(),
+    );
+  }
+});
 
 self.addEventListener("push", (event) => {
   let data = {};

@@ -5489,3 +5489,39 @@ body.bright-body .skeleton-bubble::after {
   max-height: 160px;
   overflow-y: auto;
 }
+
+/* Facts about SereS on the loading screen (facts.js). */
+.splash-fact {
+  max-width: min(440px, 86vw);
+  margin: 6px 0 0;
+  text-align: center;
+  line-height: 1.45;
+  font-size: 0.92rem;
+  min-height: 4.4em;
+}
+.splash-fact-label {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 0.74rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  background: linear-gradient(90deg, #7ddc4a, #19b8a2);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.splash-fact-text {
+  display: block;
+  opacity: 0.8;
+}
+.facts-in {
+  animation: facts-fade 0.45s ease both;
+}
+@keyframes facts-fade {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .facts-in { animation: none; }
+}
