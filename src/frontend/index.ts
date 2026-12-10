@@ -5519,6 +5519,7 @@
       logout();
     });
     $("link-code-btn").addEventListener("click", openLinkCodeDialog);
+    $("link-scan-btn").addEventListener("click", scanLinkQr);
     $("link-code-cancel").addEventListener("click", () => $("link-code-modal").classList.add("modal-hidden"));
     $("link-code-form").addEventListener("submit", (event) => {
       event.preventDefault();
@@ -5797,6 +5798,7 @@
       );
     }
     $("link-code-btn").classList.toggle("modal-hidden", !state.isMain);
+    $("link-scan-btn").classList.toggle("modal-hidden", !state.isMain || !SeresQRScan.available());
   }
 
   async function deviceAction(work: () => Promise<void>) {
@@ -6038,6 +6040,42 @@
       showAlert(errorText(error));
     }
     loadDevices().catch(() => {});
+  }
+
+  /**
+   * Reads what a scanned QR code holds: the link code of a new device
+   * (seres://link?link=…&k=… from the login page, or the https link with
+   * ?link=…#k=…) or an invite link of this server.
+   */
+  function parseScannedQr(text: string): { token: string; keyHash?: string } | { invite: string } | null {
+    let url: URL;
+    try {
+      url = new URL(text.trim());
+    } catch {
+      return null;
+    }
+    const hash = new URLSearchParams(url.hash.replace(/^#/, ""));
+    if (url.protocol === "seres:" || url.origin === window.location.origin) {
+      const token = url.searchParams.get("link");
+      if (token) return { token, keyHash: url.searchParams.get("k") || hash.get("k") || undefined };
+    }
+    if (url.origin === window.location.origin && url.searchParams.get("invite")) return { invite: url.href };
+    return null;
+  }
+
+  async function scanLinkQr() {
+    const text = await SeresQRScan.scan(t("scan.linkTitle"));
+    if (!text) return;
+    const found = parseScannedQr(text);
+    if (!found) {
+      showAlert(t("scan.unknown"));
+      return;
+    }
+    if ("invite" in found) {
+      window.location.assign(found.invite);
+      return;
+    }
+    await linkDevice({ token: found.token, keyHash: found.keyHash });
   }
 
   function openLinkCodeDialog() {

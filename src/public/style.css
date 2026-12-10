@@ -2125,6 +2125,48 @@ body.bright-body .language-select {
   user-select: none;
 }
 
+/* ------------------------------------------------------ QR code scanner */
+
+.qr-scan-box {
+  width: min(420px, 92vw);
+  box-sizing: border-box;
+}
+
+.qr-scan-hint {
+  margin: 0;
+  opacity: 0.8;
+  font-size: 0.9rem;
+}
+
+.qr-scan-frame {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 1;
+  overflow: hidden;
+  border-radius: 16px;
+  background: #000;
+}
+
+.qr-scan-video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.qr-scan-target {
+  position: absolute;
+  inset: 16%;
+  border: 3px solid rgba(0, 168, 132, 0.9);
+  border-radius: 18px;
+  box-shadow: 0 0 0 999px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+}
+
+.qr-scan-status:empty {
+  display: none;
+}
+
 /* --------------------------------------------------------- invite link */
 
 .qr-wrap {
