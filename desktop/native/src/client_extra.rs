@@ -195,6 +195,7 @@ impl Client {
             me.display_name = fresh.display_name.clone();
             me.status = fresh.status.clone();
             me.show_last_seen = fresh.show_last_seen;
+            me.friend_requests_from = fresh.friend_requests_from.clone();
             me.enc_private = fresh.enc_private.clone();
             me.lang = fresh.lang.clone();
             return Ok(me.clone());

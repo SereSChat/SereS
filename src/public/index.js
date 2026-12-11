@@ -3815,7 +3815,7 @@
             await refreshAll();
         }
         catch (error) {
-            warning.textContent = errorText(error);
+            warning.textContent = friendRequestError(error);
         }
     }
     // ----------------------------------------------------------- chat info
@@ -4035,14 +4035,14 @@
             if (data.friend) {
                 actions.append(button(t("friends.messageMenu"), "pill-btn", () => startDm(user.username)));
             }
-            else if (!data.blocked && data.request !== "outgoing") {
+            else if (!data.blocked && data.request !== "outgoing" && (data.request === "incoming" || data.accepts_requests !== false)) {
                 actions.append(button(t("profile.addFriend"), "pill-btn", async () => {
                     const url = data.request === "incoming" ? "/api/friends/accept" : "/api/friends/request";
                     try {
                         await post(url, { username: user.username });
                     }
                     catch (error) {
-                        showAlert(errorText(error));
+                        showAlert(friendRequestError(error));
                     }
                     await refreshAll();
                     reopen();
@@ -4590,6 +4590,7 @@
     function renderSettingsToggles() {
         const settings = readStore("settings");
         $("privacy-toggle").textContent = t(me.show_last_seen === false ? "privacy.showOff" : "privacy.showOn");
+        $("friend-requests-select").value = me.friend_requests_from || "everyone";
         $("notify-toggle").textContent = t(settings.notify === "on" && notificationsEnabled() ? "notify.on" : "notify.off");
         $("notify-preview-toggle").textContent = t(settings.preview === "off" ? "notify.previewOff" : "notify.previewOn");
         $("links-toggle").textContent = t(settings.links === "off" ? "links.off" : "links.on");
@@ -4605,6 +4606,23 @@
         catch (error) {
             showAlert(errorText(error));
         }
+    }
+    /** Who may send me a friend request: everyone, friends of friends or nobody. */
+    async function saveFriendRequestSetting() {
+        const select = $("friend-requests-select");
+        try {
+            const data = await post("/api/profile/privacy", { friend_requests_from: select.value });
+            me.friend_requests_from = data.friend_requests_from;
+            showAlert(t("friendReq.saved"));
+        }
+        catch (error) {
+            showAlert(errorText(error));
+        }
+        renderSettingsToggles();
+    }
+    /** Server answer when the other person's setting forbids the request. */
+    function friendRequestError(error) {
+        return error instanceof ApiError && error.status === 403 ? t("friendReq.refused") : errorText(error);
     }
     // ------------------------------------------------------------------ 2FA
     /** Asks for the current password and turns it into the hash the server checks. */
@@ -5023,6 +5041,7 @@
         $("messages").addEventListener("scroll", updateJumpButton, { passive: true });
         $("lightbox").addEventListener("click", () => $("lightbox").classList.add("modal-hidden"));
         $("privacy-toggle").addEventListener("click", togglePrivacy);
+        $("friend-requests-select").addEventListener("change", saveFriendRequestSetting);
         $("links-toggle").addEventListener("click", () => {
             const settings = readStore("settings");
             settings.links = settings.links === "off" ? "on" : "off";

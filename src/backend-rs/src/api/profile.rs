@@ -215,18 +215,50 @@ async fn set_privacy(
         Ok(v) => v,
         Err(e) => return axum::response::IntoResponse::into_response(e),
     };
-    let Some(show) = body.get("show_last_seen").and_then(Value::as_bool) else {
-        return error("Invalid 'show_last_seen'", StatusCode::BAD_REQUEST);
-    };
-    match crate::database::query("UPDATE users SET show_last_seen=? WHERE id=?")
-        .bind(i64::from(show))
-        .bind(user.try_get::<String, _>("id").unwrap_or_default())
-        .execute(&state.db)
-        .await
-    {
-        Ok(_) => json_ok(json!({"show_last_seen":show})).into_response(),
-        Err(_) => db_error(),
+    let id = user.try_get::<String, _>("id").unwrap_or_default();
+    let show = body.get("show_last_seen");
+    let friends = body.get("friend_requests_from");
+    if show.is_none() && friends.is_none() {
+        return error("Nothing to change", StatusCode::BAD_REQUEST);
     }
+    let mut answer = serde_json::Map::new();
+    if let Some(show) = show {
+        let Some(show) = show.as_bool() else {
+            return error("Invalid 'show_last_seen'", StatusCode::BAD_REQUEST);
+        };
+        if crate::database::query("UPDATE users SET show_last_seen=? WHERE id=?")
+            .bind(i64::from(show))
+            .bind(&id)
+            .execute(&state.db)
+            .await
+            .is_err()
+        {
+            return db_error();
+        }
+        answer.insert("show_last_seen".into(), Value::Bool(show));
+    }
+    if let Some(friends) = friends {
+        let Some(level) = friends
+            .as_str()
+            .and_then(super::social::friend_requests_level)
+        else {
+            return error("Invalid 'friend_requests_from'", StatusCode::BAD_REQUEST);
+        };
+        if crate::database::query("UPDATE users SET friend_requests_from=? WHERE id=?")
+            .bind(level)
+            .bind(&id)
+            .execute(&state.db)
+            .await
+            .is_err()
+        {
+            return db_error();
+        }
+        answer.insert(
+            "friend_requests_from".into(),
+            Value::String(super::social::friend_requests_name(level).into()),
+        );
+    }
+    json_ok(Value::Object(answer)).into_response()
 }
 fn db_error() -> axum::response::Response {
     error("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR)

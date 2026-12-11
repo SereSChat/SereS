@@ -52,6 +52,10 @@ pub struct Me {
     /// Others may see when this account was last online.
     #[serde(default)]
     pub show_last_seen: Option<bool>,
+    /// Who may send this account friend requests:
+    /// "everyone", "friends_of_friends" or "nobody".
+    #[serde(default)]
+    pub friend_requests_from: Option<String>,
 }
 
 impl Me {

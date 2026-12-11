@@ -370,6 +370,15 @@ fn own_user(row: &SqliteRow) -> Value {
         "show_last_seen".into(),
         Value::Bool(row.try_get::<i64, _>("show_last_seen").unwrap_or(1) != 0),
     );
+    user.insert(
+        "friend_requests_from".into(),
+        Value::String(
+            super::social::friend_requests_name(
+                row.try_get::<i64, _>("friend_requests_from").unwrap_or(0),
+            )
+            .into(),
+        ),
+    );
     Value::Object(user)
 }
 
