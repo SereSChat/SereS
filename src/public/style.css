@@ -5489,3 +5489,11 @@ body.bright-body .skeleton-bubble::after {
   max-height: 160px;
   overflow-y: auto;
 }
+
+/* Settings: who can send me friend requests */
+#settings-modal .settings-section #friend-requests-select {
+  display: block;
+  width: 100%;
+  font-size: 14px;
+  margin: 2px 0 10px;
+}

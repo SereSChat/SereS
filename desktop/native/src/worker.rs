@@ -937,13 +937,20 @@ impl Worker {
                         }
                     }
                     Err(e) => {
+                        // 403: the other person's setting does not allow it.
+                        let refused = e.status == 403 && action == "request";
+                        let text = if refused {
+                            t("friendReq.refused")
+                        } else {
+                            e.message
+                        };
                         if action == "request" {
                             self.emit(Event::FormResult {
                                 form: Form::AddFriend,
-                                result: Err(e.message),
+                                result: Err(text),
                             });
                         } else {
-                            self.emit(Event::Toast(e.message));
+                            self.emit(Event::Toast(text));
                         }
                     }
                 }

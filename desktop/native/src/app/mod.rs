@@ -669,6 +669,7 @@ impl SeresApp {
                         old.display_name = me.display_name;
                         old.status = me.status;
                         old.show_last_seen = me.show_last_seen;
+                        old.friend_requests_from = me.friend_requests_from;
                     }
                 }
                 Event::Invite(url) => {

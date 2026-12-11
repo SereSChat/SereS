@@ -12,8 +12,8 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-title" content="SereS" />
-    <link rel="stylesheet" href="style.css?v=2026121001" />
-    <link rel="stylesheet" href="mobile.css?v=2026121001" />
+    <link rel="stylesheet" href="style.css?v=2026121101" />
+    <link rel="stylesheet" href="mobile.css?v=2026121101" />
   </head>
   <body>
     <!-- Shown from the first paint until the chats are decrypted (index.ts: splashStep). -->
@@ -427,6 +427,12 @@
           <p data-i18n="privacy.text">Privacy &amp; notifications:</p>
           <button class="modal-btn secondary-btn" type="button" id="privacy-toggle"></button>
           <p class="settings-hint" data-i18n="privacy.hint">If you hide your last seen, you can't see other people's either.</p>
+          <label class="settings-hint" for="friend-requests-select" data-i18n="friendReq.label">Who can send you friend requests:</label>
+          <select id="friend-requests-select" class="language-select">
+            <option value="everyone" data-i18n="friendReq.everyone">Everyone</option>
+            <option value="friends_of_friends" data-i18n="friendReq.friendsOfFriends">Only friends of friends</option>
+            <option value="nobody" data-i18n="friendReq.nobody">Nobody (only you can send requests)</option>
+          </select>
           <button class="modal-btn secondary-btn" type="button" id="notify-toggle"></button>
           <button class="modal-btn secondary-btn" type="button" id="notify-preview-toggle"></button>
           <button class="modal-btn secondary-btn" type="button" id="links-toggle"></button>
@@ -687,23 +693,23 @@
       </div>
     </div>
 
-    <script src="language/en.js?v=2026121001"></script>
-    <script src="language/de.js?v=2026121001"></script>
-    <script src="language/fr.js?v=2026121001"></script>
-    <script src="i18n.js?v=2026121001"></script>
-    <script src="tooltip.js?v=2026121001"></script>
-    <script src="consent.js?v=2026121001"></script>
-    <script src="qr.js?v=2026121001"></script>
-    <script src="emoji.js?v=2026121001"></script>
-    <script src="format.js?v=2026121001"></script>
-    <script src="pqc.js?v=2026121001"></script>
-    <script src="crypto.js?v=2026121001"></script>
-    <script src="qrscan.js?v=2026121001"></script>
-    <script src="codes.js?v=2026121001"></script>
-    <script src="passkeys.js?v=2026121001"></script>
-    <script src="devices.js?v=2026121001"></script>
-    <script src="calls.js?v=2026121001"></script>
-    <script type="module" src="matrix.js?v=2026121001"></script>
-    <script src="index.js?v=2026121001"></script>
+    <script src="language/en.js?v=2026121101"></script>
+    <script src="language/de.js?v=2026121101"></script>
+    <script src="language/fr.js?v=2026121101"></script>
+    <script src="i18n.js?v=2026121101"></script>
+    <script src="tooltip.js?v=2026121101"></script>
+    <script src="consent.js?v=2026121101"></script>
+    <script src="qr.js?v=2026121101"></script>
+    <script src="emoji.js?v=2026121101"></script>
+    <script src="format.js?v=2026121101"></script>
+    <script src="pqc.js?v=2026121101"></script>
+    <script src="crypto.js?v=2026121101"></script>
+    <script src="qrscan.js?v=2026121101"></script>
+    <script src="codes.js?v=2026121101"></script>
+    <script src="passkeys.js?v=2026121101"></script>
+    <script src="devices.js?v=2026121101"></script>
+    <script src="calls.js?v=2026121101"></script>
+    <script type="module" src="matrix.js?v=2026121101"></script>
+    <script src="index.js?v=2026121101"></script>
   </body>
 </html>

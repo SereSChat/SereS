@@ -94,10 +94,79 @@ async fn request_friend(
         }
         Err(e) => return axum::response::IntoResponse::into_response(e),
     };
-    send_friend_request(&state, &me, &other).await
+    send_friend_request(&state, &me, &other, false).await
 }
 
-async fn send_friend_request(state: &AppState, me: &str, other: &str) -> axum::response::Response {
+/// Who may send a friend request, as stored in `users.friend_requests_from`.
+pub(crate) const FRIEND_REQUESTS_EVERYONE: i64 = 0;
+pub(crate) const FRIEND_REQUESTS_FRIENDS_OF_FRIENDS: i64 = 1;
+pub(crate) const FRIEND_REQUESTS_NOBODY: i64 = 2;
+
+pub(crate) fn friend_requests_name(level: i64) -> &'static str {
+    match level {
+        FRIEND_REQUESTS_FRIENDS_OF_FRIENDS => "friends_of_friends",
+        FRIEND_REQUESTS_NOBODY => "nobody",
+        _ => "everyone",
+    }
+}
+
+pub(crate) fn friend_requests_level(name: &str) -> Option<i64> {
+    match name {
+        "everyone" => Some(FRIEND_REQUESTS_EVERYONE),
+        "friends_of_friends" => Some(FRIEND_REQUESTS_FRIENDS_OF_FRIENDS),
+        "nobody" => Some(FRIEND_REQUESTS_NOBODY),
+        _ => None,
+    }
+}
+
+/// Whether `from` may send `to` a friend request under `to`'s setting.
+async fn accepts_request_from(
+    tx: &mut crate::database::TxInner,
+    from: &str,
+    to: &str,
+) -> Result<bool, sqlx::Error> {
+    let level =
+        crate::database::query_scalar::<i64>("SELECT friend_requests_from FROM users WHERE id=?")
+            .bind(to)
+            .fetch_optional(&mut *tx)
+            .await?
+            .unwrap_or(FRIEND_REQUESTS_EVERYONE);
+    match level {
+        FRIEND_REQUESTS_NOBODY => Ok(false),
+        FRIEND_REQUESTS_FRIENDS_OF_FRIENDS => have_common_friend(tx, from, to).await,
+        _ => Ok(true),
+    }
+}
+
+async fn have_common_friend<'e, E>(exec: E, a: &str, b: &str) -> Result<bool, sqlx::Error>
+where
+    E: Into<crate::database::Ex<'e>>,
+{
+    Ok(crate::database::query(
+        "SELECT 1 FROM friendships f1 JOIN friendships f2 \
+         ON (CASE WHEN f1.user_a=? THEN f1.user_b ELSE f1.user_a END) \
+          = (CASE WHEN f2.user_a=? THEN f2.user_b ELSE f2.user_a END) \
+         WHERE (f1.user_a=? OR f1.user_b=?) AND (f2.user_a=? OR f2.user_b=?) LIMIT 1",
+    )
+    .bind(a)
+    .bind(b)
+    .bind(a)
+    .bind(a)
+    .bind(b)
+    .bind(b)
+    .fetch_optional(exec)
+    .await?
+    .is_some())
+}
+
+/// `invite`: the request comes from the other person's own invite link, which
+/// they handed out themselves, so their friend request setting does not apply.
+async fn send_friend_request(
+    state: &AppState,
+    me: &str,
+    other: &str,
+    invite: bool,
+) -> axum::response::Response {
     if me == other {
         return error("Cannot add yourself as a friend", StatusCode::BAD_REQUEST);
     }
@@ -162,6 +231,18 @@ async fn send_friend_request(state: &AppState, me: &str, other: &str) -> axum::r
         Ok(Some(_)) => return error("Already pending request", StatusCode::BAD_REQUEST),
         Ok(None) => {}
         Err(_) => return db_error(),
+    }
+    if !invite {
+        match accepts_request_from(&mut tx, me, other).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return error(
+                    "This user does not accept friend requests from you",
+                    StatusCode::FORBIDDEN,
+                );
+            }
+            Err(_) => return db_error(),
+        }
     }
     if crate::database::query("INSERT INTO friend_requests(from_id,to_id,created_at) VALUES(?,?,?)")
         .bind(me)
@@ -262,7 +343,7 @@ async fn accept_invite(
         Ok(v) => v,
         Err(e) => return axum::response::IntoResponse::into_response(e),
     };
-    send_friend_request(&state, &me, &owner.0).await
+    send_friend_request(&state, &me, &owner.0, true).await
 }
 async fn invite_owner(state: &AppState, token: &str) -> ApiResult<(String, Value)> {
     let row=crate::database::query("SELECT u.id,u.username,u.display_name FROM friend_invites i JOIN users u ON u.id=i.user_id WHERE i.token=?").bind(token.chars().take(64).collect::<String>()).fetch_optional(&state.db).await.map_err(|_|ApiError::new("Database unavailable",StatusCode::INTERNAL_SERVER_ERROR))?.ok_or_else(||ApiError::new("This invite link is invalid or expired",StatusCode::NOT_FOUND))?;
@@ -599,6 +680,22 @@ async fn user_profile(
     } else {
         None
     };
+    // Lets the app hide "Add friend" when the other person's setting forbids it.
+    let accepts_requests = !is_me
+        && !blocked_either
+        && match other
+            .try_get::<i64, _>("friend_requests_from")
+            .unwrap_or(FRIEND_REQUESTS_EVERYONE)
+        {
+            FRIEND_REQUESTS_NOBODY => false,
+            FRIEND_REQUESTS_FRIENDS_OF_FRIENDS => {
+                friend
+                    || have_common_friend(&state.db, &me, &oid)
+                        .await
+                        .unwrap_or(false)
+            }
+            _ => true,
+        };
     // Like "last seen": only friends and people who share a chat see the status.
     let status = if is_me || can_see {
         other
@@ -608,7 +705,7 @@ async fn user_profile(
     } else {
         None
     };
-    json_ok(json!({"user":{"id":oid,"username":other.try_get::<String,_>("username").unwrap_or_default(),"display_name":display_name(&other),"status":status,"pub_ecdh":other.try_get::<Option<String>,_>("pub_ecdh").ok().flatten(),"pub_sign":other.try_get::<Option<String>,_>("pub_sign").ok().flatten()},"is_me":is_me,"friend":friend,"blocked":blocked,"muted":muted,"request":request,"presence":presence})).into_response()
+    json_ok(json!({"user":{"id":oid,"username":other.try_get::<String,_>("username").unwrap_or_default(),"display_name":display_name(&other),"status":status,"pub_ecdh":other.try_get::<Option<String>,_>("pub_ecdh").ok().flatten(),"pub_sign":other.try_get::<Option<String>,_>("pub_sign").ok().flatten()},"is_me":is_me,"friend":friend,"blocked":blocked,"muted":muted,"request":request,"accepts_requests":accepts_requests,"presence":presence})).into_response()
 }
 
 async fn user_id(state: &AppState, headers: &HeaderMap) -> ApiResult<String> {
@@ -839,6 +936,94 @@ mod tests {
         }
         let limited = user_profile(State(state.clone()), alice_headers, Path("bob".into())).await;
         assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn friend_request_setting_is_enforced() {
+        let (_fix, state) = Fixture::new().await;
+        for id in ["alice", "bob", "carol", "dave"] {
+            crate::database::query("INSERT INTO users(id,username) VALUES(?,?)")
+                .bind(id)
+                .bind(id)
+                .execute(&state.db)
+                .await
+                .unwrap();
+        }
+        // alice and carol are friends, carol and bob are friends.
+        for (a, b) in [("alice", "carol"), ("bob", "carol")] {
+            crate::database::query(
+                "INSERT INTO friendships(user_a,user_b,created_at) VALUES(?,?,'now')",
+            )
+            .bind(a)
+            .bind(b)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        }
+        let set = |level: i64| {
+            let db = state.db.clone();
+            async move {
+                crate::database::query("UPDATE users SET friend_requests_from=? WHERE id='bob'")
+                    .bind(level)
+                    .execute(&db)
+                    .await
+                    .unwrap();
+                crate::database::query("DELETE FROM friend_requests")
+                    .execute(&db)
+                    .await
+                    .unwrap();
+            }
+        };
+        let mut headers = std::collections::HashMap::new();
+        for id in ["alice", "bob", "dave"] {
+            headers.insert(id, auth_headers(&state.db, id).await);
+        }
+        let send = |from: &'static str, to: &'static str| {
+            let state = state.clone();
+            let h = headers[from].clone();
+            async move {
+                request_friend(State(state), h, Json(json!({"username": to})))
+                    .await
+                    .status()
+            }
+        };
+
+        set(FRIEND_REQUESTS_FRIENDS_OF_FRIENDS).await;
+        assert_eq!(send("alice", "bob").await, StatusCode::OK);
+        assert_eq!(send("dave", "bob").await, StatusCode::FORBIDDEN);
+
+        set(FRIEND_REQUESTS_NOBODY).await;
+        assert_eq!(send("alice", "bob").await, StatusCode::FORBIDDEN);
+        let profile = user_profile(
+            State(state.clone()),
+            headers["dave"].clone(),
+            Path("bob".into()),
+        )
+        .await;
+        let body: Value =
+            serde_json::from_slice(&to_bytes(profile.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(body["accepts_requests"], false);
+
+        // bob can still send requests himself, and the other side may answer.
+        assert_eq!(send("bob", "dave").await, StatusCode::OK);
+        assert_eq!(send("dave", "bob").await, StatusCode::OK);
+        assert!(are_friends(&state.db, "bob", "dave").await.unwrap());
+
+        // bob's own invite link still works.
+        let resp = my_invite(State(state.clone()), headers["bob"].clone()).await;
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let token = body["token"].as_str().unwrap().to_owned();
+        let resp = accept_invite(State(state.clone()), headers["alice"].clone(), Path(token)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        set(FRIEND_REQUESTS_EVERYONE).await;
+        crate::database::query("DELETE FROM friendships WHERE user_a='bob' AND user_b='dave'")
+            .execute(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(send("dave", "bob").await, StatusCode::OK);
     }
 
     #[tokio::test]
