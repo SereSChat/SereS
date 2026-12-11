@@ -194,6 +194,8 @@ const NATIVE: &[(&str, &str, &str, &str)] = &[
     ("native.linkCodeHint", "Type in the code the new device shows (e.g. ABCD-EFGH).", "Gib den Code ein, den das neue Gerät zeigt (z. B. ABCD-EFGH).", "Saisis le code affiché par le nouvel appareil (ex. ABCD-EFGH)."),
     ("native.allowLink", "Allow linking", "Koppeln erlauben", "Autoriser"),
     ("native.notifications", "Notifications", "Benachrichtigungen", "Notifications"),
+    ("native.replyPlaceholder", "Reply…", "Antworten…", "Répondre…"),
+    ("native.replyFailed", "Reply not sent", "Antwort nicht gesendet", "Réponse non envoyée"),
     ("native.notificationText", "Show message text in notifications", "Nachrichtentext in Benachrichtigungen zeigen", "Afficher le texte dans les notifications"),
     ("native.autostart", "Start with Windows (in the background)", "Mit Windows starten (im Hintergrund)", "Lancer avec Windows (en arrière-plan)"),
     ("native.closeToTray", "Keep running in the background when the window is closed", "Beim Schließen im Hintergrund weiterlaufen", "Continuer en arrière-plan à la fermeture"),
