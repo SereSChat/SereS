@@ -1,6 +1,6 @@
 [package]
 name = "seres-native"
-version = "2.2.1"
+version = "2.3.0"
 description = "SereS for Windows, a native app (no web view)"
 authors = ["SereS"]
 license = "MIT"

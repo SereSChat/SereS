@@ -367,6 +367,13 @@ impl SeresApp {
         );
         let _ = cmd_tx.send(Cmd::Restore);
 
+        {
+            let cmd_tx = cmd_tx.clone();
+            platform::on_notification_reply(move |chat_id, text| {
+                let _ = cmd_tx.send(Cmd::QuickReply { chat_id, text });
+            });
+        }
+
         let pending_open = Arc::new(Mutex::new(None));
         {
             let pending = pending_open.clone();
