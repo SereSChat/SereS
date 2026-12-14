@@ -62,6 +62,9 @@ fn poll_parts(poll: &serde_json::Value) -> Option<(String, Vec<String>, bool)> {
     Some((question, options, poll["multi"].as_bool().unwrap_or(false)))
 }
 
+/// How long "Send" is held down before "send later" opens.
+const SEND_HOLD_SECONDS: f64 = 0.5;
+
 impl SeresApp {
     pub(super) fn chat_area(&mut self, ui: &mut egui::Ui) {
         let p = pal();
@@ -1920,7 +1923,36 @@ impl SeresApp {
                             Color32::WHITE,
                         );
                         let button = button.on_hover_text(hint);
-                        if button.clicked() {
+                        // Holding "Send" (or right-clicking it) opens "send
+                        // later" with the date and time picker.
+                        let can_schedule = has_text && self.view.editing.is_none();
+                        if ui.input(|i| i.pointer.any_pressed()) {
+                            self.send_held = false;
+                        }
+                        let held = can_schedule
+                            && button.is_pointer_button_down_on()
+                            && ui.input(|i| {
+                                i.pointer
+                                    .press_start_time()
+                                    .is_some_and(|start| i.time - start >= SEND_HOLD_SECONDS)
+                            });
+                        if button.is_pointer_button_down_on() && !self.send_held {
+                            ui.ctx().request_repaint_after(Duration::from_millis(50));
+                        }
+                        if held && !self.send_held {
+                            self.send_held = true;
+                            self.open_schedule();
+                        }
+                        if can_schedule && (button.secondary_clicked() || button.long_touched()) {
+                            self.send_held = true;
+                            self.open_schedule();
+                        }
+                        let released = ui.input(|i| !i.pointer.any_down());
+                        let swallow = self.send_held;
+                        if released {
+                            self.send_held = false;
+                        }
+                        if button.clicked() && !swallow {
                             if has_text {
                                 send_now = true;
                             } else {

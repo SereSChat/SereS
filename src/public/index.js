@@ -3233,6 +3233,10 @@
         $("schedule-btn").classList.toggle("modal-hidden", !text || !!editing || pendingFiles.length > 0);
     }
     let scheduled = null;
+    /** How long "Send" is held down before "send later" opens. */
+    const SEND_HOLD_MS = 500;
+    /** Set when a long press opened "send later", so its click doesn't send. */
+    let sendHeld = false;
     async function loadScheduled(opened) {
         try {
             const data = await api(`/api/chats/${encodeURIComponent(opened.id)}/scheduled`);
@@ -3257,7 +3261,7 @@
     function openScheduleDialog() {
         const text = $("message-input-field").value.trim();
         if (!current || !text || editing || pendingFiles.length)
-            return;
+            return false;
         $("schedule-preview").textContent = text.length > 160 ? text.slice(0, 160) + "…" : text;
         $("schedule-warning").textContent = "";
         const input = $("schedule-time");
@@ -3276,6 +3280,7 @@
             quick.appendChild(button(label, "pill-btn secondary", () => (input.value = localInputValue(date))));
         }
         openModal("schedule-modal");
+        return true;
     }
     async function scheduleMessage() {
         const input = $("message-input-field");
@@ -4967,7 +4972,15 @@
                 openProfile(current.details.other_user);
             }
         });
-        $("send-btn").addEventListener("click", sendMessage);
+        $("send-btn").addEventListener("click", (event) => {
+            // The click that ends a long press only opened "send later".
+            if (sendHeld) {
+                sendHeld = false;
+                event.preventDefault();
+                return;
+            }
+            sendMessage();
+        });
         $("edit-cancel").addEventListener("click", cancelEdit);
         $("reply-cancel").addEventListener("click", cancelReply);
         $("record-btn").addEventListener("click", startRecording);
@@ -5120,11 +5133,36 @@
             saveStatus($("status-input").value);
         });
         $("status-clear").addEventListener("click", () => saveStatus(""));
-        $("schedule-btn").addEventListener("click", openScheduleDialog);
-        // Right-click (or long press) on "Send" also schedules.
-        $("send-btn").addEventListener("contextmenu", (event) => {
+        $("schedule-btn").addEventListener("click", () => openScheduleDialog());
+        // Holding "Send" down (mouse or finger), or right-clicking it, opens
+        // "send later" with the date and time picker.
+        const sendBtn = $("send-btn");
+        let holdTimer = 0;
+        const stopHold = () => window.clearTimeout(holdTimer);
+        sendBtn.addEventListener("pointerdown", (event) => {
+            if (event.button !== 0)
+                return;
+            sendHeld = false;
+            stopHold();
+            holdTimer = window.setTimeout(() => {
+                if (openScheduleDialog()) {
+                    sendHeld = true;
+                    navigator.vibrate?.(15);
+                }
+            }, SEND_HOLD_MS);
+        });
+        for (const name of ["pointerup", "pointerleave", "pointercancel"])
+            sendBtn.addEventListener(name, stopHold);
+        // Lifting the finger must not "click" whatever is now under it (the
+        // dialog's buttons sit where the finger is on phones).
+        sendBtn.addEventListener("touchend", (event) => {
+            if (sendHeld)
+                event.preventDefault();
+        }, { passive: false });
+        sendBtn.addEventListener("contextmenu", (event) => {
             event.preventDefault();
-            openScheduleDialog();
+            if (!sendHeld)
+                openScheduleDialog();
         });
         $("schedule-cancel").addEventListener("click", () => $("schedule-modal").classList.add("modal-hidden"));
         $("schedule-form").addEventListener("submit", (event) => {

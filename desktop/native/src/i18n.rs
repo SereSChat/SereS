@@ -13,6 +13,9 @@ const FR: &str = include_str!("../../../src/public/language/fr.js");
 
 /// Texts only the desktop app uses: (key, en, de, fr).
 const NATIVE: &[(&str, &str, &str, &str)] = &[
+    ("native.weekdays", "Mo,Tu,We,Th,Fr,Sa,Su", "Mo,Di,Mi,Do,Fr,Sa,So", "Lu,Ma,Me,Je,Ve,Sa,Di"),
+    ("native.months", "January,February,March,April,May,June,July,August,September,October,November,December", "Januar,Februar,März,April,Mai,Juni,Juli,August,September,Oktober,November,Dezember", "janvier,février,mars,avril,mai,juin,juillet,août,septembre,octobre,novembre,décembre"),
+    ("native.time", "Time", "Uhrzeit", "Heure"),
     ("native.locationHint", "Your location is end-to-end encrypted. A live location is updated while SereS is running on this computer; the map pictures come from OpenStreetMap.", "Dein Standort ist Ende-zu-Ende-verschlüsselt. Ein Live-Standort wird aktualisiert, solange SereS auf diesem Computer läuft; die Kartenbilder kommen von OpenStreetMap.", "Ta position est chiffrée de bout en bout. Une position en direct est mise à jour tant que SereS tourne sur cet ordinateur ; les images de la carte viennent d'OpenStreetMap."),
     ("native.matrixTitle", "Chat with people on Matrix", "Mit Leuten auf Matrix schreiben", "Discuter avec des gens sur Matrix"),
     ("native.matrixText", "Sign in with your Matrix account. Your messages there stay end-to-end encrypted.", "Melde dich mit deinem Matrix-Konto an. Deine Nachrichten bleiben dort Ende-zu-Ende-verschlüsselt.", "Connecte-toi avec ton compte Matrix. Tes messages y restent chiffrés de bout en bout."),

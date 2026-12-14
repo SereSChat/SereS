@@ -18,6 +18,138 @@ use crate::{
     worker::{Cmd, MsgRow},
 };
 
+/// The same day of the month `delta` months later (or the month's last day).
+fn shift_month(date: chrono::NaiveDate, delta: i32) -> chrono::NaiveDate {
+    use chrono::{Datelike, NaiveDate};
+    let total = date.year() * 12 + date.month0() as i32 + delta;
+    let (year, month) = (total.div_euclid(12), total.rem_euclid(12) as u32 + 1);
+    (1..=date.day())
+        .rev()
+        .find_map(|d| NaiveDate::from_ymd_opt(year, month, d))
+        .unwrap_or(date)
+}
+
+/// "Send later": a month calendar that picks the day in `day`
+/// (DD.MM.YYYY). Days before today can't be picked.
+fn schedule_calendar(ui: &mut egui::Ui, day: &mut String) {
+    use chrono::{Datelike, NaiveDate};
+    let p = pal();
+    let today = chrono::Local::now().date_naive();
+    let selected = NaiveDate::parse_from_str(day.trim(), "%d.%m.%Y").unwrap_or(today);
+    let first = selected.with_day(1).unwrap_or(selected);
+    let months = t("native.months");
+    let month_name = months
+        .split(',')
+        .nth(selected.month0() as usize)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let mut pick = None;
+    ui.horizontal(|ui| {
+        let back = first > today.with_day(1).unwrap_or(today);
+        if ui
+            .add_enabled(
+                back,
+                egui::Button::new(RichText::new("‹").size(20.0)).frame(false),
+            )
+            .clicked()
+        {
+            pick = Some(shift_month(selected, -1).max(today));
+        }
+        ui.label(
+            RichText::new(format!("{month_name} {}", selected.year()))
+                .strong()
+                .color(p.text),
+        );
+        if ui
+            .add(egui::Button::new(RichText::new("›").size(20.0)).frame(false))
+            .clicked()
+        {
+            pick = Some(shift_month(selected, 1));
+        }
+    });
+    let weekdays = t("native.weekdays");
+    let cell = Vec2::new(44.0, 30.0);
+    egui::Grid::new("schedule-calendar")
+        .num_columns(7)
+        .spacing(Vec2::splat(4.0))
+        .show(ui, |ui| {
+            for name in weekdays.split(',') {
+                ui.allocate_ui(cell, |ui| {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(RichText::new(name.trim()).small().color(p.muted));
+                    });
+                });
+            }
+            ui.end_row();
+            let blanks = first.weekday().num_days_from_monday();
+            for _ in 0..blanks {
+                ui.allocate_exact_size(cell, Sense::hover());
+            }
+            let mut column = blanks;
+            let mut date = first;
+            while date.month() == first.month() {
+                let chosen = date == selected;
+                let text = RichText::new(date.day().to_string()).color(if chosen {
+                    p.own_text
+                } else {
+                    p.text
+                });
+                let button = egui::Button::new(text)
+                    .min_size(cell)
+                    .corner_radius(CornerRadius::same(8))
+                    .stroke(Stroke::NONE)
+                    .fill(if chosen { p.own_bubble } else { p.raised });
+                if ui.add_enabled(date >= today, button).clicked() {
+                    pick = Some(date);
+                }
+                column += 1;
+                if column.is_multiple_of(7) {
+                    ui.end_row();
+                }
+                match date.succ_opt() {
+                    Some(next) => date = next,
+                    None => break,
+                }
+            }
+        });
+    if let Some(date) = pick {
+        *day = date.format("%d.%m.%Y").to_string();
+    }
+}
+
+/// "Send later": hour and minute for `time` (HH:MM).
+fn schedule_clock(ui: &mut egui::Ui, time: &mut String) {
+    let (mut hour, mut minute) = time
+        .trim()
+        .split_once(':')
+        .and_then(|(h, m)| Some((h.parse::<u32>().ok()?, m.parse::<u32>().ok()?)))
+        .unwrap_or((8, 0));
+    let two = |value: f64, _| format!("{:02}", value as i64);
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(icon::SCHEDULE_SEND)
+                .font(theme::icon_font(20.0))
+                .color(pal().muted),
+        );
+        ui.label(RichText::new(t("native.time")).color(pal().text));
+        ui.add(
+            egui::DragValue::new(&mut hour)
+                .range(0..=23)
+                .speed(0.1)
+                .custom_formatter(two),
+        );
+        ui.label(":");
+        ui.add(
+            egui::DragValue::new(&mut minute)
+                .range(0..=59)
+                .speed(0.2)
+                .custom_formatter(two),
+        );
+    });
+    *time = format!("{:02}:{:02}", hour.min(23), minute.min(59));
+}
+
 const REPORT_REASONS: [&str; 5] = ["spam", "harassment", "illegal", "impersonation", "other"];
 
 /// The frame of every dialog (`.modal-box`).
@@ -1044,12 +1176,10 @@ impl SeresApp {
                     }
                 }
             });
-            ui.horizontal(|ui| {
-                ui.allocate_ui(Vec2::new(200.0, 40.0), |ui| {
-                    theme::input(ui, day, "TT.MM.JJJJ")
-                });
-                ui.allocate_ui(Vec2::new(120.0, 40.0), |ui| theme::input(ui, time, "HH:MM"));
-            });
+            ui.add_space(4.0);
+            schedule_calendar(ui, day);
+            ui.add_space(4.0);
+            schedule_clock(ui, time);
             theme::warning(ui, error);
             buttons(
                 ui,
