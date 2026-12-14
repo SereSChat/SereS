@@ -12,8 +12,8 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-title" content="SereS" />
-    <link rel="stylesheet" href="style.css?v=2026121001" />
-    <link rel="stylesheet" href="mobile.css?v=2026121001" />
+    <link rel="stylesheet" href="style.css?v=2026121402" />
+    <link rel="stylesheet" href="mobile.css?v=2026121402" />
   </head>
   <body>
     <div class="login-brand" aria-hidden="true">
@@ -50,6 +50,7 @@
         <a id="ahaa"></a>
         <a href="#" class="forgot-link" id="forgot-link" data-i18n="recover.forgot">Forgot password?</a>
         <a href="#" class="forgot-link" id="link-device-link" data-i18n="link.start">Link with your main device (QR code)</a>
+        <a href="#" class="forgot-link modal-hidden" id="offer-scan-link" data-i18n="offer.scanLink">Scan the QR code of your main device</a>
         <a href="privacy.html" class="forgot-link" id="privacy-link" data-i18n="login.privacyLink">Privacy policy</a>
       </div>
 
@@ -65,11 +66,11 @@
 
       <!-- A new device linked by the main device: QR code, link or code -->
       <div class="login-f modal-hidden" id="link-panel">
-        <p class="recover-hint" data-i18n="link.hint">Scan the QR code with your main device: with the iPhone camera (opens the SereS app) or in SereS under Settings → Link a new device. Without the app: copy the link below or enter the code on the main device (browser: Settings → Your devices).</p>
+        <p class="recover-hint" id="link-hint" data-i18n="link.hint">Scan the QR code with your main device: with the iPhone camera (opens the SereS app) or in SereS under Settings → Link a new device. Without the app: copy the link below or enter the code on the main device (browser: Settings → Your devices).</p>
         <div class="qr-wrap" id="link-qr"></div>
-        <p class="link-label" data-i18n="link.codeLabel">Code to type in on the main device:</p>
+        <p class="link-label" id="link-code-label" data-i18n="link.codeLabel">Code to type in on the main device:</p>
         <div class="link-code" id="link-code"></div>
-        <div class="input">
+        <div class="input" id="link-url-box">
           <input type="text" id="link-url" readonly />
         </div>
         <button type="button" class="action-button" id="link-copy" data-i18n="link.copy">Copy link</button>
@@ -167,18 +168,19 @@
       </div>
     </div>
 
-    <script src="language/en.js?v=2026121001"></script>
-    <script src="language/de.js?v=2026121001"></script>
-    <script src="language/fr.js?v=2026121001"></script>
-    <script src="i18n.js?v=2026121001"></script>
-    <script src="tooltip.js?v=2026121001"></script>
-    <script src="consent.js?v=2026121001"></script>
-    <script src="qr.js?v=2026121001"></script>
-    <script src="devices.js?v=2026121001"></script>
-    <script src="pqc.js?v=2026121001"></script>
-    <script src="crypto.js?v=2026121001"></script>
-    <script src="codes.js?v=2026121001"></script>
-    <script src="passkeys.js?v=2026121001"></script>
-    <script src="login.js?v=2026121001"></script>
+    <script src="language/en.js?v=2026121402"></script>
+    <script src="language/de.js?v=2026121402"></script>
+    <script src="language/fr.js?v=2026121402"></script>
+    <script src="i18n.js?v=2026121402"></script>
+    <script src="tooltip.js?v=2026121402"></script>
+    <script src="consent.js?v=2026121402"></script>
+    <script src="qr.js?v=2026121402"></script>
+    <script src="qrscan.js?v=2026121402"></script>
+    <script src="devices.js?v=2026121402"></script>
+    <script src="pqc.js?v=2026121402"></script>
+    <script src="crypto.js?v=2026121402"></script>
+    <script src="codes.js?v=2026121402"></script>
+    <script src="passkeys.js?v=2026121402"></script>
+    <script src="login.js?v=2026121402"></script>
   </body>
 </html>

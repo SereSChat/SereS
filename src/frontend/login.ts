@@ -672,10 +672,23 @@
    * This device asks to be linked by the main device: it shows a QR code, a
    * link and a short code, then waits for the account keys sealed for it.
    */
-  async function startLinking() {
+  /** Shows the parts of the link panel for showing a QR code, or only the check number after scanning one. */
+  function linkPanelMode(scanned: boolean) {
     showPanel("link");
     el("link-warning").textContent = "";
     el("link-qr").textContent = "";
+    el("link-code").textContent = "";
+    el("link-check").textContent = "";
+    for (const id of ["link-qr", "link-code-label", "link-code", "link-url-box", "link-copy"]) {
+      el(id).classList.toggle("modal-hidden", scanned);
+    }
+    const hint = scanned ? "offer.scannedHint" : "link.hint";
+    el("link-hint").dataset.i18n = hint;
+    el("link-hint").textContent = t(hint);
+  }
+
+  async function startLinking() {
+    linkPanelMode(false);
     const keys = await SeresCrypto.newLinkKeyPair();
     const res = await postJson("/api/link/start", { pub: keys.pub });
     if (!res.ok) {
@@ -696,7 +709,55 @@
     // Twelve digits, made from this device's key: a browser as main device
     // shows all of them, the app the first six.
     el("link-check").textContent = await SeresCrypto.linkCheckCodeLong(keys.pub);
-    const until = Date.now() + Number(res.data.expires_in || 600) * 1000;
+    await waitForKeys(session, keys, Date.now() + Number(res.data.expires_in || 600) * 1000);
+  }
+
+  /**
+   * This phone scanned the QR code its main device shows (login.html?offer=…):
+   * it answers with its own key, shows the check number and waits for the keys.
+   */
+  async function claimOffer(offer: string) {
+    linkPanelMode(true);
+    const keys = await SeresCrypto.newLinkKeyPair();
+    const res = await postJson("/api/link/claim", { offer, pub: keys.pub });
+    if (!res.ok) {
+      el("link-warning").textContent = res.status === 404 ? t("offer.invalid") : res.data.message || t("common.requestFailed");
+      return;
+    }
+    const session = { token: res.data.token as string, stop: false };
+    linking = session;
+    el("link-check").textContent = await SeresCrypto.linkCheckCodeLong(keys.pub);
+    await waitForKeys(session, keys, Date.now() + Number(res.data.expires_in || 600) * 1000);
+  }
+
+  /** Reads the offer from a scanned QR code (https …/login.html?offer=… of this server). */
+  function offerFromQr(text: string): string | null {
+    try {
+      const url = new URL(text.trim());
+      if (url.origin !== window.location.origin && url.protocol !== "seres:") return null;
+      return url.searchParams.get("offer");
+    } catch {
+      return null;
+    }
+  }
+
+  async function scanOffer() {
+    const text = await SeresQRScan.scan(t("offer.scanTitle"), t("offer.scanHint"));
+    if (!text) return;
+    const offer = offerFromQr(text);
+    if (!offer) {
+      setWarning(t("offer.unknown"));
+      return;
+    }
+    await claimOffer(offer);
+  }
+
+  /** Waits until the main device sent the sealed keys, then opens the chats. */
+  async function waitForKeys(
+    session: { token: string; stop: boolean },
+    keys: Awaited<ReturnType<typeof SeresCrypto.newLinkKeyPair>>,
+    until: number,
+  ) {
     while (!session.stop) {
       await sleep(2000);
       if (session.stop) return;
@@ -990,6 +1051,12 @@
       event.preventDefault();
       startLinking().catch(() => (el("link-warning").textContent = t("common.requestFailed")));
     });
+    // A phone with a camera scans the QR code its main device shows instead.
+    if (typeof SeresQRScan !== "undefined" && SeresQRScan.available()) el("offer-scan-link").classList.remove("modal-hidden");
+    el("offer-scan-link").addEventListener("click", (event) => {
+      event.preventDefault();
+      scanOffer().catch(() => (el("link-warning").textContent = t("common.requestFailed")));
+    });
     el("link-back").addEventListener("click", (event) => {
       event.preventDefault();
       showPanel("login");
@@ -1089,6 +1156,12 @@
     if (params.get("invite")) setWarning(t("invite.loginHint"));
     if (params.get("join")) setWarning(t("groupInvite.loginHint"));
     if (params.get("link")) setWarning(t("link.openOnMain"));
+    const offer = params.get("offer");
+    if (offer) {
+      // Scanned with the phone camera: the offer is used once, keep it out of the history.
+      window.history.replaceState({}, document.title, window.location.pathname);
+      claimOffer(offer).catch(() => (el("link-warning").textContent = t("common.requestFailed")));
+    }
     if (reason === "keys") {
       setWarning(t("login.reloginKeys"));
     }

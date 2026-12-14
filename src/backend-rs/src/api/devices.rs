@@ -46,6 +46,10 @@ pub fn router() -> Router<AppState> {
         .route("/api/link/find", post(link_find))
         .route("/api/link/approve", post(link_approve))
         .route("/api/link/deny", post(link_deny))
+        .route("/api/link/offer", post(link_offer))
+        .route("/api/link/offer/status", post(link_offer_status))
+        .route("/api/link/offer/cancel", post(link_offer_cancel))
+        .route("/api/link/claim", post(link_claim))
 }
 
 fn iso_ago(seconds: i64) -> String {
@@ -624,13 +628,15 @@ async fn link_approve(
             .ok_or_else(bad)?;
         sanitized_sealed["trust"] = json!({"iv": trust_iv, "ct": trust_ct});
     }
+    // A QR code shown by the main device belongs to its account only.
     let done = crate::database::query(
-        "UPDATE device_links SET state='approved', user_id=?, sealed=? WHERE token_hash=? AND state='waiting' AND expires_at>?",
+        "UPDATE device_links SET state='approved', user_id=?, sealed=? WHERE token_hash=? AND state='waiting' AND expires_at>? AND (user_id IS NULL OR user_id=?)",
     )
     .bind(&me.id)
     .bind(sanitized_sealed.to_string())
     .bind(id)
     .bind(now_iso())
+    .bind(&me.id)
     .execute(&state.db)
     .await
     .map_err(|_| db_error())?;
@@ -660,6 +666,158 @@ async fn link_deny(
     .execute(&state.db)
     .await;
     Ok(json_ok(json!({})))
+}
+
+// The other way round: the main device shows a QR code and the new device
+// (a phone with a camera) scans it. The QR code only holds a one-time offer;
+// the new device answers it with its own public key and gets a fresh secret
+// token for picking up the keys, so a photo of the QR code is not enough to
+// get a session. The main device then compares the check number and seals the
+// keys exactly as in the usual way (link_approve).
+
+/// The main device asks for a QR code that a new device can scan.
+async fn link_offer(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
+    let me = me(&state, &headers).await?;
+    if !me.is_main() {
+        return Err(main_only());
+    }
+    if state.rate_limited(format!("link-offer:{}", me.id), 20, 600) {
+        return Err(ApiError::new(
+            "Too many attempts, please try again later",
+            StatusCode::TOO_MANY_REQUESTS,
+        ));
+    }
+    forget_old_requests(&state.db).await;
+    let offer = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+    let expires = (chrono::Utc::now() + chrono::Duration::seconds(LINK_SECONDS))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    for _ in 0..5 {
+        let code = new_code();
+        let inserted = crate::database::query(
+            "INSERT OR IGNORE INTO device_links(token_hash,code,pub,created_at,expires_at,user_id,state) VALUES(?,?,'',?,?,?,'offer')",
+        )
+        .bind(hash_token(&offer))
+        .bind(&code)
+        .bind(now_iso())
+        .bind(&expires)
+        .bind(&me.id)
+        .execute(&state.db)
+        .await
+        .map_err(|_| db_error())?;
+        if inserted.rows_affected() == 1 {
+            return Ok(json_ok(
+                json!({"offer": offer, "code": code, "expires_in": LINK_SECONDS}),
+            ));
+        }
+    }
+    Err(db_error())
+}
+
+/// Asked by the main device while it shows the QR code: has a device scanned it?
+async fn link_offer_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiResult<Response> {
+    let me = me(&state, &headers).await?;
+    if !me.is_main() {
+        return Err(main_only());
+    }
+    let code = str_field(&body, "code", 20)?;
+    let row = crate::database::query(
+        "SELECT * FROM device_links WHERE code=? AND user_id=? AND expires_at>? AND state IN ('offer','waiting')",
+    )
+    .bind(code)
+    .bind(&me.id)
+    .bind(now_iso())
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| db_error())?
+    .ok_or_else(|| ApiError::new("This code has expired", StatusCode::GONE))?;
+    let link_state: String = row.try_get("state").unwrap_or_default();
+    if link_state == "offer" {
+        return Ok(json_ok(json!({"state": "waiting"})));
+    }
+    Ok(json_ok(json!({
+        "state": "scanned",
+        "id": row.try_get::<String, _>("token_hash").unwrap_or_default(),
+        "pub": row.try_get::<String, _>("pub").unwrap_or_default(),
+        "user_agent": row.try_get::<Option<String>, _>("user_agent").ok().flatten(),
+        "created_at": row.try_get::<String, _>("created_at").unwrap_or_default(),
+    })))
+}
+
+/// The main device closed the QR code before anyone scanned it.
+async fn link_offer_cancel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiResult<Response> {
+    let me = me(&state, &headers).await?;
+    let code = str_field(&body, "code", 20)?;
+    let _ = crate::database::query(
+        "DELETE FROM device_links WHERE code=? AND user_id=? AND state='offer'",
+    )
+    .bind(code)
+    .bind(&me.id)
+    .execute(&state.db)
+    .await;
+    Ok(json_ok(json!({})))
+}
+
+/// The new device scanned the main device's QR code: it sends its public key
+/// and gets its own secret token for /api/link/status (only once per QR code).
+async fn link_claim(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiResult<Response> {
+    let ip = super::client_ip(&headers, peer);
+    if state.rate_limited(format!("link-start:{ip}"), 10, 600) {
+        return Err(ApiError::new(
+            "Too many attempts, please try again later",
+            StatusCode::TOO_MANY_REQUESTS,
+        ));
+    }
+    let offer = str_field(&body, "offer", 256)?;
+    let public = b64_field(&body, "pub", 200)?;
+    let token = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
+    let row = crate::database::query(
+        "SELECT code,expires_at FROM device_links WHERE token_hash=? AND state='offer' AND expires_at>?",
+    )
+    .bind(hash_token(offer))
+    .bind(now_iso())
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| db_error())?;
+    let wrong = || ApiError::new("This code is wrong or has expired", StatusCode::NOT_FOUND);
+    let row = row.ok_or_else(wrong)?;
+    let taken = crate::database::query(
+        "UPDATE device_links SET token_hash=?, pub=?, user_agent=?, created_at=?, state='waiting' WHERE token_hash=? AND state='offer' AND expires_at>?",
+    )
+    .bind(hash_token(&token))
+    .bind(public)
+    .bind(user_agent(&headers))
+    .bind(now_iso())
+    .bind(hash_token(offer))
+    .bind(now_iso())
+    .execute(&state.db)
+    .await
+    .map_err(|_| db_error())?;
+    if taken.rows_affected() == 0 {
+        return Err(wrong());
+    }
+    let code: String = row.try_get("code").unwrap_or_default();
+    let expires: String = row.try_get("expires_at").unwrap_or_default();
+    let left = chrono::DateTime::parse_from_rfc3339(&expires)
+        .map(|t| (t.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_seconds())
+        .unwrap_or(LINK_SECONDS)
+        .clamp(0, LINK_SECONDS);
+    Ok(json_ok(
+        json!({"token": token, "code": code, "expires_in": left}),
+    ))
 }
 
 #[cfg(test)]
@@ -812,6 +970,221 @@ mod tests {
         assert_eq!(
             axum::response::IntoResponse::into_response(err).status(),
             StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+
+    async fn body_json(resp: Response) -> Value {
+        serde_json::from_slice(&to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn offer_qr_is_claimed_once_and_only_its_account_approves_it() {
+        let (_fix, state) = Fixture::new().await;
+        for (id, name, tok) in [("u1", "alice", "main-offer"), ("u2", "bob", "main-other")] {
+            crate::database::query("INSERT INTO users(id,username,enc_private) VALUES(?,?,'enc')")
+                .bind(id)
+                .bind(name)
+                .execute(&state.db)
+                .await
+                .unwrap();
+            crate::database::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,?,'2999-01-01T00:00:00Z',?,1)")
+                .bind(hash_token(tok))
+                .bind(id)
+                .bind(now_iso())
+                .execute(&state.db)
+                .await
+                .unwrap();
+            crate::database::query("UPDATE users SET main_session=? WHERE id=?")
+                .bind(hash_token(tok))
+                .bind(id)
+                .execute(&state.db)
+                .await
+                .unwrap();
+        }
+        let cookie = |tok: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::COOKIE,
+                format!("sessioncookie={tok}").parse().unwrap(),
+            );
+            headers
+        };
+        let peer: SocketAddr = "198.51.100.20:1234".parse().unwrap();
+
+        // Without a login there is no QR code.
+        let err = link_offer(State(state.clone()), HeaderMap::new())
+            .await
+            .unwrap_err();
+        let resp = axum::response::IntoResponse::into_response(err);
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        let offer = body_json(
+            link_offer(State(state.clone()), cookie("main-offer"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let offer_token = offer["offer"].as_str().unwrap().to_string();
+        let code = offer["code"].as_str().unwrap().to_string();
+
+        // Not scanned yet; the other account does not see it.
+        let status = body_json(
+            link_offer_status(
+                State(state.clone()),
+                cookie("main-offer"),
+                Json(json!({"code": code})),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status["state"], "waiting");
+        let err = link_offer_status(
+            State(state.clone()),
+            cookie("main-other"),
+            Json(json!({"code": code})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            axum::response::IntoResponse::into_response(err).status(),
+            StatusCode::GONE
+        );
+
+        // The QR code itself does not pick up anything.
+        let resp = link_status(
+            State(state.clone()),
+            ConnectInfo(peer),
+            HeaderMap::new(),
+            Json(json!({"token": offer_token})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(body_json(resp).await["state"], "waiting");
+
+        // The phone scans it and gets its own token, only once.
+        let claimed = body_json(
+            link_claim(
+                State(state.clone()),
+                ConnectInfo(peer),
+                HeaderMap::new(),
+                Json(json!({"offer": offer_token, "pub": "cGhvbmUta2V5"})),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        let phone_token = claimed["token"].as_str().unwrap().to_string();
+        assert_ne!(phone_token, offer_token);
+        assert_eq!(claimed["code"], code.as_str());
+        let err = link_claim(
+            State(state.clone()),
+            ConnectInfo(peer),
+            HeaderMap::new(),
+            Json(json!({"offer": offer_token, "pub": "b3RoZXIta2V5"})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            axum::response::IntoResponse::into_response(err).status(),
+            StatusCode::NOT_FOUND
+        );
+        let resp = link_status(
+            State(state.clone()),
+            ConnectInfo(peer),
+            HeaderMap::new(),
+            Json(json!({"token": offer_token})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            axum::response::IntoResponse::into_response(resp).status(),
+            StatusCode::GONE
+        );
+
+        // The main device sees the phone's key.
+        let status = body_json(
+            link_offer_status(
+                State(state.clone()),
+                cookie("main-offer"),
+                Json(json!({"code": code})),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status["state"], "scanned");
+        assert_eq!(status["pub"], "cGhvbmUta2V5");
+        let id = status["id"].as_str().unwrap().to_string();
+
+        let sealed = json!({"id": id, "sealed": {"epub": "e", "iv": "i", "ct": "c"}});
+        // Another account's main device can't approve it.
+        let err = link_approve(
+            State(state.clone()),
+            cookie("main-other"),
+            Json(sealed.clone()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            axum::response::IntoResponse::into_response(err).status(),
+            StatusCode::NOT_FOUND
+        );
+        link_approve(State(state.clone()), cookie("main-offer"), Json(sealed))
+            .await
+            .unwrap();
+        let resp = link_status(
+            State(state.clone()),
+            ConnectInfo(peer),
+            HeaderMap::new(),
+            Json(json!({"token": phone_token})),
+        )
+        .await
+        .unwrap();
+        let data = body_json(resp).await;
+        assert_eq!(data["state"], "approved");
+        assert_eq!(data["sealed"]["ct"], "c");
+    }
+
+    #[tokio::test]
+    async fn offer_can_be_cancelled_before_scanning() {
+        let (_fix, state) = Fixture::new().await;
+        crate::database::query(
+            "INSERT INTO users(id,username,enc_private) VALUES('u1','alice','enc')",
+        )
+        .execute(&state.db)
+        .await
+        .unwrap();
+        crate::database::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,'u1','2999-01-01T00:00:00Z',?,1)")
+            .bind(hash_token("main-cancel"))
+            .bind(now_iso())
+            .execute(&state.db)
+            .await
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, "sessioncookie=main-cancel".parse().unwrap());
+        let offer = body_json(
+            link_offer(State(state.clone()), headers.clone())
+                .await
+                .unwrap(),
+        )
+        .await;
+        let code = offer["code"].as_str().unwrap().to_string();
+        link_offer_cancel(State(state.clone()), headers, Json(json!({"code": code})))
+            .await
+            .unwrap();
+        let peer: SocketAddr = "198.51.100.21:1234".parse().unwrap();
+        let err = link_claim(
+            State(state.clone()),
+            ConnectInfo(peer),
+            HeaderMap::new(),
+            Json(json!({"offer": offer["offer"], "pub": "cGhvbmUta2V5"})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            axum::response::IntoResponse::into_response(err).status(),
+            StatusCode::NOT_FOUND
         );
     }
 
