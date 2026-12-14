@@ -133,6 +133,7 @@ async fn main() -> Result<()> {
     db::import_legacy(&pool, &data_dir).await?;
     db::migrate_binary_files(&pool, &data_dir).await?;
     db::ensure_server_secret(&pool).await?;
+    db::keep_sessions_forever(&pool).await?;
     api::push::ensure_vapid_key(&pool).await?;
     tokio::spawn(api::chats::scheduled_loop(pool.clone()));
     heartbeat::start();

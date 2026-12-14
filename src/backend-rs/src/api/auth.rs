@@ -24,7 +24,13 @@ use std::{
 };
 use uuid::Uuid;
 
-pub(crate) const SESSION_DAYS: i64 = 90;
+/// Approved sessions never expire: a device stays signed in until it signs
+/// out or is removed in the device list. Losing the main device's session
+/// would otherwise mean resetting the account.
+pub(crate) const SESSION_NEVER_EXPIRES: &str = "9999-12-31T23:59:59Z";
+/// Browsers cap cookie lifetimes at 400 days, so the login cookie is sent
+/// again with every `/api/me` and keeps moving forward while the device is used.
+const COOKIE_DAYS: i64 = 400;
 const DEFAULT_KDF_ITERATIONS: i64 = 600_000;
 const MIN_KDF_ITERATIONS: i64 = 100_000;
 const MAX_KDF_ITERATIONS: i64 = 5_000_000;
@@ -399,7 +405,7 @@ fn login_cookie(response: &mut Response, token: &str, headers: &HeaderMap, persi
     let secure = super::is_https(headers);
     let mut cookie = format!("{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/");
     if persistent {
-        cookie.push_str(&format!("; Max-Age={}", SESSION_DAYS * 24 * 3600));
+        cookie.push_str(&format!("; Max-Age={}", COOKIE_DAYS * 24 * 3600));
     }
     if secure {
         cookie.push_str("; Secure");
@@ -1082,7 +1088,7 @@ pub(crate) async fn create_session(
     };
     let approved = main.is_none();
     let expires = if approved {
-        iso_after(SESSION_DAYS * 24 * 60 * 60)
+        SESSION_NEVER_EXPIRES.to_owned()
     } else {
         iso_after(super::devices::PENDING_SECONDS)
     };
@@ -1259,7 +1265,14 @@ async fn auth_cookie(State(state): State<AppState>, headers: HeaderMap) -> Respo
 
 async fn me(State(state): State<AppState>, headers: HeaderMap) -> Response {
     match require_user(&state, &headers).await {
-        Ok(user) => json_ok(json!({"user":own_user(&user)})),
+        Ok(user) => {
+            let mut response = json_ok(json!({"user":own_user(&user)}));
+            // Renew the cookie so the browser and the apps never drop it.
+            if let Some(token) = cookie_value(&headers, SESSION_COOKIE) {
+                login_cookie(&mut response, &token, &headers, true);
+            }
+            response
+        }
         Err(e) => axum::response::IntoResponse::into_response(e),
     }
 }
@@ -1886,6 +1899,67 @@ mod tests {
         assert!(!email_valid("a@b.com,c@d.com"));
         assert!(!email_valid("\"alice\"@example.com"));
         assert!(!email_valid("alice\r\n@example.com"));
+    }
+
+    #[tokio::test]
+    async fn approved_sessions_never_expire_and_me_renews_the_cookie() {
+        let (state, path) = test_state().await;
+        let user_id = Uuid::new_v4().to_string();
+        crate::database::query(
+            "INSERT INTO users(id,email,username,passwd,auth_version) VALUES(?,?,?,?,1)",
+        )
+        .bind(&user_id)
+        .bind("forever@example.com")
+        .bind("foreveruser")
+        .bind("hash")
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+        let resp = create_session(&state, &user_id, &HeaderMap::new(), json!({}), false).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let login_cookie = resp
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find(|v| v.starts_with(SESSION_COOKIE))
+            .unwrap()
+            .to_owned();
+        assert!(login_cookie.contains(&format!("Max-Age={}", COOKIE_DAYS * 24 * 3600)));
+        let expires_at: String = crate::database::query_scalar(
+            "SELECT expires_at FROM user_sessions WHERE user_id=? AND approved=1",
+        )
+        .bind(&user_id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(expires_at, SESSION_NEVER_EXPIRES);
+
+        let token = login_cookie
+            .split(';')
+            .next()
+            .unwrap()
+            .trim_start_matches(&format!("{SESSION_COOKIE}="))
+            .to_owned();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{SESSION_COOKIE}={token}")).unwrap(),
+        );
+        let resp = me(State(state.clone()), headers).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            resp.headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .any(|v| v.starts_with(&format!("{SESSION_COOKIE}={token};"))
+                    && v.contains("Max-Age="))
+        );
+
+        state.db.close().await;
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]

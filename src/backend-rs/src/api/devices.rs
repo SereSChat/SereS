@@ -331,11 +331,11 @@ async fn approve(
     let now = now_iso();
     let cutoff = iso_ago(PENDING_SECONDS);
     let done = if allow {
-        let extended = super::auth::iso_after(super::auth::SESSION_DAYS * 24 * 60 * 60);
+        let extended = super::auth::SESSION_NEVER_EXPIRES;
         crate::database::query(
             "UPDATE user_sessions SET approved=1, expires_at=? WHERE token_hash=? AND user_id=? AND approved=0 AND created_at>=? AND expires_at>?",
         )
-        .bind(&extended)
+        .bind(extended)
         .bind(target)
         .bind(&me.id)
         .bind(&cutoff)

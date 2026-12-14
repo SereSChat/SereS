@@ -548,6 +548,20 @@ pub async fn ensure_server_secret(pool: &Db) -> Result<()> {
     Ok(())
 }
 
+/// Sessions used to expire after 90 days. Approved sessions that are still
+/// valid now never expire (see `SESSION_NEVER_EXPIRES`).
+pub async fn keep_sessions_forever(pool: &Db) -> Result<()> {
+    crate::database::query(
+        "UPDATE user_sessions SET expires_at=? WHERE approved=1 AND expires_at>? AND expires_at<?",
+    )
+    .bind(crate::api::auth::SESSION_NEVER_EXPIRES)
+    .bind(crate::api::auth::now_iso())
+    .bind(crate::api::auth::SESSION_NEVER_EXPIRES)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Imports the previous JSON/per-chat SQLite format once, without deleting the
 /// original files. Data remains end-to-end encrypted exactly as before.
 pub async fn import_legacy(pool: &Db, data_dir: &Path) -> Result<()> {
@@ -1024,6 +1038,54 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn valid_approved_sessions_are_kept_forever() {
+        let fixture = Fixture::new();
+        let pool = connect(&fixture.0.join("users.db")).await.unwrap();
+        crate::database::query("INSERT INTO users(id,username) VALUES('u1','alice')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        crate::database::query(
+            "INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES
+             ('valid','u1','2999-01-01T00:00:00Z','now',1),
+             ('expired','u1','2000-01-01T00:00:00Z','now',1),
+             ('pending','u1','2999-01-01T00:00:00Z','now',0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        keep_sessions_forever(&pool).await.unwrap();
+
+        let rows: Vec<(String, String)> = crate::database::query(
+            "SELECT token_hash,expires_at FROM user_sessions ORDER BY token_hash",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row.try_get("token_hash").unwrap(),
+                row.try_get("expires_at").unwrap(),
+            )
+        })
+        .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("expired".to_owned(), "2000-01-01T00:00:00Z".to_owned()),
+                ("pending".to_owned(), "2999-01-01T00:00:00Z".to_owned()),
+                (
+                    "valid".to_owned(),
+                    crate::api::auth::SESSION_NEVER_EXPIRES.to_owned()
+                ),
+            ]
+        );
         pool.close().await;
     }
 
