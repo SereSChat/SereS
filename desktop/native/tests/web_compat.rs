@@ -187,6 +187,10 @@ fn opens_keys_the_browser_sealed_for_a_new_device() {
         link_check_code(&device.public),
         s(&f, &["link", "check_code"])
     );
+    assert_eq!(
+        link_check_code_long(&device.public),
+        s(&f, &["link", "check_code_long"])
+    );
     let alice = public(&f, "alice");
     for key in ["sealed", "sealed_v2"] {
         let sealed: SealedIdentity = serde_json::from_value(f["link"][key].clone()).unwrap();
