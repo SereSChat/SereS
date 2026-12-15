@@ -1,6 +1,6 @@
 pub(crate) mod admin;
 mod apns;
-mod auth;
+pub(crate) mod auth;
 mod auth_extra;
 mod avatars;
 mod calls;

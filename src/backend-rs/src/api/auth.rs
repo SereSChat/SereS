@@ -24,7 +24,18 @@ use std::{
 };
 use uuid::Uuid;
 
-pub(crate) const SESSION_DAYS: i64 = 90;
+/// Approved sessions end only after this many days without any use: every
+/// request moves the expiry forward, so a device in use stays signed in
+/// (losing the main device's session would mean resetting the account),
+/// while abandoned devices still age out and get cleaned up. The login
+/// cookie lives as long (400 days is the browser maximum) and is sent again
+/// with every `/api/me`.
+pub(crate) const SESSION_DAYS: i64 = 400;
+
+/// Expiry of an approved session used right now.
+pub(crate) fn session_expiry() -> String {
+    iso_after(SESSION_DAYS * 24 * 60 * 60)
+}
 const DEFAULT_KDF_ITERATIONS: i64 = 600_000;
 const MIN_KDF_ITERATIONS: i64 = 100_000;
 const MAX_KDF_ITERATIONS: i64 = 5_000_000;
@@ -73,10 +84,12 @@ pub(crate) async fn current_user(state: &AppState, headers: &HeaderMap) -> Optio
             .get(header::USER_AGENT)
             .and_then(|v| v.to_str().ok())
             .map(|v| v.chars().take(300).collect::<String>());
+        // Using the device also keeps its session alive (sliding expiry).
         let _ = crate::database::query(
-            "UPDATE user_sessions SET last_seen=?, user_agent=COALESCE(NULLIF(user_agent,''),?) WHERE token_hash=?",
+            "UPDATE user_sessions SET last_seen=?, expires_at=?, user_agent=COALESCE(NULLIF(user_agent,''),?) WHERE token_hash=?",
         )
             .bind(now_iso())
+            .bind(session_expiry())
             .bind(user_agent)
             .bind(&token_hash)
             .execute(&state.db)
@@ -1091,7 +1104,7 @@ pub(crate) async fn create_session(
     };
     let approved = main.is_none();
     let expires = if approved {
-        iso_after(SESSION_DAYS * 24 * 60 * 60)
+        session_expiry()
     } else {
         iso_after(super::devices::PENDING_SECONDS)
     };
@@ -1268,7 +1281,14 @@ async fn auth_cookie(State(state): State<AppState>, headers: HeaderMap) -> Respo
 
 pub(crate) async fn me(State(state): State<AppState>, headers: HeaderMap) -> Response {
     match require_user(&state, &headers).await {
-        Ok(user) => json_ok(json!({"user":own_user(&user)})),
+        Ok(user) => {
+            let mut response = json_ok(json!({"user":own_user(&user)}));
+            // Renew the cookie so the browser and the apps never drop it.
+            if let Some(token) = cookie_value(&headers, SESSION_COOKIE) {
+                login_cookie(&mut response, &token, &headers, true);
+            }
+            response
+        }
         Err(e) => axum::response::IntoResponse::into_response(e),
     }
 }
@@ -1898,6 +1918,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn approved_sessions_slide_and_me_renews_the_cookie() {
+        let (state, path) = test_state().await;
+        let user_id = Uuid::new_v4().to_string();
+        crate::database::query(
+            "INSERT INTO users(id,email,username,passwd,auth_version) VALUES(?,?,?,?,1)",
+        )
+        .bind(&user_id)
+        .bind("forever@example.com")
+        .bind("foreveruser")
+        .bind("hash")
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+        let resp = create_session(&state, &user_id, &HeaderMap::new(), json!({}), false).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let login_cookie = resp
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .find(|v| v.starts_with(SESSION_COOKIE))
+            .unwrap()
+            .to_owned();
+        assert!(login_cookie.contains(&format!("Max-Age={}", SESSION_DAYS * 24 * 3600)));
+        let expires_at: String = crate::database::query_scalar(
+            "SELECT expires_at FROM user_sessions WHERE user_id=? AND approved=1",
+        )
+        .bind(&user_id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert!(expires_at > iso_after((SESSION_DAYS - 1) * 24 * 60 * 60));
+        assert!(expires_at <= session_expiry());
+
+        let token = login_cookie
+            .split(';')
+            .next()
+            .unwrap()
+            .trim_start_matches(&format!("{SESSION_COOKIE}="))
+            .to_owned();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{SESSION_COOKIE}={token}")).unwrap(),
+        );
+        // A device last used a while ago: using it moves the expiry forward.
+        crate::database::query(
+            "UPDATE user_sessions SET last_seen=?, expires_at=? WHERE user_id=? AND approved=1",
+        )
+        .bind(iso_after(-60))
+        .bind(iso_after(10 * 24 * 60 * 60))
+        .bind(&user_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+        let resp = me(State(state.clone()), headers).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let slid: String = crate::database::query_scalar(
+            "SELECT expires_at FROM user_sessions WHERE user_id=? AND approved=1",
+        )
+        .bind(&user_id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert!(slid > iso_after((SESSION_DAYS - 1) * 24 * 60 * 60));
+        assert!(
+            resp.headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .any(|v| v.starts_with(&format!("{SESSION_COOKIE}={token};"))
+                    && v.contains("Max-Age="))
+        );
+
+        state.db.close().await;
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
     async fn create_session_gives_pending_15_min_expiry() {
         let (state, path) = test_state().await;
         let user_id = Uuid::new_v4().to_string();
@@ -1938,7 +2038,7 @@ mod tests {
         .unwrap();
         assert!(
             expires_at <= iso_after(16 * 60),
-            "pending session expires_at {expires_at} should be ~15 mins, not 90 days"
+            "pending session expires_at {expires_at} should be ~15 mins, not {SESSION_DAYS} days"
         );
 
         state.db.close().await;
