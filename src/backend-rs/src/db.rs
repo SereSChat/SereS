@@ -548,15 +548,16 @@ pub async fn ensure_server_secret(pool: &Db) -> Result<()> {
     Ok(())
 }
 
-/// Sessions used to expire after 90 days. Approved sessions that are still
-/// valid now never expire (see `SESSION_NEVER_EXPIRES`).
-pub async fn keep_sessions_forever(pool: &Db) -> Result<()> {
+/// Sessions used to expire 90 days after login. Approved sessions that are
+/// still valid get the new sliding expiry (`SESSION_DAYS` from now) at once.
+pub async fn extend_valid_sessions(pool: &Db) -> Result<()> {
+    let expiry = crate::api::auth::session_expiry();
     crate::database::query(
         "UPDATE user_sessions SET expires_at=? WHERE approved=1 AND expires_at>? AND expires_at<?",
     )
-    .bind(crate::api::auth::SESSION_NEVER_EXPIRES)
+    .bind(&expiry)
     .bind(crate::api::auth::now_iso())
-    .bind(crate::api::auth::SESSION_NEVER_EXPIRES)
+    .bind(&expiry)
     .execute(pool)
     .await?;
     Ok(())
@@ -1042,7 +1043,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn valid_approved_sessions_are_kept_forever() {
+    async fn valid_approved_sessions_get_the_sliding_expiry() {
         let fixture = Fixture::new();
         let pool = connect(&fixture.0.join("users.db")).await.unwrap();
         crate::database::query("INSERT INTO users(id,username) VALUES('u1','alice')")
@@ -1051,15 +1052,21 @@ mod tests {
             .unwrap();
         crate::database::query(
             "INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES
-             ('valid','u1','2999-01-01T00:00:00Z','now',1),
+             ('valid','u1','2001-01-01T00:00:00Z','now',1),
              ('expired','u1','2000-01-01T00:00:00Z','now',1),
              ('pending','u1','2999-01-01T00:00:00Z','now',0)",
         )
         .execute(&pool)
         .await
         .unwrap();
+        // Still valid, but would end in 10 days under the old 90-day rule.
+        crate::database::query("UPDATE user_sessions SET expires_at=? WHERE token_hash='valid'")
+            .bind(crate::api::auth::iso_after(10 * 24 * 60 * 60))
+            .execute(&pool)
+            .await
+            .unwrap();
 
-        keep_sessions_forever(&pool).await.unwrap();
+        extend_valid_sessions(&pool).await.unwrap();
 
         let rows: Vec<(String, String)> = crate::database::query(
             "SELECT token_hash,expires_at FROM user_sessions ORDER BY token_hash",
@@ -1076,15 +1083,17 @@ mod tests {
         })
         .collect();
         assert_eq!(
-            rows,
-            vec![
-                ("expired".to_owned(), "2000-01-01T00:00:00Z".to_owned()),
-                ("pending".to_owned(), "2999-01-01T00:00:00Z".to_owned()),
-                (
-                    "valid".to_owned(),
-                    crate::api::auth::SESSION_NEVER_EXPIRES.to_owned()
-                ),
-            ]
+            rows[0],
+            ("expired".to_owned(), "2000-01-01T00:00:00Z".to_owned())
+        );
+        assert_eq!(
+            rows[1],
+            ("pending".to_owned(), "2999-01-01T00:00:00Z".to_owned())
+        );
+        assert_eq!(rows[2].0, "valid");
+        assert!(
+            rows[2].1
+                > crate::api::auth::iso_after((crate::api::auth::SESSION_DAYS - 1) * 24 * 60 * 60)
         );
         pool.close().await;
     }
