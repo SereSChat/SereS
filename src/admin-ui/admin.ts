@@ -33,6 +33,8 @@ const ACTIONS: Record<string, string> = {
   user_delete: "Nutzer gelöscht",
   group_delete: "Gruppe gelöscht",
   system_cleanup: "Aufgeräumt",
+  store_check: "Store-Version abgefragt",
+  store_release: "Store-Version sofort freigegeben",
   report_update: "Meldung bearbeitet",
   report_delete: "Meldung gelöscht",
 };
@@ -1006,8 +1008,70 @@ function check(label: string, ok: boolean, detail: string): HTMLDivElement {
   return row;
 }
 
+/// Card: which Windows app version the Microsoft Store has live, and a button
+/// that asks the Store now.
+function storeCard(store: Json | null): HTMLDivElement {
+  const box = el("div", null, "card");
+  box.append(el("h2", "Microsoft Store (Windows-App)"));
+  if (!store) {
+    box.append(el("p", "Konnte nicht geladen werden.", "muted"));
+    return box;
+  }
+  const status = el("div", null, "check-list");
+  const live = store.store_version ? String(store.store_version) : "";
+  const grace = Number(store.grace_hours ?? 1);
+  status.append(
+    check("Automatische Abfrage", !!store.enabled && !!store.configured,
+      !store.enabled ? "aus (SERES_MSSTORE_CHECK=0)" : store.configured ? `alle ${store.check_every_minutes} Min. und nach jedem Neustart` : "version.json ohne msstore.identity"),
+    check("Schonfrist für neue Versionen", grace > 0, grace > 0 ? `${num(grace)} Std. (SERES_MSSTORE_GRACE_HOURS)` : "aus"),
+    check("Letzte Abfrage", !!store.checked_at && !store.error,
+      store.checked_at ? (store.error ? `fehlgeschlagen ${ago(store.checked_at)}` : ago(store.checked_at)) : "noch nie"),
+  );
+  const rows: [string, string][] = [
+    ["Version im Store", live || "–"],
+    ["Version in version.json", store.file_version || "–"],
+  ];
+  if (store.releases_at) rows.push(["Pflicht ab", when(store.releases_at)]);
+  if (store.manual_version) rows.push(["Von Hand (SERES_MSSTORE_VERSION)", String(store.manual_version)]);
+  rows.push(["Apps müssen haben", store.effective_version || "–"]);
+  if (store.product) rows.push(["Produkt", String(store.product)]);
+  if (store.checked_at) rows.push(["Abgefragt am", when(store.checked_at)]);
+  const parts: HTMLElement[] = [status, info(rows)];
+  if (store.error) parts.push(el("p", `Fehler: ${store.error}`, "muted tiny"));
+  if (store.releases_at) parts.push(el("p", `Version ${live} ist neu im Store. Bis ${when(store.releases_at)} zeigt die App nur „Neue Version erhältlich“ mit „Später“, danach ist das Update Pflicht.`, "muted tiny"));
+  if (store.manual_version) parts.push(el("p", "SERES_MSSTORE_VERSION ist gesetzt und gilt statt der Abfrage.", "muted tiny"));
+  const checkButton = button("Jetzt im Store abfragen", "", async () => {
+    checkButton.disabled = true;
+    await run(async () => {
+      const r = await api("/api/admin/store/check", {});
+      if (r.error) toast(`Store-Abfrage fehlgeschlagen: ${r.error}`);
+      else toast(`Store-Version: ${r.store_version || "–"}. Der Chat-Server übernimmt sie in höchstens ${r.sync_seconds || 30} Sekunden.`);
+      box.replaceWith(storeCard(r));
+    });
+    checkButton.disabled = false;
+  }, "storefront");
+  checkButton.disabled = !store.enabled || !store.configured;
+  const actions = el("div", null, "actions");
+  actions.append(checkButton);
+  if (store.releases_at) {
+    actions.append(button("Sofort zur Pflicht machen", "", async () => {
+      if (await ask("Sofort Pflicht?", `Alle Store-Apps älter als ${live} werden gesperrt, bis sie aktualisiert sind. Mach das nur, wenn der Store die neue Version schon überall anbietet.`, null, "Pflicht machen", true) === null) return;
+      await run(async () => {
+        const r = await api("/api/admin/store/release", {});
+        toast(`Version ${r.live_version || live} ist jetzt Pflicht (in höchstens ${r.sync_seconds || 30} Sekunden).`);
+        box.replaceWith(storeCard(r));
+      });
+    }, "priority_high"));
+  }
+  box.append(...parts, actions);
+  return box;
+}
+
 async function loadSystem(): Promise<void> {
-  const s = await api("/api/admin/system");
+  const [s, store] = await Promise.all([
+    api("/api/admin/system"),
+    api("/api/admin/store").catch(() => null),
+  ]);
   const card = (title: string, ...children: HTMLElement[]) => {
     const box = el("div", null, "card");
     box.append(el("h2", title), ...children);
@@ -1062,6 +1126,7 @@ async function loadSystem(): Promise<void> {
       ["Nutzer mit Authenticator", num(s.totp_users)],
       ["Push-Geräte", num(s.push_devices)],
     ])),
+    storeCard(store),
     card("Aufräumen", cleanup, cleanButton),
   );
 }

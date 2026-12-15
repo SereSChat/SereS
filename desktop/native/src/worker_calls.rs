@@ -139,7 +139,7 @@ impl Worker {
                     tf("call.incoming", &[("name", &caller)])
                 };
                 if self.settings.notifications {
-                    platform::notify("SereS", &text, &call.chat_id);
+                    platform::notify("SereS", &text, &call.chat_id, None);
                 }
             }
         }

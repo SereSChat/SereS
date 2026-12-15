@@ -5,7 +5,7 @@ mod auth_extra;
 mod avatars;
 mod calls;
 pub(crate) mod chats;
-mod desktop;
+pub mod desktop;
 pub(crate) mod devices;
 mod email_verify;
 mod keys;

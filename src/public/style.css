@@ -5490,6 +5490,14 @@ body.bright-body .skeleton-bubble::after {
   overflow-y: auto;
 }
 
+/* Holding "Send" opens "send later": no text selection or iOS callout. */
+#send-btn {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+  touch-action: manipulation;
+}
+
 /* Facts about SereS on the loading screen (facts.js). */
 .splash-fact {
   max-width: min(440px, 86vw);

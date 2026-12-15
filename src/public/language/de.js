@@ -672,7 +672,7 @@ window.SeresLang.de = {
   "facts.4": "„Jetzt mitschneiden, später knacken“ klappt bei SereS nicht: Ein Angreifer müsste zwei verschiedene Verfahren gleichzeitig brechen.",
   "facts.5": "Jede Nachricht ist signiert. So siehst du, wer sie wirklich geschrieben hat.",
   "facts.6": "SereS merkt sich den Schlüssel jedes Kontakts und warnt dich, wenn er sich plötzlich ändert.",
-  "facts.7": "Beim Koppeln per QR-Code steckt der Schlüssel im Teil des Links nach dem #. Diesen Teil schickt der Browser nie an den Server.",
+  "facts.7": "Beim Koppeln per Web-Link steht der Fingerabdruck des Schlüssels hinter dem #. Diesen Teil schickt der Browser nie an den Server. So prüft das Hauptgerät, dass niemand den Schlüssel ausgetauscht hat.",
   "facts.8": "Push-Benachrichtigungen verraten nur, wer dir geschrieben hat, nie was.",
   "facts.9": "Anrufe und Videoanrufe laufen direkt von Gerät zu Gerät, wann immer das Netz es zulässt.",
   "facts.10": "Der SereS-Server ist in Rust geschrieben, einer Sprache, die ganze Arten von Speicherfehlern ausschließt.",

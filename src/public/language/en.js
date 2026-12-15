@@ -672,7 +672,7 @@ window.SeresLang.en = {
   "facts.4": "\"Record now, crack later\" does not work on SereS: an attacker would have to break two different methods at once.",
   "facts.5": "Every message is signed, so you can tell who really wrote it.",
   "facts.6": "SereS remembers the key of each contact and warns you if it suddenly changes.",
-  "facts.7": "When you link a device by QR code, the key sits in the part of the link after the #. Browsers never send that part to the server.",
+  "facts.7": "When you link a device with the web link, the key's fingerprint sits after the #. Browsers never send that part to the server, so the main device can check that nobody swapped the key.",
   "facts.8": "Push notifications only say who wrote to you, never what they wrote.",
   "facts.9": "Calls and video calls go straight from device to device whenever the network allows it.",
   "facts.10": "The SereS server is written in Rust, a language that rules out whole classes of memory bugs.",

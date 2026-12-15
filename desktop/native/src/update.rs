@@ -16,6 +16,13 @@
 //! The Microsoft Store build (`--features store`) never downloads anything:
 //! it follows `msstore.version` (the server fills in the version that is live
 //! in the Store) and opens `msstore.url` in the Store app.
+//!
+//! Grace period: the Store's catalogue shows a new version before the Store
+//! offers it on every PC. The server therefore keeps `msstore.version` at the
+//! old version for a while (default 1 h, `SERES_MSSTORE_GRACE_HOURS`) and sends the new one as `latest`,
+//! with `required_at` (when it becomes required). Meanwhile the app only
+//! shows "A new version is available" with "Later"; after `required_at` the
+//! server raises `version` and the app is locked as before.
 
 use std::{io::Read, time::Duration};
 
@@ -38,6 +45,21 @@ pub struct Release {
     /// Store build: the Store page to open instead of a download.
     #[serde(default, rename = "url")]
     pub store_url: Option<String>,
+    /// A newer version that is offered but not required yet.
+    #[serde(default)]
+    pub latest: Option<String>,
+    /// When `latest` becomes required (RFC 3339).
+    #[serde(default)]
+    pub required_at: Option<String>,
+}
+
+/// What the server's version file means for this app.
+#[derive(Debug, Clone)]
+pub enum Found {
+    /// Locked until updated.
+    Required(Release),
+    /// A popup with "Later"; `release.version` is the offered version.
+    Offered(Release),
 }
 
 #[derive(Deserialize)]
@@ -60,11 +82,27 @@ fn client() -> reqwest::Result<reqwest::blocking::Client> {
 }
 
 /// What the server's version file means for this version.
-pub fn required(file: &str, current: &str) -> Option<Release> {
-    required_for(file, current, cfg!(feature = "store"))
+#[cfg(test)]
+fn required(file: &str, current: &str) -> Option<Release> {
+    match found(file, current)? {
+        Found::Required(release) => Some(release),
+        Found::Offered(_) => None,
+    }
 }
 
+pub fn found(file: &str, current: &str) -> Option<Found> {
+    found_for(file, current, cfg!(feature = "store"))
+}
+
+#[cfg(test)]
 fn required_for(file: &str, current: &str, store: bool) -> Option<Release> {
+    match found_for(file, current, store)? {
+        Found::Required(release) => Some(release),
+        Found::Offered(_) => None,
+    }
+}
+
+fn found_for(file: &str, current: &str, store: bool) -> Option<Found> {
     let parsed: VersionFile = serde_json::from_str(file).ok()?;
     let release = if store {
         parsed.msstore?
@@ -74,10 +112,16 @@ fn required_for(file: &str, current: &str, store: bool) -> Option<Release> {
     let wanted = release.version.trim();
     // Only a newer version locks the app, never an older one (for example
     // the Store build while the Store still has the old app).
-    if wanted.is_empty() || !newer(wanted, current) {
-        return None;
+    if !wanted.is_empty() && newer(wanted, current) {
+        return Some(Found::Required(release));
     }
-    Some(release)
+    let latest = release.latest.as_deref().map(str::trim).unwrap_or("");
+    if !latest.is_empty() && newer(latest, current) {
+        let mut offered = release.clone();
+        offered.version = latest.to_string();
+        return Some(Found::Offered(offered));
+    }
+    None
 }
 
 /// `a` is a higher version than `b` ("2.0.1" > "2.0.0"; missing parts are 0).
@@ -102,7 +146,7 @@ pub fn newer(a: &str, b: &str) -> bool {
 }
 
 /// `Ok(None)`: nothing to do (same version, or no version for this app).
-pub fn check(server: &str) -> Result<Option<Release>, String> {
+pub fn check(server: &str) -> Result<Option<Found>, String> {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -117,7 +161,7 @@ pub fn check(server: &str) -> Result<Option<Release>, String> {
         return Ok(None);
     }
     let text = response.text().map_err(|e| e.to_string())?;
-    Ok(required(&text, VERSION))
+    Ok(found(&text, VERSION))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -237,9 +281,33 @@ mod tests {
             version: "2.1.0".into(),
             windows: None,
             store_url: Some("https://evil.example/x".into()),
+            latest: None,
+            required_at: None,
         };
         assert!(store_link(&release).is_err());
         release.store_url = None;
         assert_eq!(store_link(&release).unwrap(), STORE_FALLBACK);
+    }
+
+    #[test]
+    fn a_new_store_version_is_offered_before_it_is_required() {
+        let file = r#"{"msstore":{"version":"2.2.0","latest":"2.3.0","required_at":"2026-12-11T12:00:00Z","url":"ms-windows-store://pdp/?productid=X"}}"#;
+        match found_for(file, "2.2.0", true) {
+            Some(Found::Offered(r)) => {
+                assert_eq!(r.version, "2.3.0");
+                assert_eq!(r.required_at.as_deref(), Some("2026-12-11T12:00:00Z"));
+            }
+            other => panic!("expected an offer, got {other:?}"),
+        }
+        assert!(required_for(file, "2.2.0", true).is_none());
+        // Older app: still locked by `version`.
+        assert!(matches!(
+            found_for(file, "2.1.0", true),
+            Some(Found::Required(_))
+        ));
+        // Already up to date.
+        assert!(found_for(file, "2.3.0", true).is_none());
+        // The installer build doesn't follow the Store part.
+        assert!(found_for(file, "2.2.0", false).is_none());
     }
 }

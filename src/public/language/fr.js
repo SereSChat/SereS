@@ -672,7 +672,7 @@ window.SeresLang.fr = {
   "facts.4": "« Enregistrer maintenant, casser plus tard » ne marche pas avec SereS : un attaquant devrait casser deux méthodes à la fois.",
   "facts.5": "Chaque message est signé, tu sais donc qui l'a vraiment écrit.",
   "facts.6": "SereS retient la clé de chaque contact et te prévient si elle change soudainement.",
-  "facts.7": "Quand tu associes un appareil par QR code, la clé se trouve dans la partie du lien après le #. Le navigateur n'envoie jamais cette partie au serveur.",
+  "facts.7": "Quand tu associes un appareil avec le lien web, l'empreinte de la clé se trouve après le #. Le navigateur n'envoie jamais cette partie au serveur : l'appareil principal vérifie ainsi que personne n'a remplacé la clé.",
   "facts.8": "Les notifications push disent seulement qui t'a écrit, jamais ce qui a été écrit.",
   "facts.9": "Les appels audio et vidéo passent directement d'appareil à appareil dès que le réseau le permet.",
   "facts.10": "Le serveur SereS est écrit en Rust, un langage qui exclut des familles entières de bugs de mémoire.",

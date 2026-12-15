@@ -136,6 +136,8 @@ async fn main() -> Result<()> {
     api::push::ensure_vapid_key(&pool).await?;
     tokio::spawn(api::chats::scheduled_loop(pool.clone()));
     heartbeat::start();
+    // Asks the Microsoft Store for the live Store app version right away.
+    api::desktop::start(pool.clone());
     let state = state::AppState::new(pool);
 
     let app = Router::new()

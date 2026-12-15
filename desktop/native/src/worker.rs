@@ -23,6 +23,12 @@ use crate::{
 
 pub enum Cmd {
     Restore,
+    /// Text typed into a notification's reply field: send it and mark the
+    /// chat read, without opening the chat.
+    QuickReply {
+        chat_id: String,
+        text: String,
+    },
     SetServer(String),
     Login {
         name: String,
@@ -393,6 +399,8 @@ pub enum Event {
     },
     LinkFound(LinkRequest),
     UpdateRequired(Release),
+    /// A new version with "Later" (required from `required_at` on).
+    UpdateOffered(Release),
     UpdateProgress(u8),
     UpdateFailed(String),
     Social(Social),
@@ -445,6 +453,8 @@ pub struct Worker {
     first_chats: bool,
     /// Whether the last chat list request reached the server.
     online: bool,
+    /// Chat list requests in a row that found no server.
+    failed_polls: u32,
     is_main: bool,
     last_chats: Instant,
     last_sync: Instant,
@@ -497,6 +507,7 @@ impl Worker {
                     seen: HashMap::new(),
                     first_chats: true,
                     online: true,
+                    failed_polls: 0,
                     is_main: false,
                     last_chats: past,
                     last_sync: past,
@@ -541,8 +552,14 @@ impl Worker {
             .is_none_or(|l| l.elapsed() >= Duration::from_secs(600))
         {
             self.last_update_check = Some(Instant::now());
-            if let Ok(Some(release)) = update::check(&self.client.api.base()) {
-                self.emit(Event::UpdateRequired(release));
+            match update::check(&self.client.api.base()) {
+                Ok(Some(update::Found::Required(release))) => {
+                    self.emit(Event::UpdateRequired(release))
+                }
+                Ok(Some(update::Found::Offered(release))) => {
+                    self.emit(Event::UpdateOffered(release))
+                }
+                _ => {}
             }
         }
         if let Some((link, started)) = &self.link {
@@ -727,6 +744,7 @@ impl Worker {
                 }
                 self.emit(Event::JumpTo(message_id));
             }
+            Cmd::QuickReply { chat_id, text } => self.quick_reply(&chat_id, text),
             Cmd::Send {
                 chat_id,
                 text,
@@ -1372,6 +1390,7 @@ impl Worker {
         self.seen.clear();
         self.first_chats = true;
         self.online = true;
+        self.failed_polls = 0;
         self.link = None;
         self.waiting_approval = false;
     }
@@ -1431,14 +1450,20 @@ impl Worker {
         let chats = match self.client.chats() {
             Ok(c) => c,
             Err(e) => {
-                if e.is_offline() && self.online {
-                    self.online = false;
-                    self.emit(Event::Connection(false));
+                // One lost request is no reason for the facts window: only
+                // when the server can't be reached twice in a row.
+                if e.is_network() {
+                    self.failed_polls += 1;
+                    if self.failed_polls >= 2 && self.online {
+                        self.online = false;
+                        self.emit(Event::Connection(false));
+                    }
                 }
                 self.session_lost(e.status);
                 return;
             }
         };
+        self.failed_polls = 0;
         if !self.online {
             self.online = true;
             self.emit(Event::Connection(true));
@@ -1480,7 +1505,15 @@ impl Worker {
                     } else {
                         t("notify.newMessage")
                     };
-                    platform::notify(&title, &body, &chat.id);
+                    platform::notify(
+                        &title,
+                        &body,
+                        &chat.id,
+                        Some(platform::ReplyField {
+                            placeholder: t("native.replyPlaceholder"),
+                            button: t("chat.send"),
+                        }),
+                    );
                 }
             }
             rows.push(ChatRow { chat, preview });
@@ -1507,6 +1540,7 @@ impl Worker {
                         &t("devices.requestTitle"),
                         &tf("devices.requestText", &[("device", &device), ("time", "")]),
                         "",
+                        None,
                     );
                 }
                 self.pending_devices = if is_main { waiting } else { 0 };
@@ -1966,6 +2000,29 @@ impl Worker {
             typing,
             more,
         });
+    }
+
+    fn quick_reply(&mut self, chat_id: &str, text: String) {
+        let content = Content {
+            text: Some(text),
+            ..Default::default()
+        };
+        match self.client.send(chat_id, &content, &[], None) {
+            Ok(_) => {
+                // Answering counts as having read the chat.
+                if let Some(seq) = self.seen.get(chat_id).copied() {
+                    self.client.mark_read(chat_id, seq);
+                }
+                if self.current.as_ref().is_some_and(|c| c.id == chat_id) {
+                    self.sync_current();
+                }
+                self.refresh_chats();
+            }
+            Err(e) => {
+                crate::log::warn(&format!("reply from notification failed: {e}"));
+                platform::notify(&t("native.replyFailed"), &e, chat_id, None);
+            }
+        }
     }
 
     fn send(&mut self, chat_id: &str, content: Content, files: Vec<String>, edit: Option<&str>) {
