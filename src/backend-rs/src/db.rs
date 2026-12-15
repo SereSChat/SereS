@@ -549,17 +549,30 @@ pub async fn ensure_server_secret(pool: &Db) -> Result<()> {
 }
 
 /// Sessions used to expire 90 days after login. Approved sessions that are
-/// still valid get the new sliding expiry (`SESSION_DAYS` from now) at once.
+/// still valid get the new sliding expiry (`SESSION_DAYS` from now) once;
+/// after that only using a device moves its expiry forward.
 pub async fn extend_valid_sessions(pool: &Db) -> Result<()> {
+    let now = crate::api::auth::now_iso();
     let expiry = crate::api::auth::session_expiry();
-    crate::database::query(
-        "UPDATE user_sessions SET expires_at=? WHERE approved=1 AND expires_at>? AND expires_at<?",
+    let mut tx = pool.begin_write().await?;
+    let claimed = crate::database::query(
+        "INSERT OR IGNORE INTO meta(key,value) VALUES('sessions_sliding_400d_migrated',?)",
     )
-    .bind(&expiry)
-    .bind(crate::api::auth::now_iso())
-    .bind(&expiry)
-    .execute(pool)
-    .await?;
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if claimed == 1 {
+        crate::database::query(
+            "UPDATE user_sessions SET expires_at=? WHERE approved=1 AND expires_at>? AND expires_at<?",
+        )
+        .bind(&expiry)
+        .bind(&now)
+        .bind(&expiry)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 
@@ -1067,6 +1080,26 @@ mod tests {
             .unwrap();
 
         extend_valid_sessions(&pool).await.unwrap();
+        // Only once: a restart must not extend sessions that are not used.
+        let short = crate::api::auth::iso_after(5 * 24 * 60 * 60);
+        crate::database::query("UPDATE user_sessions SET expires_at=? WHERE token_hash='valid'")
+            .bind(&short)
+            .execute(&pool)
+            .await
+            .unwrap();
+        extend_valid_sessions(&pool).await.unwrap();
+        let after_restart: String = crate::database::query_scalar(
+            "SELECT expires_at FROM user_sessions WHERE token_hash='valid'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(after_restart, short);
+        crate::database::query("UPDATE user_sessions SET expires_at=? WHERE token_hash='valid'")
+            .bind(crate::api::auth::session_expiry())
+            .execute(&pool)
+            .await
+            .unwrap();
 
         let rows: Vec<(String, String)> = crate::database::query(
             "SELECT token_hash,expires_at FROM user_sessions ORDER BY token_hash",

@@ -1955,8 +1955,26 @@ mod tests {
             header::COOKIE,
             HeaderValue::from_str(&format!("{SESSION_COOKIE}={token}")).unwrap(),
         );
+        // A device last used a while ago: using it moves the expiry forward.
+        crate::database::query(
+            "UPDATE user_sessions SET last_seen=?, expires_at=? WHERE user_id=? AND approved=1",
+        )
+        .bind(iso_after(-60))
+        .bind(iso_after(10 * 24 * 60 * 60))
+        .bind(&user_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
         let resp = me(State(state.clone()), headers).await;
         assert_eq!(resp.status(), StatusCode::OK);
+        let slid: String = crate::database::query_scalar(
+            "SELECT expires_at FROM user_sessions WHERE user_id=? AND approved=1",
+        )
+        .bind(&user_id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert!(slid > iso_after((SESSION_DAYS - 1) * 24 * 60 * 60));
         assert!(
             resp.headers()
                 .get_all(header::SET_COOKIE)
