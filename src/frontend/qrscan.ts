@@ -6,7 +6,7 @@
 
 const SeresQRScan = (() => {
   const t = SeresI18n.t;
-  const JSQR_SRC = "jsqr.js?v=2026121501";
+  const JSQR_SRC = "jsqr.js?v=2026121503";
 
   type Decoder = (video: HTMLVideoElement, canvas: HTMLCanvasElement) => Promise<string | null>;
 
@@ -79,7 +79,7 @@ const SeresQRScan = (() => {
    * Opens the camera in a full-screen sheet and resolves with the text of the
    * first QR code it reads, or null when closed. Errors are shown in the sheet.
    */
-  function scan(title?: string): Promise<string | null> {
+  function scan(title?: string, hintText?: string): Promise<string | null> {
     return new Promise((resolve) => {
       let stream: MediaStream | null = null;
       let done = false;
@@ -88,7 +88,7 @@ const SeresQRScan = (() => {
       const overlay = el("div", "modal-overlay qr-scan-overlay");
       const box = el("div", "modal-box qr-scan-box");
       const heading = el("h3", undefined, title || t("scan.title"));
-      const hint = el("p", "qr-scan-hint", t("scan.hint"));
+      const hint = el("p", "qr-scan-hint", hintText || t("scan.hint"));
       const frame = el("div", "qr-scan-frame");
       const video = el("video", "qr-scan-video");
       video.setAttribute("playsinline", "");

@@ -183,7 +183,6 @@ const NATIVE: &[(&str, &str, &str, &str)] = &[
     ("native.connecting", "Connecting…", "Verbinde…", "Connexion…"),
     ("native.offline", "No connection to the server. Trying again…", "Keine Verbindung zum Server. Neuer Versuch…", "Pas de connexion au serveur. Nouvel essai…"),
     ("native.retry", "Try again", "Erneut versuchen", "Réessayer"),
-    ("native.connecting", "Connecting to SereS…", "Verbinde mit SereS…", "Connexion à SereS…"),
     ("native.back", "Back", "Zurück", "Retour"),
     ("native.codeLabel", "Code", "Code", "Code"),
     ("native.backupCode", "Backup code", "Backup-Code", "Code de secours"),
