@@ -5087,6 +5087,9 @@
         });
         $("link-code-btn").addEventListener("click", openLinkCodeDialog);
         $("link-scan-btn").addEventListener("click", scanLinkQr);
+        $("link-offer-btn").addEventListener("click", () => {
+            showLinkOffer().catch((error) => showAlert(errorText(error)));
+        });
         $("link-code-cancel").addEventListener("click", () => $("link-code-modal").classList.add("modal-hidden"));
         $("link-code-form").addEventListener("submit", (event) => {
             event.preventDefault();
@@ -5378,6 +5381,7 @@
             ]));
         }
         $("link-code-btn").classList.toggle("modal-hidden", !state.isMain);
+        $("link-offer-btn").classList.toggle("modal-hidden", !state.isMain);
         $("link-scan-btn").classList.toggle("modal-hidden", !state.isMain || !SeresQRScan.available());
     }
     async function deviceAction(work) {
@@ -5579,55 +5583,163 @@
                     return;
                 }
             }
-            // The app as new device shows six digits, a browser twelve.
-            const newIsApp = SeresDevices.describe(found.user_agent).browser === "SereS App";
-            const check = newIsApp ? await SeresCrypto.linkCheckCode(found.pub) : await SeresCrypto.linkCheckCodeLong(found.pub);
-            const allow = await askAboutDevice({
-                icon: "qr_code_2",
-                title: t("link.confirmTitle"),
-                text: t("link.confirmText", { device: deviceName(found.user_agent) }),
-                check: t("link.checkCompare", { code: check }),
-            });
-            if (allow === null)
-                return;
-            if (!allow) {
-                await post("/api/link/deny", { id: found.id });
-                return;
-            }
-            const password = await askPassword(t("link.needPassword"));
-            if (password === null)
-                return;
-            const pre = await post("/api/prelogin", { nameomail: me.username });
-            const keys = await SeresCrypto.deriveAccountKeys(password, pre.kdf_salt, pre.kdf_iterations);
-            const fresh = (await api("/api/me")).user;
-            let sealed;
-            try {
-                // The iOS/Android app as new device only opens the earlier format.
-                const forApp = SeresDevices.describe(found.user_agent).browser === "SereS App";
-                // A new browser also gets the trusted contact keys (pins and their
-                // history), so it can read messages from before a contact's key change.
-                const trust = forApp
-                    ? undefined
-                    : {
-                        v: 1,
-                        pins: readStore("pins"),
-                        pinKeys: readJsonStore("pin-keys", {}),
-                        pinHistory: readJsonStore("pin-history", {}),
-                        verified: readStore("verified"),
-                    };
-                sealed = await SeresCrypto.sealPrivateKeys(fresh.enc_private, keys.wrapKey, found.pub, identity, forApp, trust);
-            }
-            catch {
-                showAlert(t("settings.wrongPassword"));
-                return;
-            }
-            await post("/api/link/approve", { id: found.id, sealed });
-            showAlert(t("link.done"));
+            await approveLink(found);
         }
         catch (error) {
             showAlert(errorText(error));
         }
         loadDevices().catch(() => { });
+    }
+    /**
+     * Asks whether to link the device found (check number compared on both
+     * screens), then seals the account keys for it with the password.
+     */
+    async function approveLink(found) {
+        // The app as new device shows six digits, a browser twelve.
+        const newIsApp = SeresDevices.describe(found.user_agent).browser === "SereS App";
+        const check = newIsApp ? await SeresCrypto.linkCheckCode(found.pub) : await SeresCrypto.linkCheckCodeLong(found.pub);
+        const allow = await askAboutDevice({
+            icon: "qr_code_2",
+            title: t("link.confirmTitle"),
+            text: t("link.confirmText", { device: deviceName(found.user_agent) }),
+            check: t("link.checkCompare", { code: check }),
+        });
+        if (allow === null)
+            return;
+        if (!allow) {
+            await post("/api/link/deny", { id: found.id });
+            return;
+        }
+        const password = await askPassword(t("link.needPassword"));
+        if (password === null)
+            return;
+        const pre = await post("/api/prelogin", { nameomail: me.username });
+        const keys = await SeresCrypto.deriveAccountKeys(password, pre.kdf_salt, pre.kdf_iterations);
+        const fresh = (await api("/api/me")).user;
+        let sealed;
+        try {
+            // The iOS/Android app as new device only opens the earlier format.
+            const forApp = SeresDevices.describe(found.user_agent).browser === "SereS App";
+            // A new browser also gets the trusted contact keys (pins and their
+            // history), so it can read messages from before a contact's key change.
+            const trust = forApp
+                ? undefined
+                : {
+                    v: 1,
+                    pins: readStore("pins"),
+                    pinKeys: readJsonStore("pin-keys", {}),
+                    pinHistory: readJsonStore("pin-history", {}),
+                    verified: readStore("verified"),
+                };
+            sealed = await SeresCrypto.sealPrivateKeys(fresh.enc_private, keys.wrapKey, found.pub, identity, forApp, trust);
+        }
+        catch {
+            showAlert(t("settings.wrongPassword"));
+            return;
+        }
+        await post("/api/link/approve", { id: found.id, sealed });
+        showAlert(t("link.done"));
+    }
+    /**
+     * The other way round, for a phone with a camera: this main device shows a
+     * QR code, the phone scans it on its login page and sends its key. Then the
+     * usual question with the check number follows.
+     */
+    /** Set while a QR code for a phone is being asked for or shown (double clicks open it once). */
+    let linkOfferOpen = false;
+    async function showLinkOffer() {
+        if (linkOfferOpen)
+            return;
+        linkOfferOpen = true;
+        const modal = $("link-offer-modal");
+        const warning = $("link-offer-warning");
+        const qr = $("link-offer-qr");
+        warning.textContent = "";
+        qr.textContent = "";
+        let offer;
+        try {
+            offer = await post("/api/link/offer", {});
+        }
+        catch (error) {
+            linkOfferOpen = false;
+            showAlert(errorText(error));
+            return;
+        }
+        const session = { stop: false };
+        // Closed by the button, Escape or a click beside the box (the modal is
+        // data-locked, so closeAllModals leaves it to this function).
+        const close = () => {
+            if (session.stop)
+                return;
+            session.stop = true;
+            linkOfferOpen = false;
+            deviceDialogOpen = false;
+            modal.classList.add("modal-hidden");
+            $("link-offer-cancel").removeEventListener("click", onCancel);
+            modal.removeEventListener("click", onOutside);
+            document.removeEventListener("keydown", onKey);
+        };
+        const onCancel = () => {
+            if (session.stop)
+                return;
+            close();
+            post("/api/link/offer/cancel", { code: offer.code }).catch(() => { });
+        };
+        const onOutside = (event) => {
+            if (event.target === modal)
+                onCancel();
+        };
+        const onKey = (event) => {
+            if (event.key === "Escape")
+                onCancel();
+        };
+        $("link-offer-cancel").addEventListener("click", onCancel);
+        modal.addEventListener("click", onOutside);
+        document.addEventListener("keydown", onKey);
+        // The https link opens the login page when scanned with a phone camera;
+        // the SereS app's own scanner reads it as well. The one-time offer is in
+        // the #fragment, which browsers never send to the server (no logs).
+        qr.appendChild(SeresQR.toSvg(`${window.location.origin}/login.html#offer=${encodeURIComponent(offer.offer)}`));
+        deviceDialogOpen = true;
+        modal.classList.remove("modal-hidden");
+        const until = Date.now() + Number(offer.expires_in ?? 600) * 1000;
+        const expired = () => {
+            qr.textContent = "";
+            warning.textContent = t("offer.expired");
+        };
+        while (!session.stop) {
+            await new Promise((resolve) => setTimeout(resolve, 2000));
+            if (session.stop)
+                return;
+            if (Date.now() > until) {
+                expired();
+                return;
+            }
+            let status;
+            try {
+                status = await post("/api/link/offer/status", { code: offer.code });
+            }
+            catch (error) {
+                if (error instanceof ApiError && error.status === 410) {
+                    expired();
+                    return;
+                }
+                continue;
+            }
+            if (session.stop)
+                return;
+            if (status.state === "scanned" && status.id && status.pub) {
+                close();
+                try {
+                    await approveLink({ id: status.id, pub: status.pub, user_agent: status.user_agent ?? null });
+                }
+                catch (error) {
+                    showAlert(errorText(error));
+                }
+                loadDevices().catch(() => { });
+                return;
+            }
+        }
     }
     /**
      * Reads what a scanned QR code holds: the link code of a new device
