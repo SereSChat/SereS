@@ -236,9 +236,14 @@ async fn send_friend_request(
         match accepts_request_from(&mut tx, me, other).await {
             Ok(true) => {}
             Ok(false) => {
-                return error(
-                    "This user does not accept friend requests from you",
+                // The code lets apps tell this apart from other 403 answers.
+                return super::json_response(
                     StatusCode::FORBIDDEN,
+                    json!({
+                        "success": false,
+                        "code": "friend_requests_restricted",
+                        "message": "This user does not accept friend requests from you",
+                    }),
                 );
             }
             Err(_) => return db_error(),
@@ -680,22 +685,6 @@ async fn user_profile(
     } else {
         None
     };
-    // Lets the app hide "Add friend" when the other person's setting forbids it.
-    let accepts_requests = !is_me
-        && !blocked_either
-        && match other
-            .try_get::<i64, _>("friend_requests_from")
-            .unwrap_or(FRIEND_REQUESTS_EVERYONE)
-        {
-            FRIEND_REQUESTS_NOBODY => false,
-            FRIEND_REQUESTS_FRIENDS_OF_FRIENDS => {
-                friend
-                    || have_common_friend(&state.db, &me, &oid)
-                        .await
-                        .unwrap_or(false)
-            }
-            _ => true,
-        };
     // Like "last seen": only friends and people who share a chat see the status.
     let status = if is_me || can_see {
         other
@@ -705,7 +694,7 @@ async fn user_profile(
     } else {
         None
     };
-    json_ok(json!({"user":{"id":oid,"username":other.try_get::<String,_>("username").unwrap_or_default(),"display_name":display_name(&other),"status":status,"pub_ecdh":other.try_get::<Option<String>,_>("pub_ecdh").ok().flatten(),"pub_sign":other.try_get::<Option<String>,_>("pub_sign").ok().flatten()},"is_me":is_me,"friend":friend,"blocked":blocked,"muted":muted,"request":request,"accepts_requests":accepts_requests,"presence":presence})).into_response()
+    json_ok(json!({"user":{"id":oid,"username":other.try_get::<String,_>("username").unwrap_or_default(),"display_name":display_name(&other),"status":status,"pub_ecdh":other.try_get::<Option<String>,_>("pub_ecdh").ok().flatten(),"pub_sign":other.try_get::<Option<String>,_>("pub_sign").ok().flatten()},"is_me":is_me,"friend":friend,"blocked":blocked,"muted":muted,"request":request,"presence":presence})).into_response()
 }
 
 async fn user_id(state: &AppState, headers: &HeaderMap) -> ApiResult<String> {
@@ -994,6 +983,17 @@ mod tests {
 
         set(FRIEND_REQUESTS_NOBODY).await;
         assert_eq!(send("alice", "bob").await, StatusCode::FORBIDDEN);
+        let refused = request_friend(
+            State(state.clone()),
+            headers["dave"].clone(),
+            Json(json!({"username": "bob"})),
+        )
+        .await;
+        let body: Value =
+            serde_json::from_slice(&to_bytes(refused.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(body["code"], "friend_requests_restricted");
+        // The profile does not tell whether a request would be accepted.
         let profile = user_profile(
             State(state.clone()),
             headers["dave"].clone(),
@@ -1003,7 +1003,7 @@ mod tests {
         let body: Value =
             serde_json::from_slice(&to_bytes(profile.into_body(), usize::MAX).await.unwrap())
                 .unwrap();
-        assert_eq!(body["accepts_requests"], false);
+        assert!(body.get("accepts_requests").is_none());
 
         // bob can still send requests himself, and the other side may answer.
         assert_eq!(send("bob", "dave").await, StatusCode::OK);

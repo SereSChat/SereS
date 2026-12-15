@@ -251,6 +251,9 @@ pub struct SeresApp {
     toasts: Vec<(String, Instant)>,
     focused: bool,
     last_typing: Instant,
+    /// The send button was held down long enough to open "send later";
+    /// the release that follows must not send.
+    send_held: bool,
     last_social: Instant,
     pending_open: Arc<Mutex<Option<String>>>,
     #[cfg(windows)]
@@ -367,6 +370,13 @@ impl SeresApp {
         );
         let _ = cmd_tx.send(Cmd::Restore);
 
+        {
+            let cmd_tx = cmd_tx.clone();
+            platform::on_notification_reply(move |chat_id, text| {
+                let _ = cmd_tx.send(Cmd::QuickReply { chat_id, text });
+            });
+        }
+
         let pending_open = Arc::new(Mutex::new(None));
         {
             let pending = pending_open.clone();
@@ -437,6 +447,7 @@ impl SeresApp {
             toasts: Vec::new(),
             focused: true,
             last_typing: Instant::now(),
+            send_held: false,
             last_social: Instant::now(),
             pending_open,
             start_hidden,

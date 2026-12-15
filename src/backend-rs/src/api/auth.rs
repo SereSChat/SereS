@@ -1266,7 +1266,7 @@ async fn auth_cookie(State(state): State<AppState>, headers: HeaderMap) -> Respo
     )
 }
 
-async fn me(State(state): State<AppState>, headers: HeaderMap) -> Response {
+pub(crate) async fn me(State(state): State<AppState>, headers: HeaderMap) -> Response {
     match require_user(&state, &headers).await {
         Ok(user) => json_ok(json!({"user":own_user(&user)})),
         Err(e) => axum::response::IntoResponse::into_response(e),

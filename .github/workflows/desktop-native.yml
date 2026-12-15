@@ -88,6 +88,8 @@ jobs:
             desktop/native/target/release/SereS-Native-Setup-*.exe
             desktop/native/target/release/seres-native.exe
           if-no-files-found: error
+          # Keep CI builds short: they count against the Actions storage quota.
+          retention-days: 1
 
   store:
     name: Microsoft-Store-Paket (MSIX) der nativen App
@@ -128,6 +130,8 @@ jobs:
           name: SereS-Native-Store
           path: desktop/native/msix-out/*.msix
           if-no-files-found: error
+          # Keep CI builds short: they count against the Actions storage quota.
+          retention-days: 1
 
   end-to-end:
     name: Native-App gegen echten Server testen

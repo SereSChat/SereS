@@ -23,6 +23,12 @@ use crate::{
 
 pub enum Cmd {
     Restore,
+    /// Text typed into a notification's reply field: send it and mark the
+    /// chat read, without opening the chat.
+    QuickReply {
+        chat_id: String,
+        text: String,
+    },
     SetServer(String),
     Login {
         name: String,
@@ -730,6 +736,7 @@ impl Worker {
                 }
                 self.emit(Event::JumpTo(message_id));
             }
+            Cmd::QuickReply { chat_id, text } => self.quick_reply(&chat_id, text),
             Cmd::Send {
                 chat_id,
                 text,
@@ -937,8 +944,9 @@ impl Worker {
                         }
                     }
                     Err(e) => {
-                        // 403: the other person's setting does not allow it.
-                        let refused = e.status == 403 && action == "request";
+                        // The other person's setting does not allow it.
+                        let refused =
+                            action == "request" && e.data["code"] == "friend_requests_restricted";
                         let text = if refused {
                             t("friendReq.refused")
                         } else {
@@ -1481,7 +1489,15 @@ impl Worker {
                     } else {
                         t("notify.newMessage")
                     };
-                    platform::notify(&title, &body, &chat.id);
+                    platform::notify(
+                        &title,
+                        &body,
+                        &chat.id,
+                        Some(platform::ReplyField {
+                            placeholder: t("native.replyPlaceholder"),
+                            button: t("chat.send"),
+                        }),
+                    );
                 }
             }
             rows.push(ChatRow { chat, preview });
@@ -1508,6 +1524,7 @@ impl Worker {
                         &t("devices.requestTitle"),
                         &tf("devices.requestText", &[("device", &device), ("time", "")]),
                         "",
+                        None,
                     );
                 }
                 self.pending_devices = if is_main { waiting } else { 0 };
@@ -1967,6 +1984,29 @@ impl Worker {
             typing,
             more,
         });
+    }
+
+    fn quick_reply(&mut self, chat_id: &str, text: String) {
+        let content = Content {
+            text: Some(text),
+            ..Default::default()
+        };
+        match self.client.send(chat_id, &content, &[], None) {
+            Ok(_) => {
+                // Answering counts as having read the chat.
+                if let Some(seq) = self.seen.get(chat_id).copied() {
+                    self.client.mark_read(chat_id, seq);
+                }
+                if self.current.as_ref().is_some_and(|c| c.id == chat_id) {
+                    self.sync_current();
+                }
+                self.refresh_chats();
+            }
+            Err(e) => {
+                crate::log::warn(&format!("reply from notification failed: {e}"));
+                platform::notify(&t("native.replyFailed"), &e, chat_id, None);
+            }
+        }
     }
 
     fn send(&mut self, chat_id: &str, content: Content, files: Vec<String>, edit: Option<&str>) {

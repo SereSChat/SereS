@@ -5497,3 +5497,11 @@ body.bright-body .skeleton-bubble::after {
   font-size: 14px;
   margin: 2px 0 10px;
 }
+
+/* Holding "Send" opens "send later": no text selection or iOS callout. */
+#send-btn {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+  touch-action: manipulation;
+}

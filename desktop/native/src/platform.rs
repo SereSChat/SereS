@@ -5,6 +5,39 @@
 use std::sync::{Mutex, OnceLock};
 
 type ClickHandler = Box<dyn Fn(String) + Send + Sync>;
+type ReplyHandler = Box<dyn Fn(String, String) + Send + Sync>;
+
+fn reply_handler() -> &'static Mutex<Option<ReplyHandler>> {
+    static HANDLER: OnceLock<Mutex<Option<ReplyHandler>>> = OnceLock::new();
+    HANDLER.get_or_init(|| Mutex::new(None))
+}
+
+/// Called with the chat id and the text typed into a notification's reply
+/// field. The window stays where it is (hidden or in the background).
+pub fn on_notification_reply(handler: impl Fn(String, String) + Send + Sync + 'static) {
+    if let Ok(mut h) = reply_handler().lock() {
+        *h = Some(Box::new(handler));
+    }
+}
+
+#[allow(dead_code)]
+fn replied(chat_id: String, text: String) {
+    let text = text.trim().to_string();
+    if chat_id.is_empty() || text.is_empty() {
+        return;
+    }
+    if let Ok(h) = reply_handler().lock() {
+        if let Some(handler) = h.as_ref() {
+            handler(chat_id, text);
+        }
+    }
+}
+
+/// The reply field of a message notification.
+pub struct ReplyField {
+    pub placeholder: String,
+    pub button: String,
+}
 
 fn click_handler() -> &'static Mutex<Option<ClickHandler>> {
     static HANDLER: OnceLock<Mutex<Option<ClickHandler>>> = OnceLock::new();
@@ -37,7 +70,7 @@ mod win {
     };
 
     use windows::{
-        core::{HSTRING, PCWSTR},
+        core::{Interface, HSTRING, PCWSTR},
         Data::Xml::Dom::XmlDocument,
         Foundation::TypedEventHandler,
         Win32::{
@@ -57,10 +90,14 @@ mod win {
                 },
             },
         },
-        UI::Notifications::{ToastNotification, ToastNotificationManager},
+        UI::Notifications::{ToastActivatedEventArgs, ToastNotification, ToastNotificationManager},
     };
 
-    use super::APP_ID;
+    use super::{ReplyField, APP_ID};
+
+    /// Id of the text field and arguments of the send button in the toast.
+    const REPLY_INPUT: &str = "reply";
+    const REPLY_ACTION: &str = "action=reply";
 
     pub const WINDOW_TITLE: &str = "SereS";
 
@@ -183,9 +220,37 @@ mod win {
         KEEP.get_or_init(|| Mutex::new(Vec::new()))
     }
 
-    pub fn notify(title: &str, body: &str, chat_id: &str) {
+    /// The text typed into the reply field, if the send button was pressed.
+    fn reply_text(args: Option<&windows::core::IInspectable>) -> Option<String> {
+        let args: ToastActivatedEventArgs = args?.cast().ok()?;
+        if args.Arguments().ok()?.to_string_lossy() != REPLY_ACTION {
+            return None;
+        }
+        let value = args
+            .UserInput()
+            .ok()?
+            .Lookup(&HSTRING::from(REPLY_INPUT))
+            .ok()?;
+        let text = value
+            .cast::<windows::Foundation::IPropertyValue>()
+            .ok()?
+            .GetString()
+            .ok()?;
+        Some(text.to_string_lossy())
+    }
+
+    pub fn notify(title: &str, body: &str, chat_id: &str, reply: Option<ReplyField>) {
+        // Enter in the field sends too (hint-inputId ties the button to it).
+        let actions = match &reply {
+            Some(field) if !chat_id.is_empty() => format!(
+                "<actions><input id=\"{REPLY_INPUT}\" type=\"text\" placeHolderContent=\"{}\"/><action content=\"{}\" arguments=\"{REPLY_ACTION}\" hint-inputId=\"{REPLY_INPUT}\" activationType=\"foreground\"/></actions>",
+                escape(&field.placeholder),
+                escape(&field.button),
+            ),
+            _ => String::new(),
+        };
         let xml = format!(
-            "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
+            "<toast launch=\"action=open\"><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual>{actions}</toast>",
             escape(title),
             escape(body)
         );
@@ -194,10 +259,15 @@ mod win {
             doc.LoadXml(&HSTRING::from(xml))?;
             let toast = ToastNotification::CreateToastNotification(&doc)?;
             let chat = chat_id.to_string();
-            toast.Activated(&TypedEventHandler::new(move |_, _| {
-                super::clicked(chat.clone());
-                Ok(())
-            }))?;
+            toast.Activated(&TypedEventHandler::new(
+                move |_, args: windows::core::Ref<windows::core::IInspectable>| {
+                    match reply_text(args.as_ref()) {
+                        Some(text) => super::replied(chat.clone(), text),
+                        None => super::clicked(chat.clone()),
+                    }
+                    Ok(())
+                },
+            ))?;
             let notifier = if cfg!(feature = "store") {
                 // Inside the MSIX package: the package's own app id.
                 ToastNotificationManager::CreateToastNotifier()?
@@ -295,7 +365,7 @@ pub use win::{
 
 #[cfg(not(windows))]
 mod other {
-    pub fn notify(title: &str, body: &str, _chat_id: &str) {
+    pub fn notify(title: &str, body: &str, _chat_id: &str, _reply: Option<super::ReplyField>) {
         crate::log::info(&format!("notification: {title}: {body}"));
     }
     pub fn register_app() {}
