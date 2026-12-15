@@ -215,18 +215,49 @@ async fn set_privacy(
         Ok(v) => v,
         Err(e) => return axum::response::IntoResponse::into_response(e),
     };
-    let Some(show) = body.get("show_last_seen").and_then(Value::as_bool) else {
-        return error("Invalid 'show_last_seen'", StatusCode::BAD_REQUEST);
+    let id = user.try_get::<String, _>("id").unwrap_or_default();
+    // Check every field first, so a bad value never leaves half a change behind.
+    let show = match body.get("show_last_seen") {
+        None => None,
+        Some(v) => match v.as_bool() {
+            Some(show) => Some(show),
+            None => return error("Invalid 'show_last_seen'", StatusCode::BAD_REQUEST),
+        },
     };
-    match crate::database::query("UPDATE users SET show_last_seen=? WHERE id=?")
-        .bind(i64::from(show))
-        .bind(user.try_get::<String, _>("id").unwrap_or_default())
-        .execute(&state.db)
-        .await
-    {
-        Ok(_) => json_ok(json!({"show_last_seen":show})).into_response(),
-        Err(_) => db_error(),
+    let friends = match body.get("friend_requests_from") {
+        None => None,
+        Some(v) => match v.as_str().and_then(super::social::friend_requests_level) {
+            Some(level) => Some(level),
+            None => return error("Invalid 'friend_requests_from'", StatusCode::BAD_REQUEST),
+        },
+    };
+    if show.is_none() && friends.is_none() {
+        return error("Nothing to change", StatusCode::BAD_REQUEST);
     }
+    if crate::database::query(
+        "UPDATE users SET show_last_seen=COALESCE(?,show_last_seen), \
+         friend_requests_from=COALESCE(?,friend_requests_from) WHERE id=?",
+    )
+    .bind(show.map(i64::from))
+    .bind(friends)
+    .bind(&id)
+    .execute(&state.db)
+    .await
+    .is_err()
+    {
+        return db_error();
+    }
+    let mut answer = serde_json::Map::new();
+    if let Some(show) = show {
+        answer.insert("show_last_seen".into(), Value::Bool(show));
+    }
+    if let Some(level) = friends {
+        answer.insert(
+            "friend_requests_from".into(),
+            Value::String(super::social::friend_requests_name(level).into()),
+        );
+    }
+    json_ok(Value::Object(answer)).into_response()
 }
 fn db_error() -> axum::response::Response {
     error("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR)
@@ -273,6 +304,95 @@ mod tests {
             HeaderValue::from_str(&format!("sessioncookie={token}")).unwrap(),
         );
         headers
+    }
+
+    #[tokio::test]
+    async fn set_privacy_validates_everything_before_writing() {
+        let (_fix, state) = Fixture::new().await;
+        crate::database::query("INSERT INTO users(id,username) VALUES('alice','alice')")
+            .execute(&state.db)
+            .await
+            .unwrap();
+        let headers = auth_headers(&state.db, "alice").await;
+        let call = |body: Value| {
+            let state = state.clone();
+            let headers = headers.clone();
+            async move {
+                let resp = set_privacy(State(state), headers, Json(body)).await;
+                let status = resp.status();
+                let body: Value =
+                    serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap())
+                        .unwrap();
+                (status, body)
+            }
+        };
+        let stored = || {
+            let db = state.db.clone();
+            async move {
+                let row = crate::database::query(
+                    "SELECT show_last_seen,friend_requests_from FROM users WHERE id='alice'",
+                )
+                .fetch_one(&db)
+                .await
+                .unwrap();
+                (
+                    row.try_get::<i64, _>("show_last_seen").unwrap(),
+                    row.try_get::<i64, _>("friend_requests_from").unwrap(),
+                )
+            }
+        };
+        let me = || {
+            let state = state.clone();
+            let headers = headers.clone();
+            async move {
+                let resp = crate::api::auth::me(State(state), headers).await;
+                let body: Value =
+                    serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap())
+                        .unwrap();
+                body["user"]["friend_requests_from"].clone()
+            }
+        };
+
+        assert_eq!(stored().await, (1, 0));
+        assert_eq!(me().await, "everyone");
+
+        for (name, level) in [("friends_of_friends", 1), ("nobody", 2), ("everyone", 0)] {
+            let (status, body) = call(json!({"friend_requests_from": name})).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body["friend_requests_from"], name);
+            assert!(body.get("show_last_seen").is_none());
+            assert_eq!(stored().await, (1, level));
+            assert_eq!(me().await, name);
+        }
+
+        // An invalid value changes nothing, not even a valid field next to it.
+        let (status, _) = call(json!({"show_last_seen": false, "friend_requests_from": "x"})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) =
+            call(json!({"show_last_seen": "no", "friend_requests_from": "nobody"})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = call(json!({"friend_requests_from": 2})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(stored().await, (1, 0));
+
+        let (status, _) = call(json!({})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(stored().await, (1, 0));
+
+        // Both together.
+        let (status, body) =
+            call(json!({"show_last_seen": false, "friend_requests_from": "nobody"})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["show_last_seen"], false);
+        assert_eq!(body["friend_requests_from"], "nobody");
+        assert_eq!(stored().await, (0, 2));
+        assert_eq!(me().await, "nobody");
+
+        // The old body with only show_last_seen still works and keeps the other.
+        let (status, body) = call(json!({"show_last_seen": true})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["show_last_seen"], true);
+        assert_eq!(stored().await, (1, 2));
     }
 
     #[tokio::test]

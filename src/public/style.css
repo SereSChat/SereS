@@ -5490,6 +5490,14 @@ body.bright-body .skeleton-bubble::after {
   overflow-y: auto;
 }
 
+/* Settings: who can send me friend requests */
+#settings-modal .settings-section #friend-requests-select {
+  display: block;
+  width: 100%;
+  font-size: 14px;
+  margin: 2px 0 10px;
+}
+
 /* Holding "Send" opens "send later": no text selection or iOS callout. */
 #send-btn {
   -webkit-touch-callout: none;
