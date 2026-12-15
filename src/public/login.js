@@ -636,10 +636,22 @@
      * This device asks to be linked by the main device: it shows a QR code, a
      * link and a short code, then waits for the account keys sealed for it.
      */
-    async function startLinking() {
+    /** Shows the parts of the link panel for showing a QR code, or only the check number after scanning one. */
+    function linkPanelMode(scanned) {
         showPanel("link");
         el("link-warning").textContent = "";
         el("link-qr").textContent = "";
+        el("link-code").textContent = "";
+        el("link-check").textContent = "";
+        for (const id of ["link-qr", "link-code-label", "link-code", "link-url-box", "link-copy"]) {
+            el(id).classList.toggle("modal-hidden", scanned);
+        }
+        const hint = scanned ? "offer.scannedHint" : "link.hint";
+        el("link-hint").dataset.i18n = hint;
+        el("link-hint").textContent = t(hint);
+    }
+    async function startLinking() {
+        linkPanelMode(false);
         const keys = await SeresCrypto.newLinkKeyPair();
         const res = await postJson("/api/link/start", { pub: keys.pub });
         if (!res.ok) {
@@ -660,7 +672,60 @@
         // Twelve digits, made from this device's key: a browser as main device
         // shows all of them, the app the first six.
         el("link-check").textContent = await SeresCrypto.linkCheckCodeLong(keys.pub);
-        const until = Date.now() + Number(res.data.expires_in || 600) * 1000;
+        await waitForKeys(session, keys, Date.now() + Number(res.data.expires_in ?? 600) * 1000);
+    }
+    /**
+     * This phone scanned the QR code its main device shows (login.html?offer=…):
+     * it answers with its own key, shows the check number and waits for the keys.
+     */
+    async function claimOffer(offer) {
+        stopLinking();
+        linkPanelMode(true);
+        // Cancellable from the start: "Back" during the requests below ends it.
+        const session = { token: "", stop: false };
+        linking = session;
+        const keys = await SeresCrypto.newLinkKeyPair();
+        if (session.stop)
+            return;
+        const res = await postJson("/api/link/claim", { offer, pub: keys.pub });
+        if (session.stop)
+            return;
+        if (!res.ok) {
+            el("link-warning").textContent = res.status === 404 ? t("offer.invalid") : res.data.message || t("common.requestFailed");
+            return;
+        }
+        session.token = res.data.token;
+        el("link-check").textContent = await SeresCrypto.linkCheckCodeLong(keys.pub);
+        await waitForKeys(session, keys, Date.now() + Number(res.data.expires_in ?? 600) * 1000);
+    }
+    /**
+     * Reads the offer from a QR code the main device shows: …/login.html#offer=…
+     * of this server (older codes: ?offer=…) or seres://login?offer=….
+     */
+    function offerFromQr(text) {
+        try {
+            const url = new URL(text.trim());
+            if (url.origin !== window.location.origin && url.protocol !== "seres:")
+                return null;
+            return new URLSearchParams(url.hash.replace(/^#/, "")).get("offer") || url.searchParams.get("offer") || null;
+        }
+        catch {
+            return null;
+        }
+    }
+    async function scanOffer() {
+        const text = await SeresQRScan.scan(t("offer.scanTitle"), t("offer.scanHint"));
+        if (!text)
+            return;
+        const offer = offerFromQr(text);
+        if (!offer) {
+            setWarning(t("offer.unknown"));
+            return;
+        }
+        await claimOffer(offer);
+    }
+    /** Waits until the main device sent the sealed keys, then opens the chats. */
+    async function waitForKeys(session, keys, until) {
         while (!session.stop) {
             await sleep(2000);
             if (session.stop)
@@ -952,6 +1017,19 @@
             event.preventDefault();
             startLinking().catch(() => (el("link-warning").textContent = t("common.requestFailed")));
         });
+        // A phone with a camera scans the QR code its main device shows instead.
+        if (typeof SeresQRScan !== "undefined" && SeresQRScan.available())
+            el("offer-scan-link").classList.remove("modal-hidden");
+        el("offer-scan-link").addEventListener("click", (event) => {
+            event.preventDefault();
+            // Until a code is read the login form is still shown, so errors go there.
+            scanOffer().catch(() => {
+                if (el("link-panel").classList.contains("modal-hidden"))
+                    setWarning(t("common.requestFailed"));
+                else
+                    el("link-warning").textContent = t("common.requestFailed");
+            });
+        });
         el("link-back").addEventListener("click", (event) => {
             event.preventDefault();
             showPanel("login");
@@ -1056,6 +1134,18 @@
             setWarning(t("groupInvite.loginHint"));
         if (params.get("link"))
             setWarning(t("link.openOnMain"));
+        // Opened from the main device's QR code with the phone camera (#offer=…, older ?offer=…).
+        const openOffer = (offer) => {
+            if (!offer)
+                return;
+            // The offer is used once: keep it out of the address bar and history.
+            window.history.replaceState({}, document.title, window.location.pathname);
+            claimOffer(offer).catch(() => (el("link-warning").textContent = t("common.requestFailed")));
+        };
+        const hashOffer = () => new URLSearchParams(window.location.hash.replace(/^#/, "")).get("offer");
+        openOffer(hashOffer() || params.get("offer"));
+        // Login page already open in this tab: the link only changes the #fragment.
+        window.addEventListener("hashchange", () => openOffer(hashOffer()));
         if (reason === "keys") {
             setWarning(t("login.reloginKeys"));
         }
