@@ -632,7 +632,7 @@ window.SeresLang.de = {
   "approval.useQr": "Oder stattdessen einen QR-Code mit dem Hauptgerät scannen",
   "link.codeLabel": "Code zum Eintippen auf dem Hauptgerät (falls du nicht scannst):",
   "link.checkLabel": "Prüfnummer – nach dem Scannen zeigt dein Hauptgerät dieselbe Nummer:",
-  "link.checkHint": "Erlaube es dort nur, wenn beide Nummern gleich sind. Die SereS-App zeigt nur die ersten 6 Ziffern.",
+  "link.checkHint": "Erlaube es dort nur, wenn beide Nummern gleich sind. Ältere Versionen der SereS-App zeigen nur die ersten 6 Ziffern.",
   "attach.file": "Datei, Foto oder Video",
   "location.title": "Standort",
   "location.live": "Live-Standort",

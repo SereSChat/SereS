@@ -617,6 +617,23 @@ pub fn link_check_code(pub_b64: &str) -> String {
     format!("{} {}", &digits[..3], &digits[3..])
 }
 
+/// Twelve digits both devices show: the first six are `link_check_code`, the
+/// other six come from further bytes of the same hash, as `linkCheckCodeLong`
+/// in the web client. A server would have to find a key matching all twelve
+/// within the few minutes a link is open (issue #65).
+pub fn link_check_code_long(pub_b64: &str) -> String {
+    let digest = sha256(format!("seres-link-check-v1|{pub_b64}").as_bytes());
+    let part = |i: usize| {
+        let value = ((u32::from(digest[i]) << 16)
+            | (u32::from(digest[i + 1]) << 8)
+            | u32::from(digest[i + 2]))
+            % 1_000_000;
+        format!("{value:06}")
+    };
+    let (a, b) = (part(0), part(3));
+    format!("{} {} {} {}", &a[..3], &a[3..], &b[..3], &b[3..])
+}
+
 fn link_aad(user_id: &str, device_pub: &str, epub: &str) -> Vec<u8> {
     ["seres-link-v2", user_id, device_pub, epub]
         .join("|")

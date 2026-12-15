@@ -718,7 +718,7 @@ impl Client {
             } else {
                 code
             },
-            check: crypto::link_check_code(&pair.public),
+            check: crypto::link_check_code_long(&pair.public),
             expires_in: data["expires_in"].as_u64().unwrap_or(600),
             token,
             pair,
@@ -817,7 +817,7 @@ impl Client {
         let public = data["pub"].as_str().unwrap_or_default().to_string();
         Ok(LinkRequest {
             id: data["id"].as_str().unwrap_or_default().to_string(),
-            check: crypto::link_check_code(&public),
+            check: crypto::link_check_code_long(&public),
             user_agent: data["user_agent"].as_str().map(str::to_string),
             public,
         })

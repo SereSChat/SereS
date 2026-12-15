@@ -5617,9 +5617,10 @@
      * screens), then seals the account keys for it with the password.
      */
     async function approveLink(found) {
-        // The app as new device shows six digits, a browser twelve.
-        const newIsApp = SeresDevices.describe(found.user_agent).browser === "SereS App";
-        const check = newIsApp ? await SeresCrypto.linkCheckCode(found.pub) : await SeresCrypto.linkCheckCodeLong(found.pub);
+        // Twelve digits for every new device (browser, Windows app, iOS app). Older
+        // app versions show only the first six; a six-digit table is all a server
+        // would need to swap in its own key (issue #65).
+        const check = await SeresCrypto.linkCheckCodeLong(found.pub);
         const allow = await askAboutDevice({
             icon: "qr_code_2",
             title: t("link.confirmTitle"),
