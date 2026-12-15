@@ -90,7 +90,14 @@ jobs:
           if (-not (Test-Path "$dir\include\openssl\ssl.h")) {
             choco install openssl --no-progress -y
           }
-          "OPENSSL_DIR=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append
+          # The installer keeps the import libraries in lib\VC\x64\MD (OpenSSL 3).
+          $lib = Get-ChildItem -Path "$dir\lib" -Recurse -Filter libssl.lib |
+            Sort-Object { $_.FullName -notmatch 'x64\\MD$|x64\\MD\\' } |
+            Select-Object -First 1
+          if (-not $lib) { throw "libssl.lib not found under $dir\lib" }
+          Write-Host "Using OpenSSL libraries in $($lib.DirectoryName)"
+          "OPENSSL_LIB_DIR=$($lib.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "OPENSSL_INCLUDE_DIR=$dir\include" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       # The backend has Windows-only code (windows-sys in main.rs) that the
       # Linux jobs never compile.
