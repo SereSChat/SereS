@@ -80,6 +80,8 @@ jobs:
           path: |
             desktop/src-tauri/target/release/bundle/nsis/*.exe
           if-no-files-found: error
+          # Keep CI builds short: they count against the Actions storage quota.
+          retention-days: 1
 
   store:
     name: Microsoft-Store-Paket (MSIX)
@@ -132,6 +134,8 @@ jobs:
           name: SereS-Store
           path: desktop/msix-out/*.msix
           if-no-files-found: error
+          # Keep CI builds short: they count against the Actions storage quota.
+          retention-days: 1
 
   # No more releases of this app: it is replaced by the native app
   # (desktop/native, see desktop-native.yml), whose release also sets the
