@@ -29,6 +29,8 @@ pub struct ApiError {
     pub status: u16,
     pub message: String,
     pub data: Value,
+    /// The server could not be reached at all (no answer, no connection).
+    pub network: bool,
 }
 
 impl ApiError {
@@ -37,6 +39,7 @@ impl ApiError {
             status: 0,
             message: message.into(),
             data: Value::Null,
+            network: true,
         }
     }
 
@@ -45,11 +48,18 @@ impl ApiError {
             status: 0,
             message: message.into(),
             data: Value::Null,
+            network: false,
         }
     }
 
+    /// No answer from the server, or an answer this app could not use.
     pub fn is_offline(&self) -> bool {
         self.status == 0
+    }
+
+    /// Only "the server could not be reached" (not a bad answer).
+    pub fn is_network(&self) -> bool {
+        self.network
     }
 }
 
@@ -198,6 +208,7 @@ impl Api {
             status: status.as_u16(),
             message,
             data,
+            network: false,
         })
     }
 
@@ -267,6 +278,7 @@ impl Api {
                 status: status.as_u16(),
                 message: format!("HTTP {}", status.as_u16()),
                 data: Value::Null,
+                network: false,
             });
         }
         response

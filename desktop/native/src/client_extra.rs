@@ -516,11 +516,8 @@ impl Client {
     }
 
     fn call_from(data: &Value) -> ApiResult<crate::models::CallInfo> {
-        serde_json::from_value(data["call"].clone()).map_err(|e| crate::api::ApiError {
-            status: 0,
-            message: e.to_string(),
-            data: Value::Null,
-        })
+        serde_json::from_value(data["call"].clone())
+            .map_err(|e| crate::api::ApiError::other(e.to_string()))
     }
 
     /// Calls everyone in the chat, or joins the call running there.
