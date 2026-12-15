@@ -10,12 +10,12 @@
   },
   "dependencies": {
     "@matrix-org/matrix-sdk-crypto-wasm": "18.9.2",
-    "@noble/post-quantum": "0.7.1",
+    "@noble/post-quantum": "0.8.0",
     "matrix-js-sdk": "45.2.0"
   },
   "devDependencies": {
     "esbuild": "0.28.2",
-    "jsdom": "31.0.1",
+    "jsdom": "31.2.0",
     "typescript": "7.0.2"
   }
 }
