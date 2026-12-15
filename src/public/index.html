@@ -42,6 +42,7 @@
           <li data-step="keys"><span class="splash-mark" aria-hidden="true"></span><span data-i18n="splash.keys">Unlocking your keys</span></li>
           <li data-step="chats"><span class="splash-mark" aria-hidden="true"></span><span data-i18n="splash.chats">Decrypting your chats</span></li>
         </ol>
+        <p class="splash-fact" id="splash-fact" hidden></p>
       </div>
     </div>
     <nav class="app-rail" aria-label="Main navigation">
@@ -427,6 +428,12 @@
           <p data-i18n="privacy.text">Privacy &amp; notifications:</p>
           <button class="modal-btn secondary-btn" type="button" id="privacy-toggle"></button>
           <p class="settings-hint" data-i18n="privacy.hint">If you hide your last seen, you can't see other people's either.</p>
+          <label class="settings-hint" for="friend-requests-select" data-i18n="friendReq.label">Who can send you friend requests:</label>
+          <select id="friend-requests-select" class="language-select">
+            <option value="everyone" data-i18n="friendReq.everyone">Everyone</option>
+            <option value="friends_of_friends" data-i18n="friendReq.friendsOfFriends">Only friends of friends</option>
+            <option value="nobody" data-i18n="friendReq.nobody">Nobody (only you can send requests)</option>
+          </select>
           <button class="modal-btn secondary-btn" type="button" id="notify-toggle"></button>
           <button class="modal-btn secondary-btn" type="button" id="notify-preview-toggle"></button>
           <button class="modal-btn secondary-btn" type="button" id="links-toggle"></button>
@@ -705,6 +712,7 @@
     <script src="language/de.js?v=2026121504"></script>
     <script src="language/fr.js?v=2026121504"></script>
     <script src="i18n.js?v=2026121504"></script>
+    <script src="facts.js?v=2026121504"></script>
     <script src="tooltip.js?v=2026121504"></script>
     <script src="consent.js?v=2026121504"></script>
     <script src="qr.js?v=2026121504"></script>

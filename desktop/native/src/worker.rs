@@ -351,6 +351,8 @@ pub enum Event {
         reason: Option<String>,
     },
     Offline(String),
+    /// While signed in: the server stopped (false) or started (true) answering.
+    Connection(bool),
     Ready {
         me: Me,
     },
@@ -449,6 +451,10 @@ pub struct Worker {
     /// Last seen message seq per chat, for notifications.
     seen: HashMap<String, i64>,
     first_chats: bool,
+    /// Whether the last chat list request reached the server.
+    online: bool,
+    /// Chat list requests in a row that found no server.
+    failed_polls: u32,
     is_main: bool,
     last_chats: Instant,
     last_sync: Instant,
@@ -500,6 +506,8 @@ impl Worker {
                     waiting_approval: false,
                     seen: HashMap::new(),
                     first_chats: true,
+                    online: true,
+                    failed_polls: 0,
                     is_main: false,
                     last_chats: past,
                     last_sync: past,
@@ -944,13 +952,21 @@ impl Worker {
                         }
                     }
                     Err(e) => {
+                        // The other person's setting does not allow it.
+                        let refused =
+                            action == "request" && e.data["code"] == "friend_requests_restricted";
+                        let text = if refused {
+                            t("friendReq.refused")
+                        } else {
+                            e.message
+                        };
                         if action == "request" {
                             self.emit(Event::FormResult {
                                 form: Form::AddFriend,
-                                result: Err(e.message),
+                                result: Err(text),
                             });
                         } else {
-                            self.emit(Event::Toast(e.message));
+                            self.emit(Event::Toast(text));
                         }
                     }
                 }
@@ -1381,6 +1397,8 @@ impl Worker {
         self.current = None;
         self.seen.clear();
         self.first_chats = true;
+        self.online = true;
+        self.failed_polls = 0;
         self.link = None;
         self.waiting_approval = false;
     }
@@ -1440,10 +1458,24 @@ impl Worker {
         let chats = match self.client.chats() {
             Ok(c) => c,
             Err(e) => {
+                // One lost request is no reason for the facts window: only
+                // when the server can't be reached twice in a row.
+                if e.is_network() {
+                    self.failed_polls += 1;
+                    if self.failed_polls >= 2 && self.online {
+                        self.online = false;
+                        self.emit(Event::Connection(false));
+                    }
+                }
                 self.session_lost(e.status);
                 return;
             }
         };
+        self.failed_polls = 0;
+        if !self.online {
+            self.online = true;
+            self.emit(Event::Connection(true));
+        }
         let my_id = self.client.me().map(|m| m.id.clone()).unwrap_or_default();
         let mut rows = Vec::with_capacity(chats.len());
         let mut unread_total = 0;

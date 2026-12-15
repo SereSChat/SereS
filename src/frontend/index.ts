@@ -12,6 +12,7 @@
   interface Me extends UserRef {
     email: string;
     show_last_seen?: boolean;
+    friend_requests_from?: "everyone" | "friends_of_friends" | "nobody";
     pub_ecdh: string;
     pub_sign: string;
     enc_private: string;
@@ -161,6 +162,8 @@
     constructor(
       message: string,
       public status: number,
+      /** Machine-readable reason the server gave, if any. */
+      public code?: string,
     ) {
       super(message);
     }
@@ -381,7 +384,7 @@
     }
     const data = await response.json().catch(() => ({}));
     if (!response.ok || data.success === false) {
-      throw new ApiError(data.message || t("common.requestFailed"), response.status);
+      throw new ApiError(data.message || t("common.requestFailed"), response.status, typeof data.code === "string" ? data.code : undefined);
     }
     return data;
   }
@@ -4174,7 +4177,7 @@
       showAlert(t(data.status === "friends" ? "friends.nowFriends" : "friends.requestSent", { name: username }));
       await refreshAll();
     } catch (error) {
-      warning.textContent = errorText(error);
+      warning.textContent = friendRequestError(error);
     }
   }
 
@@ -4466,7 +4469,7 @@
             try {
               await post(url, { username: user.username });
             } catch (error) {
-              showAlert(errorText(error));
+              showAlert(url === "/api/friends/request" ? friendRequestError(error) : errorText(error));
             }
             await refreshAll();
             reopen();
@@ -5045,6 +5048,7 @@
   function renderSettingsToggles() {
     const settings = readStore("settings");
     $("privacy-toggle").textContent = t(me.show_last_seen === false ? "privacy.showOff" : "privacy.showOn");
+    ($("friend-requests-select") as HTMLSelectElement).value = me.friend_requests_from || "everyone";
     $("notify-toggle").textContent = t(settings.notify === "on" && notificationsEnabled() ? "notify.on" : "notify.off");
     $("notify-preview-toggle").textContent = t(settings.preview === "off" ? "notify.previewOff" : "notify.previewOn");
     $("links-toggle").textContent = t(settings.links === "off" ? "links.off" : "links.on");
@@ -5060,6 +5064,24 @@
     } catch (error) {
       showAlert(errorText(error));
     }
+  }
+
+  /** Who may send me a friend request: everyone, friends of friends or nobody. */
+  async function saveFriendRequestSetting() {
+    const select = $("friend-requests-select") as HTMLSelectElement;
+    try {
+      const data = await post("/api/profile/privacy", { friend_requests_from: select.value });
+      me.friend_requests_from = data.friend_requests_from;
+      showAlert(t("friendReq.saved"));
+    } catch (error) {
+      showAlert(errorText(error));
+    }
+    renderSettingsToggles();
+  }
+
+  /** Text for a failed /api/friends/request: the other person's setting is shown translated. */
+  function friendRequestError(error: unknown) {
+    return error instanceof ApiError && error.code === "friend_requests_restricted" ? t("friendReq.refused") : errorText(error);
   }
 
   // ------------------------------------------------------------------ 2FA
@@ -5487,6 +5509,7 @@
     $("messages").addEventListener("scroll", updateJumpButton, { passive: true });
     $("lightbox").addEventListener("click", () => $("lightbox").classList.add("modal-hidden"));
     $("privacy-toggle").addEventListener("click", togglePrivacy);
+    $("friend-requests-select").addEventListener("change", saveFriendRequestSetting);
     $("links-toggle").addEventListener("click", () => {
       const settings = readStore("settings");
       settings.links = settings.links === "off" ? "on" : "off";

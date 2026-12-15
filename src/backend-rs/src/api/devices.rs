@@ -336,7 +336,7 @@ async fn approve(
     let now = now_iso();
     let cutoff = iso_ago(PENDING_SECONDS);
     let done = if allow {
-        let extended = super::auth::iso_after(super::auth::SESSION_DAYS * 24 * 60 * 60);
+        let extended = super::auth::session_expiry();
         crate::database::query(
             "UPDATE user_sessions SET approved=1, expires_at=? WHERE token_hash=? AND user_id=? AND approved=0 AND created_at>=? AND expires_at>?",
         )
@@ -1433,7 +1433,7 @@ mod tests {
                 .unwrap();
         assert_eq!(links_left, 0);
 
-        // Fresh pending session within 15-min window -> approved and extended to ~90 days.
+        // Fresh pending session within 15-min window -> approved and extended to SESSION_DAYS.
         let pend_ok = hash_token("pend-ok");
         let short_exp = (chrono::Utc::now() + chrono::Duration::minutes(10))
             .format("%Y-%m-%dT%H:%M:%SZ")
@@ -1460,12 +1460,12 @@ mod tests {
         .fetch_one(&state.db)
         .await
         .unwrap();
-        let eighty_days = (chrono::Utc::now() + chrono::Duration::days(80))
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
+        let almost =
+            super::super::auth::iso_after((super::super::auth::SESSION_DAYS - 1) * 24 * 60 * 60);
         assert!(
-            extended_exp > eighty_days,
-            "approved session expires_at {extended_exp} should be extended to ~90 days"
+            extended_exp > almost,
+            "approved session expires_at {extended_exp} should be extended to ~{} days",
+            super::super::auth::SESSION_DAYS
         );
 
         // Expired pending session (created >15m ago) -> rejected.

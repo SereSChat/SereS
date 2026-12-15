@@ -44,6 +44,9 @@ const COLUMN_UPGRADES: &[(&str, &[(&str, &str)])] = &[
             // account's signing key. The seed is inside enc_private.
             ("pub_kem", "TEXT"),
             ("kem_sig", "TEXT"),
+            // Who may send this account a friend request:
+            // 0 = everyone, 1 = only friends of friends, 2 = nobody.
+            ("friend_requests_from", "INTEGER NOT NULL DEFAULT 0"),
         ],
     ),
     // Per device: when it was last used and which browser / system it is.
@@ -548,6 +551,34 @@ pub async fn ensure_server_secret(pool: &Db) -> Result<()> {
     Ok(())
 }
 
+/// Sessions used to expire 90 days after login. Approved sessions that are
+/// still valid get the new sliding expiry (`SESSION_DAYS` from now) once;
+/// after that only using a device moves its expiry forward.
+pub async fn extend_valid_sessions(pool: &Db) -> Result<()> {
+    let now = crate::api::auth::now_iso();
+    let expiry = crate::api::auth::session_expiry();
+    let mut tx = pool.begin_write().await?;
+    let claimed = crate::database::query(
+        "INSERT OR IGNORE INTO meta(key,value) VALUES('sessions_sliding_400d_migrated',?)",
+    )
+    .bind(&now)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if claimed == 1 {
+        crate::database::query(
+            "UPDATE user_sessions SET expires_at=? WHERE approved=1 AND expires_at>? AND expires_at<?",
+        )
+        .bind(&expiry)
+        .bind(&now)
+        .bind(&expiry)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Imports the previous JSON/per-chat SQLite format once, without deleting the
 /// original files. Data remains end-to-end encrypted exactly as before.
 pub async fn import_legacy(pool: &Db, data_dir: &Path) -> Result<()> {
@@ -1024,6 +1055,82 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn valid_approved_sessions_get_the_sliding_expiry() {
+        let fixture = Fixture::new();
+        let pool = connect(&fixture.0.join("users.db")).await.unwrap();
+        crate::database::query("INSERT INTO users(id,username) VALUES('u1','alice')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        crate::database::query(
+            "INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES
+             ('valid','u1','2001-01-01T00:00:00Z','now',1),
+             ('expired','u1','2000-01-01T00:00:00Z','now',1),
+             ('pending','u1','2999-01-01T00:00:00Z','now',0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        // Still valid, but would end in 10 days under the old 90-day rule.
+        crate::database::query("UPDATE user_sessions SET expires_at=? WHERE token_hash='valid'")
+            .bind(crate::api::auth::iso_after(10 * 24 * 60 * 60))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        extend_valid_sessions(&pool).await.unwrap();
+        // Only once: a restart must not extend sessions that are not used.
+        let short = crate::api::auth::iso_after(5 * 24 * 60 * 60);
+        crate::database::query("UPDATE user_sessions SET expires_at=? WHERE token_hash='valid'")
+            .bind(&short)
+            .execute(&pool)
+            .await
+            .unwrap();
+        extend_valid_sessions(&pool).await.unwrap();
+        let after_restart: String = crate::database::query_scalar(
+            "SELECT expires_at FROM user_sessions WHERE token_hash='valid'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(after_restart, short);
+        crate::database::query("UPDATE user_sessions SET expires_at=? WHERE token_hash='valid'")
+            .bind(crate::api::auth::session_expiry())
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let rows: Vec<(String, String)> = crate::database::query(
+            "SELECT token_hash,expires_at FROM user_sessions ORDER BY token_hash",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row.try_get("token_hash").unwrap(),
+                row.try_get("expires_at").unwrap(),
+            )
+        })
+        .collect();
+        assert_eq!(
+            rows[0],
+            ("expired".to_owned(), "2000-01-01T00:00:00Z".to_owned())
+        );
+        assert_eq!(
+            rows[1],
+            ("pending".to_owned(), "2999-01-01T00:00:00Z".to_owned())
+        );
+        assert_eq!(rows[2].0, "valid");
+        assert!(
+            rows[2].1
+                > crate::api::auth::iso_after((crate::api::auth::SESSION_DAYS - 1) * 24 * 60 * 60)
+        );
         pool.close().await;
     }
 
