@@ -952,13 +952,21 @@ impl Worker {
                         }
                     }
                     Err(e) => {
+                        // The other person's setting does not allow it.
+                        let refused =
+                            action == "request" && e.data["code"] == "friend_requests_restricted";
+                        let text = if refused {
+                            t("friendReq.refused")
+                        } else {
+                            e.message
+                        };
                         if action == "request" {
                             self.emit(Event::FormResult {
                                 form: Form::AddFriend,
-                                result: Err(e.message),
+                                result: Err(text),
                             });
                         } else {
-                            self.emit(Event::Toast(e.message));
+                            self.emit(Event::Toast(text));
                         }
                     }
                 }

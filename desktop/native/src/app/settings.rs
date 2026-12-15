@@ -313,6 +313,28 @@ impl SeresApp {
                                 });
                             }
                             theme::hint(ui, &t("privacy.hint"));
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(t("friendReq.label")).color(pal().text));
+                            let current = me
+                                .friend_requests_from
+                                .clone()
+                                .unwrap_or_else(|| "everyone".into());
+                            let mut chosen = current.clone();
+                            for (value, key) in [
+                                ("everyone", "friendReq.everyone"),
+                                ("friends_of_friends", "friendReq.friendsOfFriends"),
+                                ("nobody", "friendReq.nobody"),
+                            ] {
+                                ui.radio_value(&mut chosen, value.to_string(), t(key));
+                            }
+                            if chosen != current {
+                                cmds.push(Cmd::Profile {
+                                    what: "privacy".into(),
+                                    body: serde_json::json!({ "friend_requests_from": chosen }),
+                                    done: "friendReq.saved".into(),
+                                });
+                            }
+                            ui.add_space(6.0);
                             settings_changed |= theme::toggle(
                                 ui,
                                 &mut self.settings.notifications,

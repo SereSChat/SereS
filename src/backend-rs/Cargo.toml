@@ -38,7 +38,7 @@ webauthn-rs = { version = "0.6", features = ["danger-allow-state-serialisation"]
 webauthn-rs-core = "0.6"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [profile.release]
 # Thin LTO gives nearly all of fat LTO's speed at a fraction of the build time.

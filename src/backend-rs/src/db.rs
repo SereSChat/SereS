@@ -44,6 +44,9 @@ const COLUMN_UPGRADES: &[(&str, &[(&str, &str)])] = &[
             // account's signing key. The seed is inside enc_private.
             ("pub_kem", "TEXT"),
             ("kem_sig", "TEXT"),
+            // Who may send this account a friend request:
+            // 0 = everyone, 1 = only friends of friends, 2 = nobody.
+            ("friend_requests_from", "INTEGER NOT NULL DEFAULT 0"),
         ],
     ),
     // Per device: when it was last used and which browser / system it is.
