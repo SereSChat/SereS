@@ -267,8 +267,9 @@ async fn set_main(
     if updated.rows_affected() != 1 {
         return Err(main_only());
     }
-    // Links approved by the previous main device can't be collected any more.
-    crate::database::query("DELETE FROM device_links WHERE user_id=? AND state='approved'")
+    // Links approved by the previous main device can't be collected any more,
+    // and its QR codes for phones (shown or scanned) end with its role.
+    crate::database::query("DELETE FROM device_links WHERE user_id=?")
         .bind(&user_id)
         .execute(&mut *tx)
         .await
@@ -554,7 +555,7 @@ async fn link_find(
     }
     let row = if let Some(token) = body.get("token").and_then(Value::as_str) {
         crate::database::query(
-            "SELECT * FROM device_links WHERE token_hash=? AND expires_at>? AND state='waiting'",
+            "SELECT * FROM device_links WHERE token_hash=? AND expires_at>? AND state='waiting' AND (user_id IS NULL OR user_id=?)",
         )
         .bind(hash_token(token))
     } else {
@@ -564,11 +565,13 @@ async fn link_find(
             .map(|c| c.to_ascii_uppercase())
             .collect();
         crate::database::query(
-            "SELECT * FROM device_links WHERE code=? AND expires_at>? AND state='waiting'",
+            "SELECT * FROM device_links WHERE code=? AND expires_at>? AND state='waiting' AND (user_id IS NULL OR user_id=?)",
         )
         .bind(code)
     }
     .bind(now_iso())
+    // A QR code shown by a main device belongs to its account only.
+    .bind(&me.id)
     .fetch_optional(&state.db)
     .await
     .map_err(|_| db_error())?
@@ -660,9 +663,10 @@ async fn link_deny(
     }
     let id = str_field(&body, "id", 128)?;
     let _ = crate::database::query(
-        "UPDATE device_links SET state='denied' WHERE token_hash=? AND state='waiting'",
+        "UPDATE device_links SET state='denied' WHERE token_hash=? AND state='waiting' AND (user_id IS NULL OR user_id=?)",
     )
     .bind(id)
+    .bind(&me.id)
     .execute(&state.db)
     .await;
     Ok(json_ok(json!({})))
@@ -724,6 +728,13 @@ async fn link_offer_status(
     if !me.is_main() {
         return Err(main_only());
     }
+    // Asked every 2 s while the QR code is shown (10 minutes at most).
+    if state.rate_limited(format!("link-offer-status:{}", me.id), 120, 60) {
+        return Err(ApiError::new(
+            "Too many attempts, please try again later",
+            StatusCode::TOO_MANY_REQUESTS,
+        ));
+    }
     let code = str_field(&body, "code", 20)?;
     let row = crate::database::query(
         "SELECT * FROM device_links WHERE code=? AND user_id=? AND expires_at>? AND state IN ('offer','waiting')",
@@ -755,6 +766,15 @@ async fn link_offer_cancel(
     Json(body): Json<Value>,
 ) -> ApiResult<Response> {
     let me = me(&state, &headers).await?;
+    if !me.is_main() {
+        return Err(main_only());
+    }
+    if state.rate_limited(format!("link-offer-cancel:{}", me.id), 30, 600) {
+        return Err(ApiError::new(
+            "Too many attempts, please try again later",
+            StatusCode::TOO_MANY_REQUESTS,
+        ));
+    }
     let code = str_field(&body, "code", 20)?;
     let _ = crate::database::query(
         "DELETE FROM device_links WHERE code=? AND user_id=? AND state='offer'",
@@ -1118,6 +1138,43 @@ mod tests {
         let id = status["id"].as_str().unwrap().to_string();
 
         let sealed = json!({"id": id, "sealed": {"epub": "e", "iv": "i", "ct": "c"}});
+        // Another account's main device can't look it up or refuse it either.
+        for query in [json!({"code": code}), json!({"token": phone_token})] {
+            let err = link_find(State(state.clone()), cookie("main-other"), Json(query))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                axum::response::IntoResponse::into_response(err).status(),
+                StatusCode::NOT_FOUND
+            );
+        }
+        link_deny(
+            State(state.clone()),
+            cookie("main-other"),
+            Json(json!({"id": id})),
+        )
+        .await
+        .unwrap();
+        let still: String =
+            crate::database::query_scalar("SELECT state FROM device_links WHERE token_hash=?")
+                .bind(&id)
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        assert_eq!(still, "waiting");
+        // The own main device finds it by its code.
+        let found = body_json(
+            link_find(
+                State(state.clone()),
+                cookie("main-offer"),
+                Json(json!({"code": code})),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(found["id"], id.as_str());
+
         // Another account's main device can't approve it.
         let err = link_approve(
             State(state.clone()),

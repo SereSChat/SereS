@@ -6097,7 +6097,12 @@
    * QR code, the phone scans it on its login page and sends its key. Then the
    * usual question with the check number follows.
    */
+  /** Set while a QR code for a phone is being asked for or shown (double clicks open it once). */
+  let linkOfferOpen = false;
+
   async function showLinkOffer() {
+    if (linkOfferOpen) return;
+    linkOfferOpen = true;
     const modal = $("link-offer-modal");
     const warning = $("link-offer-warning");
     const qr = $("link-offer-qr");
@@ -6107,33 +6112,53 @@
     try {
       offer = await post("/api/link/offer", {});
     } catch (error) {
+      linkOfferOpen = false;
       showAlert(errorText(error));
       return;
     }
     const session = { stop: false };
+    // Closed by the button, Escape or a click beside the box (the modal is
+    // data-locked, so closeAllModals leaves it to this function).
     const close = () => {
+      if (session.stop) return;
       session.stop = true;
+      linkOfferOpen = false;
+      deviceDialogOpen = false;
       modal.classList.add("modal-hidden");
       $("link-offer-cancel").removeEventListener("click", onCancel);
-      deviceDialogOpen = false;
+      modal.removeEventListener("click", onOutside);
+      document.removeEventListener("keydown", onKey);
     };
     const onCancel = () => {
+      if (session.stop) return;
       close();
       post("/api/link/offer/cancel", { code: offer.code }).catch(() => {});
     };
+    const onOutside = (event: Event) => {
+      if (event.target === modal) onCancel();
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onCancel();
+    };
     $("link-offer-cancel").addEventListener("click", onCancel);
+    modal.addEventListener("click", onOutside);
+    document.addEventListener("keydown", onKey);
     // The https link opens the login page when scanned with a phone camera;
-    // the SereS app's own scanner reads it as well.
-    qr.appendChild(SeresQR.toSvg(`${window.location.origin}/login.html?offer=${encodeURIComponent(offer.offer)}`));
+    // the SereS app's own scanner reads it as well. The one-time offer is in
+    // the #fragment, which browsers never send to the server (no logs).
+    qr.appendChild(SeresQR.toSvg(`${window.location.origin}/login.html#offer=${encodeURIComponent(offer.offer)}`));
     deviceDialogOpen = true;
     modal.classList.remove("modal-hidden");
-    const until = Date.now() + Number(offer.expires_in || 600) * 1000;
+    const until = Date.now() + Number(offer.expires_in ?? 600) * 1000;
+    const expired = () => {
+      qr.textContent = "";
+      warning.textContent = t("offer.expired");
+    };
     while (!session.stop) {
       await new Promise((resolve) => setTimeout(resolve, 2000));
       if (session.stop) return;
       if (Date.now() > until) {
-        qr.textContent = "";
-        warning.textContent = t("offer.expired");
+        expired();
         return;
       }
       let status: { state: string; id?: string; pub?: string; user_agent?: string | null };
@@ -6141,12 +6166,12 @@
         status = await post("/api/link/offer/status", { code: offer.code });
       } catch (error) {
         if (error instanceof ApiError && error.status === 410) {
-          qr.textContent = "";
-          warning.textContent = t("offer.expired");
+          expired();
           return;
         }
         continue;
       }
+      if (session.stop) return;
       if (status.state === "scanned" && status.id && status.pub) {
         close();
         try {

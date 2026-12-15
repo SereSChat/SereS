@@ -2088,3 +2088,126 @@ test("delete account: needs the exact username, sends the password hash, then cl
   assert.equal(await env.window.SeresCrypto.loadIdentity(alice.userId), null, "the keys in this browser are gone");
   assert.ok(env.navigations.some((u) => u.endsWith("/login.html?deleted=1")), "goes to the login page");
 });
+
+// =========================================================================
+// Logging in on a phone by scanning the main device's QR code (/api/link/offer)
+// =========================================================================
+
+async function offerIndexEnv(calls) {
+  const subtle = webcrypto.subtle;
+  const kp = await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
+  const sp = await subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
+  const pubEcdh = Buffer.from(await subtle.exportKey("spki", kp.publicKey)).toString("base64");
+  const pubSign = Buffer.from(await subtle.exportKey("spki", sp.publicKey)).toString("base64");
+  const env = createDomEnv({
+    url: "https://seres.example/index.html",
+    fetch: async (url, opts) => {
+      calls.push({ url, body: opts && opts.body ? JSON.parse(opts.body) : null });
+      if (url === "/api/me") {
+        return { ok: true, status: 200, json: async () => ({ success: true, user: { id: "u1", username: "alice", pub_ecdh: pubEcdh, pub_sign: pubSign, enc_private: "{}" } }) };
+      }
+      if (url === "/api/users/keys?ids=u1") {
+        return { ok: true, status: 200, json: async () => ({ success: true, users: [{ id: "u1", username: "alice", pub_ecdh: pubEcdh, pub_sign: pubSign, previous_keys: [] }] }) };
+      }
+      if (url === "/api/devices") {
+        return { ok: true, status: 200, json: async () => ({ success: true, is_main: true, has_main: true, devices: [{ id: "d1", approved: true, current: true, main: true, created_at: "2026-01-01T00:00:00Z" }] }) };
+      }
+      if (url === "/api/link/offer") {
+        await new Promise((r) => setTimeout(r, 20));
+        return { ok: true, status: 200, json: async () => ({ success: true, offer: "offer-token", code: "ABCD1234", expires_in: 600 }) };
+      }
+      if (url === "/api/friends") return { ok: true, status: 200, json: async () => ({ success: true, friends: [], incoming: [], outgoing: [], blocked: [] }) };
+      if (url === "/api/chats") return { ok: true, status: 200, json: async () => ({ success: true, chats: [] }) };
+      return { ok: true, status: 200, json: async () => ({ success: true }) };
+    },
+  });
+  env.loadScripts(["language/en.js", "i18n.js", "qr.js", "emoji.js", "format.js", "crypto.js", "codes.js", "passkeys.js", "devices.js", "calls.js", "index.js"]);
+  await env.window.SeresCrypto.saveIdentity({ userId: "u1", ecdhPriv: kp.privateKey, signPriv: sp.privateKey, pubEcdh, pubSign });
+  return env;
+}
+
+test("link offer: the main device shows the offer in the #fragment, once, and cancels it when closed beside the box", async () => {
+  const calls = [];
+  const env = await offerIndexEnv(calls);
+  let qrPayload = null;
+  const origToSvg = env.window.SeresQR.toSvg;
+  env.window.SeresQR.toSvg = (txt) => {
+    qrPayload = txt;
+    return origToSvg(txt);
+  };
+  await env.fireDomContentLoaded();
+  const modal = env.getById("link-offer-modal");
+  modal.classList.add("modal-hidden");
+  // Wait until the app finished starting (devices loaded).
+  for (let i = 0; i < 100 && !calls.some((c) => c.url === "/api/devices"); i++) await new Promise((r) => setTimeout(r, 10));
+  await new Promise((r) => setTimeout(r, 100));
+  // Two quick clicks ask for one QR code.
+  env.getById("link-offer-btn").click();
+  env.getById("link-offer-btn").click();
+  for (let i = 0; i < 50 && modal.classList.contains("modal-hidden"); i++) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(calls.filter((c) => c.url === "/api/link/offer").length, 1, "one offer per open dialog");
+  assert.equal(modal.classList.contains("modal-hidden"), false, "the QR code is shown");
+  assert.equal(qrPayload, "https://seres.example/login.html#offer=offer-token", `offer belongs in the fragment, got ${qrPayload}`);
+
+  // A click beside the box (the modal is data-locked) cancels the offer.
+  modal.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(modal.classList.contains("modal-hidden"), true, "closed");
+  const cancels = calls.filter((c) => c.url === "/api/link/offer/cancel");
+  assert.deepEqual(cancels.map((c) => c.body), [{ code: "ABCD1234" }]);
+
+  // Closed, it can be opened again.
+  env.getById("link-offer-btn").click();
+  for (let i = 0; i < 50 && modal.classList.contains("modal-hidden"); i++) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(calls.filter((c) => c.url === "/api/link/offer").length, 2);
+  env.getById("link-offer-cancel").click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(calls.filter((c) => c.url === "/api/link/offer/cancel").length, 2);
+});
+
+function offerLoginEnv(url, calls) {
+  const env = createDomEnv({
+    url,
+    fetch: async (u, opts) => {
+      calls.push({ url: u, body: opts && opts.body ? JSON.parse(opts.body) : null });
+      if (u === "/api/link/claim") {
+        return { ok: true, status: 200, json: async () => ({ success: true, token: "fresh-token", code: "ABCD1234", expires_in: 600 }) };
+      }
+      if (u === "/api/link/status") return { ok: true, status: 200, json: async () => ({ success: true, state: "denied" }) };
+      return { ok: false, status: 404, json: async () => ({}) };
+    },
+  });
+  env.loadScripts(["language/en.js", "i18n.js", "qr.js", "devices.js", "crypto.js", "codes.js", "passkeys.js", "login.js"]);
+  return env;
+}
+
+test("link offer: the phone claims an offer from #offer= (and older ?offer=) and drops it from the address", async () => {
+  for (const url of ["https://seres.example/login.html#offer=tok%2Fa", "https://seres.example/login.html?offer=tok%2Fa"]) {
+    const calls = [];
+    const env = offerLoginEnv(url, calls);
+    await env.fireDomContentLoaded();
+    for (let i = 0; i < 50 && !calls.some((c) => c.url === "/api/link/claim"); i++) await new Promise((r) => setTimeout(r, 10));
+    const claim = calls.find((c) => c.url === "/api/link/claim");
+    assert.ok(claim, `claimed from ${url}`);
+    assert.equal(claim.body.offer, "tok/a");
+    assert.equal(env.window.location.href, "https://seres.example/login.html", "offer removed from the address");
+    for (let i = 0; i < 50 && !calls.some((c) => c.url === "/api/link/status"); i++) await new Promise((r) => setTimeout(r, 50));
+    const status = calls.find((c) => c.url === "/api/link/status");
+    assert.equal(status && status.body.token, "fresh-token", "waits with the fresh token, not the offer");
+  }
+});
+
+test("link offer: a scanned QR code of another server is refused", async () => {
+  const calls = [];
+  const env = offerLoginEnv("https://seres.example/login.html", calls);
+  const scans = ["https://evil.example/login.html#offer=x", "https://seres.example/login.html#offer=mine"];
+  env.window.SeresQRScan = { available: () => true, scan: async () => scans.shift() };
+  await env.fireDomContentLoaded();
+  env.getById("offer-scan-link").click();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(calls.filter((c) => c.url === "/api/link/claim").length, 0, "no claim for a foreign origin");
+  assert.match(env.getById("warning").textContent, /not a SereS login code/);
+  env.getById("offer-scan-link").click();
+  for (let i = 0; i < 50 && !calls.some((c) => c.url === "/api/link/claim"); i++) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(calls.find((c) => c.url === "/api/link/claim").body.offer, "mine");
+});

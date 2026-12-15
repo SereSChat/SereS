@@ -6,7 +6,7 @@
 // which is only loaded when the scanner opens.
 const SeresQRScan = (() => {
     const t = SeresI18n.t;
-    const JSQR_SRC = "jsqr.js?v=2026121402";
+    const JSQR_SRC = "jsqr.js?v=2026121501";
     let jsqrLoading = null;
     function loadJsQr() {
         if (window.jsQR)
