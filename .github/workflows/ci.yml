@@ -66,6 +66,44 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: false
 
+  rust-backend-windows:
+    name: Rust Backend (Windows check)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src/backend-rs -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # web-push pulls in openssl-sys, which needs OpenSSL headers and libs.
+      # The runner image ships OpenSSL; install it only if it is missing.
+      - name: Locate OpenSSL
+        shell: pwsh
+        run: |
+          $dir = "C:\Program Files\OpenSSL"
+          if (-not (Test-Path "$dir\include\openssl\ssl.h")) {
+            choco install openssl --no-progress -y
+          }
+          # The installer keeps the import libraries in lib\VC\x64\MD (OpenSSL 3).
+          $lib = Get-ChildItem -Path "$dir\lib" -Recurse -Filter libssl.lib |
+            Sort-Object { $_.FullName -notmatch 'x64\\MD$|x64\\MD\\' } |
+            Select-Object -First 1
+          if (-not $lib) { throw "libssl.lib not found under $dir\lib" }
+          Write-Host "Using OpenSSL libraries in $($lib.DirectoryName)"
+          "OPENSSL_LIB_DIR=$($lib.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "OPENSSL_INCLUDE_DIR=$dir\include" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      # The backend has Windows-only code (windows-sys in main.rs) that the
+      # Linux jobs never compile.
+      - name: Check backend on Windows
+        run: cargo check --locked --all-targets --manifest-path src/backend-rs/Cargo.toml
+
   rust-backend-mariadb:
     name: Rust Backend on MariaDB (tests, every query prepared)
     runs-on: ubuntu-latest
@@ -161,7 +199,7 @@ jobs:
       - name: Verify Matrix bundle parity
         run: |
           npm --prefix src/matrix run build
-          git diff --exit-code -- src/public/matrix.js src/public/pkg/ src/public/licenses/
+          git diff --exit-code -- src/public/matrix.js src/public/pqc.js src/public/pkg/ src/public/licenses/
 
       - name: Upload Matrix coverage to Codecov
         uses: codecov/codecov-action@v7
