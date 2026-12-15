@@ -81,6 +81,17 @@ jobs:
           workspaces: src/backend-rs -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      # web-push pulls in openssl-sys, which needs OpenSSL headers and libs.
+      # The runner image ships OpenSSL; install it only if it is missing.
+      - name: Locate OpenSSL
+        shell: pwsh
+        run: |
+          $dir = "C:\Program Files\OpenSSL"
+          if (-not (Test-Path "$dir\include\openssl\ssl.h")) {
+            choco install openssl --no-progress -y
+          }
+          "OPENSSL_DIR=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append
+
       # The backend has Windows-only code (windows-sys in main.rs) that the
       # Linux jobs never compile.
       - name: Check backend on Windows
