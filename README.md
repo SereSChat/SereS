@@ -149,6 +149,12 @@ e-mail, change e-mail or display name, export a user's data, reset 2FA, reset pr
 entries, end admin sessions, and an audit log of every admin action. Messages stay end-to-end
 encrypted and can't be read there.
 
+Status page (System tab): every 5 minutes the admin container checks the web app (`PUBLIC_URL`),
+the chat server, the database, the Windows app updates (`/desktop/version.json` and the Microsoft
+Store check), Apple push for the iOS app, web push, the TURN servers for calls (STUN request) and
+the mail server (connects, sends nothing). It shows each result, the last 24 hours as bars and the
+uptime of the last 24 hours and 7 days; "Check now" runs the checks right away.
+
 New users: the panel shows the temporary password once (valid 1–30 days, default 7). At the first
 sign-in on the website the person must choose their own password; only then are their encryption
 keys created, in their browser. Until then they get no session at all.

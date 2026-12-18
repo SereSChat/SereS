@@ -1033,10 +1033,96 @@ function storeCard(store) {
     box.append(...parts, actions);
     return box;
 }
+/// Name and icon of each service on the status page (ids from the server).
+const SERVICES = {
+    web: ["Web-App", "language", "Chat-Seite über die öffentliche Adresse"],
+    server: ["Chat-Server", "dns", "API für Web, iOS- und Windows-App"],
+    database: ["Datenbank", "database", "Konten, Chats, Nachrichten"],
+    windows: ["Windows-App", "desktop_windows", "Update-Datei und Microsoft Store"],
+    ios: ["iOS-App", "phone_iphone", "Apple-Push für Nachrichten und Anrufe"],
+    web_push: ["Web-Push", "notifications", "Benachrichtigungen im Browser"],
+    turn: ["Anrufe", "call", "TURN-Server für Sprach- und Videoanrufe"],
+    mail: ["E-Mail", "mail", "Codes und Passwort-Links"],
+};
+const STATE_TEXT = {
+    ok: "Läuft",
+    warn: "Eingeschränkt",
+    down: "Ausgefallen",
+    off: "Nicht eingerichtet",
+};
+function statusBars(bars) {
+    const box = el("div", null, "status-bars");
+    box.setAttribute("aria-hidden", "true");
+    bars.forEach((b, i) => {
+        const bar = el("span", null, `status-bar ${b || "none"}`);
+        const hoursAgo = (bars.length - i) / 2;
+        bar.title = `${hoursAgo <= 0.5 ? "letzte halbe Stunde" : `vor ${hoursAgo} Std.`}: ${b ? STATE_TEXT[b] : "keine Daten"}`;
+        box.append(bar);
+    });
+    return box;
+}
+/// Card: status page of all services (checked by the server every 5 minutes).
+function statusCard(status, reload) {
+    const box = el("div", null, "card wide");
+    const head = el("div", null, "card-head");
+    const checkButton = button("Jetzt prüfen", "", async () => {
+        checkButton.disabled = true;
+        await run(async () => {
+            await api("/api/admin/status/check", {});
+            toast("Alle Dienste geprüft.");
+            await reload();
+        });
+        checkButton.disabled = false;
+    }, "refresh");
+    head.append(el("h2", "Status der Dienste"), checkButton);
+    box.append(head);
+    if (!status) {
+        box.append(el("p", "Konnte nicht geladen werden.", "muted"));
+        return box;
+    }
+    const services = status.services || [];
+    const states = services.map((x) => String(x.state || ""));
+    const [overall, overallClass, overallIcon] = states.includes("down")
+        ? ["Mindestens ein Dienst ist ausgefallen", "down", "error"]
+        : states.includes("warn")
+            ? ["Einige Dienste sind eingeschränkt", "warn", "warning"]
+            : states.some((x) => x === "ok")
+                ? ["Alle Dienste laufen", "ok", "check_circle"]
+                : ["Noch keine Prüfung", "none", "hourglass_empty"];
+    const banner = el("div", null, `status-banner ${overallClass}`);
+    const bannerText = el("div");
+    bannerText.append(el("div", overall, "title"), el("div", status.checked_at ? `Zuletzt geprüft ${ago(status.checked_at)} · automatisch alle ${status.every_minutes || 5} Min.` : "Die erste Prüfung läuft gleich nach dem Start.", "muted tiny"));
+    banner.append(icon(overallIcon), bannerText);
+    box.append(banner);
+    const list = el("div", null, "status-list");
+    for (const service of services) {
+        const [name, iconName, about] = SERVICES[service.id] || [service.id, "help", ""];
+        const state = String(service.state || "none");
+        const row = el("div", null, "status-row");
+        const label = el("div", null, "status-name");
+        const text = el("div");
+        text.style.minWidth = "0";
+        text.append(el("div", name, "title"), el("div", service.detail || about, "muted tiny"));
+        label.append(icon(iconName), text);
+        const pill = el("span", state === "none" ? "Ungeprüft" : STATE_TEXT[state] || state, `status-pill ${state}`);
+        const facts = [];
+        if (service.ms != null)
+            facts.push(`${num(service.ms)} ms`);
+        if (service.uptime_24h != null)
+            facts.push(`${String(service.uptime_24h).replace(".", ",")} % (24 Std.)`);
+        if (service.uptime_7d != null)
+            facts.push(`${String(service.uptime_7d).replace(".", ",")} % (7 Tage)`);
+        row.append(label, pill, el("span", facts.join(" · "), "status-facts muted tiny"), statusBars(service.bars || []));
+        list.append(row);
+    }
+    box.append(list, el("p", "Balken: die letzten 24 Stunden, je eine halbe Stunde. Grün läuft, gelb eingeschränkt, rot ausgefallen, grau nicht eingerichtet.", "muted tiny"));
+    return box;
+}
 async function loadSystem() {
-    const [s, store] = await Promise.all([
+    const [s, store, status] = await Promise.all([
         api("/api/admin/system"),
         api("/api/admin/store").catch(() => null),
+        api("/api/admin/status").catch(() => null),
     ]);
     const card = (title, ...children) => {
         const box = el("div", null, "card");
@@ -1063,7 +1149,7 @@ async function loadSystem() {
         });
     }, "cleaning_services");
     cleanButton.disabled = old === 0;
-    $("system").replaceChildren(card("Server", info([
+    $("system").replaceChildren(statusCard(status, loadSystem), card("Server", info([
         ["Version", s.backend_version || "–"],
         ["Läuft seit", duration(Number(s.uptime_seconds || 0))],
         ["Datenbank", s.database || "–"],
