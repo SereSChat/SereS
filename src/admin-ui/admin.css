@@ -170,6 +170,40 @@ input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px v
 .banner { display: flex; gap: 10px; align-items: flex-start; border-radius: 12px; padding: 10px 12px; background: var(--danger-soft); color: #ffb1a9; font-size: .9rem; }
 
 /* ---------- system ---------- */
+.card.wide { grid-column: 1 / -1; }
+.status-banner { display: flex; align-items: center; gap: 12px; margin: 14px 0 6px; padding: 12px 14px; border-radius: 12px; background: var(--raised); }
+.status-banner .icon { font-size: 26px; color: var(--muted); }
+.status-banner .title { font-weight: 650; }
+.status-banner.ok { background: rgba(79, 178, 134, .12); }
+.status-banner.ok .icon { color: var(--ok); }
+.status-banner.warn { background: rgba(217, 164, 65, .13); }
+.status-banner.warn .icon { color: var(--warn); }
+.status-banner.down { background: var(--danger-soft); }
+.status-banner.down .icon { color: var(--danger); }
+.status-list { display: grid; margin-bottom: 8px; }
+.status-row { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(180px, 300px); grid-template-areas: "name pill bars" "name facts bars"; align-items: center; gap: 3px 18px; padding: 11px 0; border-bottom: 1px solid var(--border); }
+.status-row:last-child { border-bottom: 0; }
+.status-name { grid-area: name; display: flex; align-items: center; gap: 12px; min-width: 0; }
+.status-name > .icon { color: var(--muted); }
+.status-name .title { font-weight: 600; }
+.status-name .tiny { overflow-wrap: anywhere; }
+.status-row .status-pill { grid-area: pill; justify-self: end; }
+.status-facts { grid-area: facts; text-align: right; }
+.status-pill { font-size: .72rem; font-weight: 650; border-radius: 999px; padding: 3px 9px; background: var(--raised); color: var(--muted); white-space: nowrap; }
+.status-pill.ok { background: rgba(79, 178, 134, .15); color: #8fdcb8; }
+.status-pill.warn { background: rgba(217, 164, 65, .16); color: #f0c97a; }
+.status-pill.down { background: var(--danger-soft); color: #ff9d94; }
+.status-bars { grid-area: bars; display: flex; gap: 2px; height: 26px; align-items: stretch; }
+.status-bar { flex: 1; min-width: 2px; border-radius: 2px; background: var(--raised); }
+.status-bar.ok { background: var(--ok); }
+.status-bar.warn { background: var(--warn); }
+.status-bar.down { background: var(--danger); }
+.status-bar.off { background: #4a5556; }
+@media (max-width: 800px) {
+  .status-row { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "name pill" "bars bars" "facts facts"; gap: 8px 12px; }
+  .status-bars { height: 20px; }
+  .status-facts { text-align: left; }
+}
 .check-list { display: grid; gap: 2px; }
 .check { display: flex; align-items: center; gap: 10px; padding: 9px 0; border-bottom: 1px solid var(--border); }
 .check:last-child { border-bottom: 0; }
