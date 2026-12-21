@@ -10,6 +10,6 @@
     "icons": "tauri icon ../src/public/assets/icons/icon-512.png"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "2.13.0"
+    "@tauri-apps/cli": "2.13.1"
   }
 }
