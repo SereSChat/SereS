@@ -82,30 +82,113 @@ pub enum ApprovalState {
     Refused,
 }
 
+#[derive(Debug, Clone)]
+pub struct LinkSas {
+    pub main_nonce: String,
+    pub main_pub: String,
+    pub check: String,
+    pub binding: String,
+}
+
 pub struct LinkStart {
     pub token: String,
     pub code: String,
-    pub check: String,
+    pub check: Option<String>,
     pub qr: String,
     pub url: String,
     pub expires_in: u64,
     pair: LinkKeyPair,
+    device_nonce: String,
+    pub sas: Option<LinkSas>,
 }
 
 pub enum LinkState {
     Waiting,
+    Challenged(String),
     Done,
     Denied,
     Expired,
 }
 
-/// A device waiting to be linked (found by its code).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkVerification {
+    QrVerified,
+    SasPending {
+        sas_commit: String,
+        main_nonce: String,
+        main_pub: String,
+    },
+    SasReady {
+        check: String,
+        binding: String,
+    },
+}
+
+/// A device waiting to be linked (found by its code or link URI).
 #[derive(Debug, Clone)]
 pub struct LinkRequest {
     pub id: String,
     pub public: String,
     pub user_agent: Option<String>,
-    pub check: String,
+    pub verification: LinkVerification,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedLinkInput {
+    Token { token: String, expected_k: String },
+    Code(String),
+}
+
+/// Parses a scanned/pasted device-link URI (`/?link=...#k=...`,
+/// `seres://link?link=...&k=...`, `?link=...&k=...`) or a manual 8-char code.
+/// Token links must include a valid base64url `k` commitment; rejecting links
+/// without `k` prevents stripping `#k=` to bypass QR verification.
+pub fn parse_link_input(input: &str) -> Result<ParsedLinkInput, String> {
+    let trimmed = input.trim();
+    if trimmed.contains("link=") {
+        let mut token: Option<String> = None;
+        let mut k: Option<String> = None;
+        let (before_frag, frag) = match trimmed.split_once('#') {
+            Some((a, b)) => (a, Some(b)),
+            None => (trimmed, None),
+        };
+        let query = match before_frag.split_once('?') {
+            Some((_, q)) => q,
+            None => before_frag,
+        };
+        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            match key.as_ref() {
+                "link" if !value.is_empty() => token = Some(value.into_owned()),
+                "k" if k.is_none() => k = Some(value.into_owned()),
+                _ => {}
+            }
+        }
+        if let Some(fragment) = frag {
+            for (key, value) in url::form_urlencoded::parse(fragment.as_bytes()) {
+                match key.as_ref() {
+                    "k" => k = Some(value.into_owned()),
+                    "link" if token.is_none() && !value.is_empty() => {
+                        token = Some(value.into_owned())
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let Some(token) = token.filter(|t| !t.is_empty()) else {
+            return Err(t("link.missingKey"));
+        };
+        let Some(expected_k) = k.filter(|v| crypto::is_valid_link_param(v)) else {
+            return Err(t("link.missingKey"));
+        };
+        Ok(ParsedLinkInput::Token { token, expected_k })
+    } else {
+        let cleaned: String = trimmed
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace() && *c != '-')
+            .collect::<String>()
+            .to_ascii_uppercase();
+        Ok(ParsedLinkInput::Code(cleaned))
+    }
 }
 
 pub struct ChatPage {
@@ -698,9 +781,14 @@ impl Client {
 
     pub fn link_start(&mut self) -> Result<LinkStart, String> {
         let pair = LinkKeyPair::generate().map_err(|e| e.to_string())?;
+        let device_nonce = crypto::new_link_nonce();
+        let sas_commit = crypto::link_sas_commit(&pair.public, &device_nonce);
         let data = self
             .api
-            .post("/api/link/start", &json!({ "pub": pair.public }))
+            .post(
+                "/api/link/start",
+                &json!({ "pub": pair.public, "sas_commit": sas_commit }),
+            )
             .map_err(|e| e.message)?;
         let token = data["token"].as_str().unwrap_or_default().to_string();
         let code = data["code"]
@@ -718,14 +806,16 @@ impl Client {
             } else {
                 code
             },
-            check: crypto::link_check_code_long(&pair.public),
+            check: None,
             expires_in: data["expires_in"].as_u64().unwrap_or(600),
             token,
             pair,
+            device_nonce,
+            sas: None,
         })
     }
 
-    pub fn link_status(&mut self, link: &LinkStart) -> Result<LinkState, String> {
+    pub fn link_status(&mut self, link: &mut LinkStart) -> Result<LinkState, String> {
         let (status, data) = self
             .api
             .try_post("/api/link/status", &json!({ "token": link.token }))
@@ -738,17 +828,62 @@ impl Client {
         }
         match data["state"].as_str() {
             Some("denied") => Ok(LinkState::Denied),
+            Some("challenged") => {
+                if let Some(sas) = &link.sas {
+                    return Ok(LinkState::Challenged(sas.check.clone()));
+                }
+                let main_nonce = data["main_nonce"].as_str().unwrap_or_default();
+                let main_pub = data["main_pub"].as_str().unwrap_or_default();
+                if !crypto::is_valid_link_param(main_nonce) || main_pub.is_empty() {
+                    return Err(t("link.tampered"));
+                }
+                self.api
+                    .post(
+                        "/api/link/reveal",
+                        &json!({ "token": link.token, "nonce": link.device_nonce }),
+                    )
+                    .map_err(|e| e.message)?;
+                let check = crypto::link_sas_code(
+                    &link.pair.public,
+                    &link.device_nonce,
+                    main_pub,
+                    main_nonce,
+                );
+                let binding = crypto::link_sas_binding(main_pub, main_nonce, &link.device_nonce);
+                link.check = Some(check.clone());
+                link.sas = Some(LinkSas {
+                    main_nonce: main_nonce.to_string(),
+                    main_pub: main_pub.to_string(),
+                    check: check.clone(),
+                    binding,
+                });
+                Ok(LinkState::Challenged(check))
+            }
+            Some("revealed") => Ok(LinkState::Waiting),
             Some("approved") => {
                 let result = (|| {
                     let me: Me = serde_json::from_value(data["user"].clone()).ok()?;
                     let sealed: SealedIdentity =
                         serde_json::from_value(data["sealed"].clone()).ok()?;
+                    // On the SAS manual-code path, verify the approving account's
+                    // signing key matches the one committed in the challenge to
+                    // prevent cross-account substitution.
+                    let binding = match &link.sas {
+                        Some(sas) => {
+                            if !crypto::ct_eq(&me.pub_sign, &sas.main_pub) {
+                                return None;
+                            }
+                            Some(sas.binding.as_str())
+                        }
+                        None => None,
+                    };
                     let identity = crypto::open_sealed_identity(
                         &me.id,
                         &link.pair,
                         &sealed,
                         &me.pub_ecdh,
                         &me.pub_sign,
+                        binding,
                     )
                     .ok()?;
                     Some((me, identity))
@@ -796,31 +931,107 @@ impl Client {
             .map(|_| ())
     }
 
-    pub fn find_link(&mut self, code: &str) -> ApiResult<LinkRequest> {
-        let body = if code.contains("link=") {
-            let token = code
-                .split("link=")
-                .nth(1)
-                .unwrap_or("")
-                .split(['&', '#'])
-                .next()
-                .unwrap_or("");
-            let token: String = url::form_urlencoded::parse(format!("t={token}").as_bytes())
-                .next()
-                .map(|(_, v)| v.into_owned())
-                .unwrap_or_default();
-            json!({ "token": token })
-        } else {
-            json!({ "code": code })
+    pub fn find_link(&mut self, input: &str) -> ApiResult<LinkRequest> {
+        let parsed = parse_link_input(input).map_err(ApiError::other)?;
+        let (body, expected_k) = match parsed {
+            ParsedLinkInput::Token { token, expected_k } => {
+                (json!({ "token": token }), Some(expected_k))
+            }
+            ParsedLinkInput::Code(code) => (json!({ "code": code }), None),
         };
         let data = self.api.post("/api/link/find", &body)?;
+        let id = data["id"].as_str().unwrap_or_default().to_string();
         let public = data["pub"].as_str().unwrap_or_default().to_string();
-        Ok(LinkRequest {
-            id: data["id"].as_str().unwrap_or_default().to_string(),
-            check: crypto::link_check_code_long(&public),
-            user_agent: data["user_agent"].as_str().map(str::to_string),
-            public,
-        })
+        let user_agent = data["user_agent"].as_str().map(str::to_string);
+
+        if let Some(expected_k) = expected_k {
+            if !crypto::ct_eq(&crypto::link_pub_hash(&public), &expected_k) {
+                let _ = self.api.try_post("/api/link/deny", &json!({ "id": id }));
+                return Err(ApiError::other(t("link.tampered")));
+            }
+            Ok(LinkRequest {
+                id,
+                public,
+                user_agent,
+                verification: LinkVerification::QrVerified,
+            })
+        } else {
+            let sas_commit = data["sas_commit"].as_str().unwrap_or_default();
+            if !crypto::is_valid_link_param(sas_commit) {
+                return Err(ApiError::other(t("link.unsupportedLegacy")));
+            }
+            let identity = self
+                .identity
+                .as_ref()
+                .ok_or_else(|| ApiError::other(t("login.unlockFailed")))?;
+            let main_nonce = crypto::new_link_nonce();
+            let main_pub = identity.pub_sign.clone();
+            self.api.post(
+                "/api/link/challenge",
+                &json!({
+                    "id": id,
+                    "main_nonce": main_nonce,
+                    "main_pub": main_pub,
+                }),
+            )?;
+            Ok(LinkRequest {
+                id,
+                public,
+                user_agent,
+                verification: LinkVerification::SasPending {
+                    sas_commit: sas_commit.to_string(),
+                    main_nonce,
+                    main_pub,
+                },
+            })
+        }
+    }
+
+    /// Polls `/api/link/challenge/status` while `req` is in `SasPending`.
+    /// Returns `Ok(true)` once the device's nonce is revealed and verified
+    /// against `sas_commit`, `Ok(false)` while still waiting.
+    pub fn poll_link_challenge(&self, req: &mut LinkRequest) -> Result<bool, String> {
+        let LinkVerification::SasPending {
+            sas_commit,
+            main_nonce,
+            main_pub,
+        } = &req.verification
+        else {
+            return Ok(false);
+        };
+        let (status, data) = self
+            .api
+            .try_post("/api/link/challenge/status", &json!({ "id": req.id }))
+            .map_err(|e| e.message)?;
+        if status == 410 {
+            return Err(t("link.expired"));
+        }
+        if status != 200 {
+            return Ok(false);
+        }
+        match data["state"].as_str() {
+            Some("revealed") => {
+                let device_nonce = data["device_nonce"].as_str().unwrap_or_default();
+                if !crypto::is_valid_link_param(device_nonce) {
+                    let _ = self
+                        .api
+                        .try_post("/api/link/deny", &json!({ "id": req.id }));
+                    return Err(t("link.tampered"));
+                }
+                let expected = crypto::link_sas_commit(&req.public, device_nonce);
+                if !crypto::ct_eq(&expected, sas_commit) {
+                    let _ = self
+                        .api
+                        .try_post("/api/link/deny", &json!({ "id": req.id }));
+                    return Err(t("link.tampered"));
+                }
+                let check = crypto::link_sas_code(&req.public, device_nonce, main_pub, main_nonce);
+                let binding = crypto::link_sas_binding(main_pub, main_nonce, device_nonce);
+                req.verification = LinkVerification::SasReady { check, binding };
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     pub fn approve_link(&mut self, request: &LinkRequest) -> Result<(), String> {
@@ -828,9 +1039,15 @@ impl Client {
             .identity
             .as_ref()
             .ok_or_else(|| t("login.unlockFailed"))?;
-        let legacy = is_phone_app(request.user_agent.as_deref());
+        // Refuse approval while the SAS reveal is still pending so unverified
+        // manual-code requests can never be sealed.
+        let binding = match &request.verification {
+            LinkVerification::QrVerified => None,
+            LinkVerification::SasReady { binding, .. } => Some(binding.as_str()),
+            LinkVerification::SasPending { .. } => return Err(t("link.verifying")),
+        };
         let sealed =
-            crypto::seal_identity(identity, &request.public, legacy).map_err(|e| e.to_string())?;
+            crypto::seal_identity(identity, &request.public, binding).map_err(|e| e.to_string())?;
         self.api
             .post(
                 "/api/link/approve",
@@ -1670,12 +1887,21 @@ pub fn device_name(user_agent: &str) -> String {
     if ua.contains("SereS-Desktop") {
         return "Windows · SereS Desktop".into();
     }
-    if is_phone_app(Some(ua)) {
-        return if ua.contains("okhttp") || ua.contains("Dalvik") {
-            "Android · SereS App".into()
-        } else {
-            "iPhone · SereS App".into()
-        };
+    if !ua.contains("Mozilla/") {
+        let ios = (ua.contains("CFNetwork") || ua.contains("Darwin"))
+            && !["Macintosh", "x86_64", "MacBook", "iMac"]
+                .iter()
+                .any(|m| ua.contains(m));
+        let android = ["okhttp", "Dalvik", "Android"]
+            .iter()
+            .any(|m| ua.contains(m));
+        if ios || android {
+            return if ua.contains("okhttp") || ua.contains("Dalvik") {
+                "Android · SereS App".into()
+            } else {
+                "iPhone · SereS App".into()
+            };
+        }
     }
     let os = if ua.contains("iPhone") {
         "iPhone"
@@ -1710,36 +1936,17 @@ pub fn device_name(user_agent: &str) -> String {
     format!("{os} · {browser}")
 }
 
-/// The iOS/Android app as new device only opens the sealed format 1.
-pub fn is_phone_app(user_agent: Option<&str>) -> bool {
-    let ua = user_agent.unwrap_or("");
-    if ua.contains("Mozilla/") || ua.contains("SereS-Desktop") {
-        return false;
-    }
-    let ios = (ua.contains("CFNetwork") || ua.contains("Darwin"))
-        && !["Macintosh", "x86_64", "MacBook", "iMac"]
-            .iter()
-            .any(|m| ua.contains(m));
-    let android = ["okhttp", "Dalvik", "Android"]
-        .iter()
-        .any(|m| ua.contains(m));
-    ios || android
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn devices_are_described() {
-        assert!(is_phone_app(Some(
-            "SereS/12 CFNetwork/1568.100.1 Darwin/24.0.0"
-        )));
-        assert!(is_phone_app(Some("okhttp/4.12.0")));
-        assert!(!is_phone_app(Some(crate::api::USER_AGENT)));
-        assert!(!is_phone_app(Some(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120 Safari/537"
-        )));
+        assert_eq!(
+            device_name("SereS/12 CFNetwork/1568.100.1 Darwin/24.0.0"),
+            "iPhone · SereS App"
+        );
+        assert_eq!(device_name("okhttp/4.12.0"), "Android · SereS App");
         assert_eq!(
             device_name(crate::api::USER_AGENT),
             "Windows · SereS Desktop"
@@ -1747,6 +1954,42 @@ mod tests {
         assert_eq!(
             device_name("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120 Safari/537"),
             "Windows · Chrome"
+        );
+    }
+
+    #[test]
+    fn parses_link_inputs() {
+        let k = crypto::new_link_nonce();
+        let web_url = format!("https://seres.example/?link=tok%2F1#k={k}");
+        assert_eq!(
+            parse_link_input(&web_url).unwrap(),
+            ParsedLinkInput::Token {
+                token: "tok/1".into(),
+                expected_k: k.clone(),
+            }
+        );
+
+        let qr_uri = format!("seres://link?link=tok%2B2&k={k}");
+        assert_eq!(
+            parse_link_input(&qr_uri).unwrap(),
+            ParsedLinkInput::Token {
+                token: "tok+2".into(),
+                expected_k: k,
+            }
+        );
+
+        assert!(parse_link_input("https://seres.example/?link=tok").is_err());
+        assert!(parse_link_input("seres://link?link=tok&k=").is_err());
+        assert!(parse_link_input("https://seres.example/?link=tok#k=short").is_err());
+        assert!(parse_link_input("https://seres.example/?link=#k=").is_err());
+
+        assert_eq!(
+            parse_link_input("abcd-efgh").unwrap(),
+            ParsedLinkInput::Code("ABCDEFGH".into())
+        );
+        assert_eq!(
+            parse_link_input("  ABCD EFGH  ").unwrap(),
+            ParsedLinkInput::Code("ABCDEFGH".into())
         );
     }
 

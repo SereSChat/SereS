@@ -1610,14 +1610,41 @@ impl SeresApp {
             ui.label(
                 RichText::new(tf("link.confirmText", &[("device", &device)])).color(pal().text),
             );
-            ui.label(
-                RichText::new(tf("link.checkCompare", &[("code", &request.check)]))
-                    .strong()
-                    .color(pal().text),
-            );
+            let can_allow = match &request.verification {
+                crate::client::LinkVerification::QrVerified => {
+                    ui.label(
+                        RichText::new(t("link.verifiedQr"))
+                            .strong()
+                            .color(pal().accent_soft),
+                    );
+                    true
+                }
+                crate::client::LinkVerification::SasPending { .. } => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new(t("link.verifying")).weak());
+                    });
+                    false
+                }
+                crate::client::LinkVerification::SasReady { check, .. } => {
+                    ui.label(
+                        RichText::new(tf("link.checkCompare", &[("code", check)]))
+                            .strong()
+                            .color(pal().text),
+                    );
+                    ui.label(
+                        RichText::new(check)
+                            .monospace()
+                            .size(22.0)
+                            .strong()
+                            .color(pal().accent_soft),
+                    );
+                    true
+                }
+            };
             ui.add_space(6.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::primary_button(ui, &t("native.allowLink"), true).clicked() {
+                if theme::primary_button(ui, &t("native.allowLink"), can_allow).clicked() {
                     decided = Some(true);
                 }
                 if theme::secondary_button(ui, &t("devices.deny")).clicked() {

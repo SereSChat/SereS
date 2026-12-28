@@ -66,7 +66,7 @@ enum Screen {
         qr: Option<TextureHandle>,
         url: String,
         code: String,
-        check: String,
+        check: Option<String>,
     },
     Main,
 }
@@ -568,6 +568,14 @@ impl SeresApp {
                         code,
                         check,
                     };
+                }
+                Event::LinkCheck(new_check) => {
+                    if let Screen::Link { check, .. } = &mut self.screen {
+                        *check = Some(new_check);
+                    }
+                }
+                Event::LinkCleared => {
+                    self.link_found = None;
                 }
                 Event::LinkError(message) => {
                     self.form.error = message;
@@ -1354,14 +1362,18 @@ impl SeresApp {
                 }
             });
             ui.label(t("link.checkLabel"));
-            ui.label(
-                RichText::new(&check)
-                    .monospace()
-                    .size(22.0)
-                    .strong()
-                    .color(pal().accent_soft),
-            );
-            ui.label(RichText::new(t("link.checkHint")).weak());
+            if let Some(code) = &check {
+                ui.label(
+                    RichText::new(code)
+                        .monospace()
+                        .size(22.0)
+                        .strong()
+                        .color(pal().accent_soft),
+                );
+                ui.label(RichText::new(t("link.checkHint")).weak());
+            } else {
+                ui.label(RichText::new(t("link.waitingCheck")).weak());
+            }
             ui.horizontal(|ui| {
                 if ui.button(t("link.copy")).clicked() {
                     copied = Some(url.clone());

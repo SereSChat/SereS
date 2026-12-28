@@ -11,8 +11,8 @@ use std::{
 use crate::{
     api::Api,
     client::{
-        content_preview, ApprovalState, Client, LinkRequest, LinkStart, LinkState, LoginStep,
-        Scheduled, Shown, ShownKind, Social, TwofaStatus,
+        content_preview, ApprovalState, Client, LinkRequest, LinkStart, LinkState,
+        LinkVerification, LoginStep, Scheduled, Shown, ShownKind, Social, TwofaStatus,
     },
     i18n::{t, tf},
     models::{ChatSummary, Content, DeviceInfo, FileRef, Me, Member, Message, Receipts, UserRef},
@@ -370,8 +370,11 @@ pub enum Event {
         qr: String,
         url: String,
         code: String,
-        check: String,
+        check: Option<String>,
     },
+    LinkCheck(String),
+    /// Main device: the pending SAS challenge failed, expired, or was denied.
+    LinkCleared,
     LinkError(String),
     Chats(Vec<ChatRow>),
     Opened(Box<OpenedChat>),
@@ -447,6 +450,7 @@ pub struct Worker {
     focused: bool,
     current: Option<Current>,
     link: Option<(LinkStart, Instant)>,
+    pending_link_challenge: Option<(LinkRequest, Instant)>,
     waiting_approval: bool,
     /// Last seen message seq per chat, for notifications.
     seen: HashMap<String, i64>,
@@ -503,6 +507,7 @@ impl Worker {
                     focused: true,
                     current: None,
                     link: None,
+                    pending_link_challenge: None,
                     waiting_approval: false,
                     seen: HashMap::new(),
                     first_chats: true,
@@ -566,11 +571,15 @@ impl Worker {
             if started.elapsed() >= Duration::from_secs(link.expires_in) {
                 self.link = None;
                 self.emit(Event::LinkError(t("link.expired")));
-            } else if due(self.last_sync, Duration::from_secs(2)) {
+            } else if due(self.last_sync, Duration::from_secs(1)) {
                 self.last_sync = Instant::now();
-                let link = self.link.take().expect("link");
-                match self.client.link_status(&link.0) {
+                let mut link = self.link.take().expect("link");
+                match self.client.link_status(&mut link.0) {
                     Ok(LinkState::Waiting) => self.link = Some(link),
+                    Ok(LinkState::Challenged(check)) => {
+                        self.emit(Event::LinkCheck(check));
+                        self.link = Some(link);
+                    }
                     Ok(LinkState::Done) => self.became_ready(),
                     Ok(LinkState::Denied) => self.emit(Event::LinkError(t("link.denied"))),
                     Ok(LinkState::Expired) => self.emit(Event::LinkError(t("link.expired"))),
@@ -578,6 +587,21 @@ impl Worker {
                 }
             }
             return;
+        }
+        if let Some((_, last_poll)) = &self.pending_link_challenge {
+            if due(*last_poll, Duration::from_secs(1)) {
+                let (mut req, _) = self.pending_link_challenge.take().expect("challenge");
+                match self.client.poll_link_challenge(&mut req) {
+                    Ok(true) => self.emit(Event::LinkFound(req)),
+                    Ok(false) => {
+                        self.pending_link_challenge = Some((req, Instant::now()));
+                    }
+                    Err(e) => {
+                        self.emit(Event::LinkCleared);
+                        self.emit(Event::Toast(e));
+                    }
+                }
+            }
         }
         if self.waiting_approval && due(self.last_sync, Duration::from_millis(2500)) {
             self.last_sync = Instant::now();
@@ -881,14 +905,27 @@ impl Worker {
                 self.check_devices();
             }
             Cmd::FindLink(code) => match self.client.find_link(&code) {
-                Ok(request) => self.emit(Event::LinkFound(request)),
+                Ok(request) => {
+                    if matches!(request.verification, LinkVerification::SasPending { .. }) {
+                        self.pending_link_challenge = Some((request.clone(), Instant::now()));
+                    } else {
+                        self.pending_link_challenge = None;
+                    }
+                    self.emit(Event::LinkFound(request));
+                }
                 Err(e) => self.emit(Event::Toast(e.message)),
             },
-            Cmd::ApproveLink(request) => match self.client.approve_link(&request) {
-                Ok(()) => self.emit(Event::Toast(t("link.done"))),
-                Err(e) => self.emit(Event::Toast(e)),
-            },
-            Cmd::DenyLink(request) => self.client.deny_link(&request),
+            Cmd::ApproveLink(request) => {
+                self.pending_link_challenge = None;
+                match self.client.approve_link(&request) {
+                    Ok(()) => self.emit(Event::Toast(t("link.done"))),
+                    Err(e) => self.emit(Event::Toast(e)),
+                }
+            }
+            Cmd::DenyLink(request) => {
+                self.pending_link_challenge = None;
+                self.client.deny_link(&request);
+            }
             Cmd::MakeMain(id) => {
                 if let Err(e) = self.client.make_main(&id) {
                     self.emit(Event::Toast(e.message));
@@ -1400,6 +1437,7 @@ impl Worker {
         self.online = true;
         self.failed_polls = 0;
         self.link = None;
+        self.pending_link_challenge = None;
         self.waiting_approval = false;
     }
 
