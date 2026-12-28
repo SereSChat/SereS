@@ -2203,31 +2203,13 @@ test("#65: removed vulnerable linkCheckCode APIs and strict helpers", () => {
   assert.notEqual(n1, n2);
 });
 
-test("#65: cross-platform deterministic vectors match #22 and web-crypto.json", async () => {
+test("#65: cross-platform deterministic vectors match web-crypto.json", async () => {
   const fixturePath = path.resolve(__dirname, "..", "desktop", "native", "tests", "fixtures", "web-crypto.json");
   const fixture = JSON.parse(fs.readFileSync(fixturePath, "utf8"));
   const env = loadCryptoEnv();
   const { SeresCrypto } = env.window;
 
-  // Exact vectors from board #22 (coder-web-crypto / web-crypto.json)
-  const vec = {
-    device_pub: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEWFGjZ/PLQe08SCkBfIisgW/2c3Gj97mMYsvotMXbhwkB2OBnhXkcToH8khlHfNnbpasvEdGVKWjC8CBE5iWmgw==",
-    device_nonce: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
-    main_nonce: "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
-    offer_token: "test-offer-token-0123456789abcdef",
-    offer_key: "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8",
-    pub_hash: "Y18OUjOg-dJRtbkeHDM9i7CllJswd-H6ESDmIEi96JQ",
-    sas_commit: "mdyw6bYQYA3UUiMdQ_yNJ9x_GuznAgKrCCX4uBjvdcw",
-    sas_code: "491 440 416 422",
-    sas_binding: "NOGBsajy5jernTcp_TSEB2fuK-MKczKbLNxEEEZG2i8",
-    offer_claim_mac: "XzS2dRl0IL64bBvtJGQlxw-OMFzCwrJ7YtbKtd2hZ4I",
-    offer_binding: "g3qjxRJ7fJ6t9LlbB098KJC29nNhrccj9yyrUkTtWVg",
-    sealed_v3: {
-      epub: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAESJfx+eabSxAkH1B3tm4K8EOBz9P5LBNo+m9XDjrb6A8g9ZYMFpHlzEqraX3PxltZAIbQuhNRfeOy+5f1Gw7Fag==",
-      iv: "0lG6fhkvismv/M9y",
-      ct: "K3Mzx2mPppRh3XhuiSz0caymYT2p1lQ0K9GnD9yc+fYE97lNV8xgJxUclLVTTL7Ijv7l7GAR+NkSP60NDkrDFTjprk30J9OHl5/d76eW36ICh2WQ/GAhgdCEuB+Kkwi6WruqNdtlwAvOmON+jZwuo+M3BEEXOhPpkxGObz7wye9HOYDZ5Z/PouAYoAnJ/QDFNYFNgNAxe01D6tzGd1k8CZBUocYcK/pJLWrjgl81Eb1HbbE2bEsHImNiCaEQnO0HTmsBvanAaT5lchLQAfcxu7Juq8Gx5eiK21f2OIg8OeohKNWEuv4Sbbaws198ZRoNb4I0kuPxLyoIa3eiALg3rQUQeMVQPbQ05esLgpmuNPvQ0ySJ2wJxle5ucwv3BaDijctKhYm7ehh029PSPASHKKpggqqCahv7VU3+K2bFxvdJal6seuF3CYczn/aSrVtxFG865PdttwLte78FN/lAecDPSiLl8adEfsFxTSK0zxIrroBK6LxmaU41+/xxuFxVvDMzlrdDQAexHsdyuST3MUfzIn746Sq5wk3WPANN4M0dNFTkg2qdOJPo9tM8imwesRLughniW9+QcB6+OSvpfayc2yIpUeGzzUCYpUhUV+VF9m8xtKnZxOr4xtvbJskGoJ231dyMHXV4Qw9yTfIzNMajiQrV3HA+DTQNuw==",
-    },
-  };
+  const vec = fixture.link;
 
   assert.equal(await SeresCrypto.linkPubHash(vec.device_pub), vec.pub_hash);
   assert.equal(await SeresCrypto.linkSasCommit(vec.device_pub, vec.device_nonce), vec.sas_commit);
@@ -2534,7 +2516,9 @@ function offerLoginEnv(url, calls) {
   return env;
 }
 
-const TEST_OFFER_KEY = "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8";
+const TEST_OFFER_KEY = JSON.parse(
+  fs.readFileSync(path.resolve(__dirname, "..", "desktop", "native", "tests", "fixtures", "web-crypto.json"), "utf8"),
+).link.offer_key;
 
 test("link offer: the phone claims an offer from #offer=&k= (and older ?offer=&k=) and drops it from the address", async () => {
   for (const url of [
