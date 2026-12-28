@@ -88,6 +88,7 @@ pub struct LinkSas {
     pub main_pub: String,
     pub check: String,
     pub binding: String,
+    pub revealed: bool,
 }
 
 pub struct LinkStart {
@@ -829,37 +830,57 @@ impl Client {
         match data["state"].as_str() {
             Some("denied") => Ok(LinkState::Denied),
             Some("challenged") => {
-                if let Some(sas) = &link.sas {
-                    return Ok(LinkState::Challenged(sas.check.clone()));
-                }
                 let main_nonce = data["main_nonce"].as_str().unwrap_or_default();
                 let main_pub = data["main_pub"].as_str().unwrap_or_default();
                 if !crypto::is_valid_link_param(main_nonce) || main_pub.is_empty() {
                     return Err(t("link.tampered"));
                 }
-                self.api
-                    .post(
-                        "/api/link/reveal",
-                        &json!({ "token": link.token, "nonce": link.device_nonce }),
-                    )
-                    .map_err(|e| e.message)?;
-                let check = crypto::link_sas_code(
-                    &link.pair.public,
-                    &link.device_nonce,
-                    main_pub,
-                    main_nonce,
-                );
-                let binding = crypto::link_sas_binding(main_pub, main_nonce, &link.device_nonce);
-                link.check = Some(check.clone());
-                link.sas = Some(LinkSas {
-                    main_nonce: main_nonce.to_string(),
-                    main_pub: main_pub.to_string(),
-                    check: check.clone(),
-                    binding,
-                });
-                Ok(LinkState::Challenged(check))
+                if let Some(sas) = &link.sas {
+                    if !crypto::ct_eq(main_nonce, &sas.main_nonce)
+                        || !crypto::ct_eq(main_pub, &sas.main_pub)
+                    {
+                        return Err(t("link.tampered"));
+                    }
+                } else {
+                    // Latch the first challenge before revealing device_nonce so a
+                    // failed reveal cannot let a malicious server grind a second
+                    // main_nonce or downgrade to v2.
+                    let check = crypto::link_sas_code(
+                        &link.pair.public,
+                        &link.device_nonce,
+                        main_pub,
+                        main_nonce,
+                    );
+                    let binding =
+                        crypto::link_sas_binding(main_pub, main_nonce, &link.device_nonce);
+                    link.check = Some(check.clone());
+                    link.sas = Some(LinkSas {
+                        main_nonce: main_nonce.to_string(),
+                        main_pub: main_pub.to_string(),
+                        check,
+                        binding,
+                        revealed: false,
+                    });
+                }
+                let sas = link.sas.as_mut().expect("sas latched above");
+                if !sas.revealed {
+                    self.api
+                        .post(
+                            "/api/link/reveal",
+                            &json!({ "token": link.token, "nonce": link.device_nonce }),
+                        )
+                        .map_err(|e| e.message)?;
+                    sas.revealed = true;
+                }
+                Ok(LinkState::Challenged(sas.check.clone()))
             }
-            Some("revealed") => Ok(LinkState::Waiting),
+            Some("revealed") => match &mut link.sas {
+                Some(sas) if !sas.revealed => {
+                    sas.revealed = true;
+                    Ok(LinkState::Challenged(sas.check.clone()))
+                }
+                _ => Ok(LinkState::Waiting),
+            },
             Some("approved") => {
                 let result = (|| {
                     let me: Me = serde_json::from_value(data["user"].clone()).ok()?;
@@ -1005,6 +1026,14 @@ impl Client {
             .map_err(|e| e.message)?;
         if status == 410 {
             return Err(t("link.expired"));
+        }
+        if (400..500).contains(&status) {
+            let msg = data["message"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| t("common.requestFailed"));
+            return Err(msg);
         }
         if status != 200 {
             return Ok(false);
@@ -1999,5 +2028,140 @@ mod tests {
         assert!(parse_time("2026-12-08T21:07:16+00:00").is_some());
         assert_eq!(call_length(65), "1:05");
         assert_eq!(call_length(3725), "1:02:05");
+    }
+
+    fn spawn_mock_http(
+        responses: Vec<(u16, String)>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock http");
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_bg = Arc::clone(&seen);
+        let handle = std::thread::spawn(move || {
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_string();
+                seen_bg.lock().unwrap().push(path);
+                let reply = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://127.0.0.1:{}", addr.port()), seen, handle)
+    }
+
+    #[test]
+    fn sas_challenge_latches_before_reveal_and_rejects_mutation() {
+        let main_pub = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEWFGjZ/PLQe08SCkBfIisgW/2c3Gj97mMYsvotMXbhwkB2OBnhXkcToH8khlHfNnbpasvEdGVKWjC8CBE5iWmgw==";
+        let nonce1 = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8";
+        let nonce2 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+
+        let (base, seen, handle) = spawn_mock_http(vec![
+            (
+                200,
+                json!({ "token": "tok-1", "code": "ABCD1234", "expires_in": 600 }).to_string(),
+            ),
+            (
+                200,
+                json!({ "state": "challenged", "main_nonce": nonce1, "main_pub": main_pub })
+                    .to_string(),
+            ),
+            (500, json!({ "message": "server error" }).to_string()),
+            (
+                200,
+                json!({ "state": "challenged", "main_nonce": nonce2, "main_pub": main_pub })
+                    .to_string(),
+            ),
+            (200, json!({ "state": "revealed" }).to_string()),
+        ]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut client = Client::new(Api::new(&base), Storage::at(dir.path().to_path_buf()));
+        let mut link = client.link_start().expect("link_start");
+
+        // 1. First challenge latches link.sas BEFORE /api/link/reveal fails with 500.
+        assert!(client.link_status(&mut link).is_err());
+        let latched = link
+            .sas
+            .as_ref()
+            .expect("sas must be latched before reveal");
+        assert_eq!(latched.main_nonce, nonce1);
+        assert!(!latched.revealed);
+        let expected_check = latched.check.clone();
+
+        // 2. Second challenge with mutated main_nonce is rejected without calling /api/link/reveal again.
+        let err = client
+            .link_status(&mut link)
+            .err()
+            .expect("mutated nonce must error");
+        assert_eq!(err, t("link.tampered"));
+
+        // 3. Recovery: if server committed reveal before dropping the 200, state='revealed' exposes the latched code.
+        match client.link_status(&mut link).expect("revealed recovery") {
+            LinkState::Challenged(code) => assert_eq!(code, expected_check),
+            _ => panic!("expected Challenged with latched check code"),
+        }
+        assert!(link.sas.as_ref().unwrap().revealed);
+
+        handle.join().unwrap();
+        let paths = seen.lock().unwrap();
+        assert_eq!(
+            paths
+                .iter()
+                .filter(|p| p.as_str() == "/api/link/reveal")
+                .count(),
+            1,
+            "reveal must only be attempted once"
+        );
+    }
+
+    #[test]
+    fn poll_link_challenge_fails_fast_on_4xx() {
+        let (base, _seen, handle) = spawn_mock_http(vec![
+            (403, json!({ "message": "Not allowed" }).to_string()),
+            (404, json!({}).to_string()),
+        ]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let client = Client::new(Api::new(&base), Storage::at(dir.path().to_path_buf()));
+        let mut req = LinkRequest {
+            id: "req-1".into(),
+            public: "pub".into(),
+            user_agent: None,
+            verification: LinkVerification::SasPending {
+                sas_commit: "mdyw6bYQYA3UUiMdQ_yNJ9x_GuznAgKrCCX4uBjvdcw".into(),
+                main_nonce: "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8".into(),
+                main_pub: "main-pub".into(),
+            },
+        };
+
+        assert_eq!(
+            client.poll_link_challenge(&mut req).unwrap_err(),
+            "Not allowed"
+        );
+        assert_eq!(
+            client.poll_link_challenge(&mut req).unwrap_err(),
+            t("common.requestFailed")
+        );
+        handle.join().unwrap();
     }
 }

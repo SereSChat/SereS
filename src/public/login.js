@@ -676,7 +676,7 @@
         const offer = hashParams.get("offer") || searchParams.get("offer");
         if (!offer)
             return null;
-        const offerKey = hashParams.get("k") || searchParams.get("k") || null;
+        const offerKey = hashParams.get("k") ?? searchParams.get("k") ?? null;
         return { offer, offerKey };
     }
     async function startLinking() {
@@ -811,14 +811,33 @@
                 el("link-warning").textContent = t("link.denied");
                 return;
             }
-            if (data?.state === "challenged" && !revealed && !(ctx.offer && ctx.offerKey)) {
+            if (data?.state === "challenged" && !(ctx.offer && ctx.offerKey)) {
                 const mainNonce = data.main_nonce;
                 const mainPub = data.main_pub;
                 if (!SeresCrypto.isValidLinkParam(mainNonce) || typeof mainPub !== "string" || mainPub.length === 0) {
                     el("link-warning").textContent = t("link.tampered");
                     return;
                 }
-                revealed = true;
+                if (sasState) {
+                    if (!SeresCrypto.ctEqual(mainNonce, sasState.mainNonce) || !SeresCrypto.ctEqual(mainPub, sasState.mainPub)) {
+                        el("link-warning").textContent = t("link.tampered");
+                        return;
+                    }
+                    if (revealed)
+                        continue;
+                }
+                else {
+                    // Latch the first challenge before revealing deviceNonce so a malicious
+                    // server cannot fail /api/link/reveal and grind a second main_nonce or
+                    // downgrade the session to v2.
+                    const [sasCode, binding] = await Promise.all([
+                        SeresCrypto.linkSasCode(keys.pub, ctx.deviceNonce, mainPub, mainNonce),
+                        SeresCrypto.linkSasBinding(mainPub, mainNonce, ctx.deviceNonce),
+                    ]);
+                    if (session.stop)
+                        return;
+                    sasState = { mainPub, mainNonce, sasCode, binding };
+                }
                 const res = await fetch("/api/link/reveal", {
                     method: "POST",
                     headers: { "Content-Type": "application/json", Accept: "application/json" },
@@ -827,22 +846,19 @@
                 }).catch(() => null);
                 if (session.stop)
                     return;
-                if (!res || !res.ok) {
-                    revealed = false;
-                    continue;
+                if (res && res.ok) {
+                    revealed = true;
+                    setLinkCheck(sasState.sasCode, true);
                 }
-                const [sasCode, binding] = await Promise.all([
-                    SeresCrypto.linkSasCode(keys.pub, ctx.deviceNonce, mainPub, mainNonce),
-                    SeresCrypto.linkSasBinding(mainPub, mainNonce, ctx.deviceNonce),
-                ]);
-                if (session.stop)
-                    return;
-                sasState = { mainPub, binding };
-                setLinkCheck(sasCode, true);
                 continue;
             }
-            if (data?.state === "revealed")
+            if (data?.state === "revealed") {
+                if (sasState && !revealed) {
+                    revealed = true;
+                    setLinkCheck(sasState.sasCode, true);
+                }
                 continue;
+            }
             if (data?.state === "approved") {
                 try {
                     const user = data.user;

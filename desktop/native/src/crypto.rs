@@ -172,12 +172,12 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
         opad[i] ^= padded[i];
     }
     let mut inner = Sha256::new();
-    inner.update(&*ipad);
+    inner.update(*ipad);
     inner.update(message);
     let inner_hash = inner.finalize();
 
     let mut outer = Sha256::new();
-    outer.update(&*opad);
+    outer.update(*opad);
     outer.update(inner_hash);
     outer.finalize().into()
 }
@@ -690,8 +690,8 @@ pub fn link_sas_code(
         hasher.update(seed);
         hasher.update(ctr.to_be_bytes());
         let digest = hasher.finalize();
-        for bytes in digest.chunks_exact(4) {
-            let word = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        for bytes in digest.as_chunks::<4>().0 {
+            let word = u32::from_be_bytes(*bytes);
             if word < LIMIT {
                 chunks[count] = word % 1_000_000;
                 count += 1;

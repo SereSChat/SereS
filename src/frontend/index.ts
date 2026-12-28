@@ -5973,12 +5973,11 @@
     const allowBtn = $("device-request-allow") as HTMLButtonElement;
     const denyBtn = $("device-request-deny") as HTMLButtonElement;
     const checkEl = $("device-request-check");
-    const warningEl = $("device-request-warning");
     $("device-request-icon").textContent = options.icon;
     $("device-request-title").textContent = options.title;
     $("device-request-text").textContent = options.text;
     checkEl.textContent = options.check || "";
-    warningEl.textContent = "";
+    $("device-request-warning").textContent = "";
     allowBtn.disabled = !!options.allowDisabled;
     modal.classList.remove("modal-hidden");
     deviceDialogOpen = true;
@@ -6013,7 +6012,7 @@
     allowBtn.addEventListener("click", onAllow);
     denyBtn.addEventListener("click", onDeny);
     modal.addEventListener("click", onOutside);
-    return { allowBtn, checkEl, warningEl, promise, close: () => finish(null) };
+    return { allowBtn, checkEl, promise, close: () => finish(null) };
   }
 
   /** Asks the main device about a new login or a device to link: true = allow, false = refuse, null = closed. */
@@ -6159,10 +6158,10 @@
   }
 
   /**
-   * Commit-then-reveal SAS verification for manual code linking (or reverse QR
-   * without a claim_mac). Challenges the new device with a fresh main nonce,
-   * verifies its revealed nonce against sas_commit, and binds the v3 sealed
-   * identity to both nonces and the main signing public key.
+   * Commit-then-reveal SAS verification for manual code linking. Challenges the
+   * new device with a fresh main nonce, verifies its revealed nonce against
+   * sas_commit, and binds the v3 sealed identity to both nonces and the main
+   * signing public key.
    */
   async function approveWithSas(found: LinkFound) {
     if (typeof found.sas_commit !== "string" || !SeresCrypto.isValidLinkParam(found.sas_commit)) {
@@ -6285,12 +6284,9 @@
     await poll.catch(() => {});
 
     if (deniedByAbort) return;
-    if (!revealed) {
-      await post("/api/link/deny", { id: found.id }).catch(() => {});
-      return;
-    }
-    if (allow === null) return;
-    if (!allow) {
+    // Deny on explicit refusal, premature cancel, or dismissing the modal (Escape/backdrop)
+    // so the new device is notified immediately instead of spinning until expiry.
+    if (!revealed || !allow) {
       await post("/api/link/deny", { id: found.id }).catch(() => {});
       return;
     }
@@ -6400,21 +6396,21 @@
           claim_mac: status.claim_mac,
         };
         try {
-          if (found.claim_mac !== undefined && found.claim_mac !== null) {
-            const expectedMac = await SeresCrypto.linkOfferClaimMac(offerKey, offer.offer, found.pub);
-            if (!SeresCrypto.isValidLinkParam(found.claim_mac) || !SeresCrypto.ctEqual(found.claim_mac, expectedMac)) {
-              await post("/api/link/deny", { id: found.id }).catch(() => {});
-              showAlert(t("link.tampered"));
-              return;
-            }
-            const binding = await SeresCrypto.linkOfferBinding(offerKey, offer.offer, found.pub);
-            await approveLink(found, { verifiedByQr: true, binding });
-          } else if (typeof found.sas_commit === "string" && SeresCrypto.isValidLinkParam(found.sas_commit)) {
-            await approveWithSas(found);
-          } else {
+          if (found.claim_mac === undefined || found.claim_mac === null) {
             await post("/api/link/deny", { id: found.id }).catch(() => {});
-            showAlert(t("link.unsupportedLegacy"));
+            // An honest reverse-QR claim always includes claim_mac; sas_commit without
+            // claim_mac signals a stripped-MAC downgrade attempt rather than a legacy client.
+            showAlert(found.sas_commit ? t("link.tampered") : t("link.unsupportedLegacy"));
+            return;
           }
+          const expectedMac = await SeresCrypto.linkOfferClaimMac(offerKey, offer.offer, found.pub);
+          if (!SeresCrypto.isValidLinkParam(found.claim_mac) || !SeresCrypto.ctEqual(found.claim_mac, expectedMac)) {
+            await post("/api/link/deny", { id: found.id }).catch(() => {});
+            showAlert(t("link.tampered"));
+            return;
+          }
+          const binding = await SeresCrypto.linkOfferBinding(offerKey, offer.offer, found.pub);
+          await approveLink(found, { verifiedByQr: true, binding });
         } catch (error) {
           showAlert(errorText(error));
         } finally {

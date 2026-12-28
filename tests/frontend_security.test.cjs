@@ -2581,3 +2581,147 @@ test("link offer: a scanned QR code of another server is refused", async () => {
   for (let i = 0; i < 50 && !calls.some((c) => c.url === "/api/link/claim"); i++) await new Promise((r) => setTimeout(r, 10));
   assert.equal(calls.find((c) => c.url === "/api/link/claim").body.offer, "mine");
 });
+
+test("#65: login.js latches first SAS challenge before /api/link/reveal, rejects mutated challenge, and recovers on revealed", async () => {
+  const mainPub1 = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEWFGjZ/PLQe08SCkBfIisgW/2c3Gj97mMYsvotMXbhwkB2OBnhXkcToH8khlHfNnbpasvEdGVKWjC8CBE5iWmgw==";
+  const mainPub2 = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAESJfx+eabSxAkH1B3tm4K8EOBz9P5LBNo+m9XDjrb6A8g9ZYMFpHlzEqraX3PxltZAIbQuhNRfeOy+5f1Gw7Fag==";
+  const nonce1 = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8";
+  const nonce2 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+
+  async function runScenario(statusReplies) {
+    const calls = [];
+    let statusIdx = 0;
+    let capturedDevicePub = null;
+    let capturedDeviceNonce = null;
+    const env = createDomEnv({
+      url: "https://seres.example/login.html",
+      fetch: async (u, opts) => {
+        const body = opts && opts.body ? JSON.parse(opts.body) : null;
+        calls.push({ url: u, body });
+        if (u === "/api/link/start") {
+          capturedDevicePub = body.pub;
+          return { ok: true, status: 200, json: async () => ({ success: true, token: "tok-1", code: "ABCD1234", expires_in: 600 }) };
+        }
+        if (u === "/api/link/status") {
+          const reply = statusReplies[Math.min(statusIdx++, statusReplies.length - 1)];
+          return { ok: true, status: 200, json: async () => reply };
+        }
+        if (u === "/api/link/reveal") {
+          capturedDeviceNonce = body.nonce;
+          return { ok: false, status: 500, json: async () => ({ success: false, message: "server error" }) };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+    env.window.setTimeout = (fn, ms, ...args) => {
+      const id = setTimeout(fn, Math.min(ms || 0, 5), ...args);
+      id.unref?.();
+      return id;
+    };
+    env.loadScripts(["language/en.js", "i18n.js", "qr.js", "devices.js", "crypto.js", "codes.js", "passkeys.js", "login.js"]);
+    await env.fireDomContentLoaded();
+    env.getById("link-device-link").click();
+    for (let i = 0; i < 80 && !env.getById("link-warning").textContent; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    return { env, calls, capturedDevicePub, capturedDeviceNonce };
+  }
+
+  // (a) Malicious server fails /api/link/reveal (500) then sends a second mutated main_nonce.
+  const resMutNonce = await runScenario([
+    { state: "challenged", main_nonce: nonce1, main_pub: mainPub1 },
+    { state: "challenged", main_nonce: nonce2, main_pub: mainPub1 },
+  ]);
+  assert.equal(resMutNonce.calls.filter((c) => c.url === "/api/link/reveal").length, 1, "must not retry reveal on mutated main_nonce");
+  assert.equal(
+    resMutNonce.env.getById("link-warning").textContent,
+    resMutNonce.env.window.SeresI18n.t("link.tampered"),
+    "mutated second main_nonce must abort with link.tampered",
+  );
+
+  // (b) Malicious server fails /api/link/reveal (500) then mutates main_pub.
+  const resMutPub = await runScenario([
+    { state: "challenged", main_nonce: nonce1, main_pub: mainPub1 },
+    { state: "challenged", main_nonce: nonce1, main_pub: mainPub2 },
+  ]);
+  assert.equal(resMutPub.calls.filter((c) => c.url === "/api/link/reveal").length, 1, "must not retry reveal on mutated main_pub");
+  assert.equal(
+    resMutPub.env.getById("link-warning").textContent,
+    resMutPub.env.window.SeresI18n.t("link.tampered"),
+    "mutated second main_pub must abort with link.tampered",
+  );
+
+  // (c) Honest network drops HTTP 200 on /api/link/reveal, next poll returns state='revealed'.
+  const resRecover = await runScenario([
+    { state: "challenged", main_nonce: nonce1, main_pub: mainPub1 },
+    { state: "revealed" },
+    { state: "denied" },
+  ]);
+  const expectedSas = await resRecover.env.window.SeresCrypto.linkSasCode(
+    resRecover.capturedDevicePub,
+    resRecover.capturedDeviceNonce,
+    mainPub1,
+    nonce1,
+  );
+  assert.equal(resRecover.env.getById("link-check").textContent, expectedSas, "must display latched SAS code when revealed state arrives after dropped 200");
+
+  // (d) Empty #offer=...&k= must NOT fall back to ?k=<valid>.
+  const callsEmptyFragK = [];
+  const envEmptyFragK = offerLoginEnv(`https://seres.example/login.html?k=${TEST_OFFER_KEY}#offer=tok%2Fa&k=`, callsEmptyFragK);
+  await envEmptyFragK.fireDomContentLoaded();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(callsEmptyFragK.filter((c) => c.url === "/api/link/claim").length, 0, "empty #k= must not fall back to ?k=");
+  assert.equal(envEmptyFragK.getById("warning").textContent, envEmptyFragK.window.SeresI18n.t("link.missingKey"));
+});
+
+test("#65: showLinkOffer() strictly requires claim_mac and auto-denies missing claim_mac without calling /api/link/challenge", async () => {
+  const validSasCommit = "mdyw6bYQYA3UUiMdQ_yNJ9x_GuznAgKrCCX4uBjvdcw";
+
+  for (const scenario of [
+    { id: "req-stripped", sas_commit: validSasCommit, expectedKey: "link.tampered" },
+    { id: "req-legacy", sas_commit: null, expectedKey: "link.unsupportedLegacy" },
+  ]) {
+    const calls = [];
+    const env = await offerIndexEnv(calls);
+    const origFetch = env.window.fetch;
+    env.window.fetch = async (url, opts) => {
+      if (url === "/api/link/offer/status") {
+        calls.push({ url, body: opts && opts.body ? JSON.parse(opts.body) : null });
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            state: "scanned",
+            id: scenario.id,
+            pub: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEWFGjZ/PLQe08SCkBfIisgW/2c3Gj97mMYsvotMXbhwkB2OBnhXkcToH8khlHfNnbpasvEdGVKWjC8CBE5iWmgw==",
+            user_agent: "Mozilla/5.0",
+            sas_commit: scenario.sas_commit,
+            claim_mac: null,
+          }),
+        };
+      }
+      return origFetch(url, opts);
+    };
+    env.window.setTimeout = (fn, ms, ...args) => {
+      const id = setTimeout(fn, Math.min(ms || 0, 5), ...args);
+      id.unref?.();
+      return id;
+    };
+    await env.fireDomContentLoaded();
+    for (let i = 0; i < 80 && !calls.some((c) => c.url === "/api/devices"); i++) await new Promise((r) => setTimeout(r, 10));
+    env.getById("link-offer-btn").click();
+    for (let i = 0; i < 80 && !calls.some((c) => c.url === "/api/link/deny"); i++) await new Promise((r) => setTimeout(r, 10));
+
+    const denies = calls.filter((c) => c.url === "/api/link/deny");
+    assert.deepEqual(denies.map((c) => c.body), [{ id: scenario.id }], `missing claim_mac (${scenario.id}) must auto-deny`);
+    assert.equal(calls.filter((c) => c.url === "/api/link/challenge").length, 0, "showLinkOffer must never downgrade to /api/link/challenge");
+    const toast = env.getById("toast-stack").querySelector(".app-toast-message");
+    assert.equal(
+      toast && toast.textContent,
+      env.window.SeresI18n.t(scenario.expectedKey),
+      `expected ${scenario.expectedKey} toast for ${scenario.id}`,
+    );
+  }
+});
+
