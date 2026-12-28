@@ -65,6 +65,17 @@ const SeresCrypto = (() => {
             bytes[i] = binary.charCodeAt(i);
         return bytes;
     }
+    function fromB64url(value) {
+        if (typeof value !== "string" || !/^[A-Za-z0-9_-]*$/.test(value) || value.length % 4 === 1) {
+            throw new Error("Invalid base64url value");
+        }
+        const pad = (4 - (value.length % 4)) % 4;
+        const binary = atob(value.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat(pad));
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++)
+            bytes[i] = binary.charCodeAt(i);
+        return bytes;
+    }
     function randomBytes(length) {
         return window.crypto.getRandomValues(new Uint8Array(length));
     }
@@ -383,12 +394,33 @@ const SeresCrypto = (() => {
         }
     }
     // ---------------------------------------------------------- linking
-    // The new device makes a key pair and shows the public key in the QR code.
-    // The main device derives a shared key from it (ECDH + HKDF) and encrypts
-    // the account's private keys with it. Both devices show the same short
-    // check code, made from that public key, so a swapped key is noticed.
+    // The new device makes an ephemeral ECDH key pair and sends its public key
+    // (plus a SAS commitment when not verified via QR key hash). The main device
+    // derives a shared key from it (ECDH + HKDF), signs the account's private
+    // keys with its signing key, and seals them under strict v2 (QR-verified) or
+    // v3 (binding-verified) domain-separated AAD. Unsigned v1 is removed so a
+    // compromised server cannot downgrade linking via User-Agent spoofing.
     const LINK_INFO = encoder.encode("seres-link-v1");
+    const LINK_PARAM_RE = /^[A-Za-z0-9_-]{43}$/;
+    // Largest multiple of 1_000_000 <= 2^32 for rejection sampling without modulo bias.
+    const SAS_REJECTION_LIMIT = 4294000000;
     const linkPubByPriv = new WeakMap();
+    function isValidLinkParam(value) {
+        return typeof value === "string" && value.length === 43 && LINK_PARAM_RE.test(value);
+    }
+    function ctEqual(a, b) {
+        if (typeof a !== "string" || typeof b !== "string")
+            return false;
+        if (a.length !== b.length)
+            return false;
+        let diff = 0;
+        for (let i = 0; i < a.length; i++)
+            diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+        return diff === 0;
+    }
+    function newLinkNonce() {
+        return toB64url(randomBytes(32));
+    }
     async function linkKey(privateKey, publicB64) {
         const shared = await subtle.deriveBits({ name: "ECDH", public: await importEcdhPublic(publicB64) }, privateKey, 256);
         const hkdf = await subtle.importKey("raw", shared, "HKDF", false, ["deriveKey"]);
@@ -405,35 +437,83 @@ const SeresCrypto = (() => {
         const digest = new Uint8Array(await subtle.digest("SHA-256", encoder.encode(pubB64)));
         return toB64url(digest);
     }
-    /** Six digits both devices show, made from the new device's public key. */
-    async function linkCheckCode(publicB64) {
-        const digest = new Uint8Array(await subtle.digest("SHA-256", encoder.encode("seres-link-check-v1|" + publicB64)));
-        const value = ((digest[0] << 16) | (digest[1] << 8) | digest[2]) % 1000000;
-        const digits = String(value).padStart(6, "0");
-        return digits.slice(0, 3) + " " + digits.slice(3);
+    /** Commitment over the new device's public key and secret nonce (commit-then-reveal SAS). */
+    async function linkSasCommit(devicePubB64, deviceNonce) {
+        const digest = new Uint8Array(await subtle.digest("SHA-256", encoder.encode(["seres-link-sas-commit-v1", devicePubB64, deviceNonce].join("|"))));
+        return toB64url(digest);
     }
     /**
-     * Twelve digits for linking between two browsers: the first six are the
-     * same as linkCheckCode (the app shows only those), the other six come from
-     * further bytes of the same hash. A server would have to find a key that
-     * matches all twelve within the few minutes a link is open, which a table
-     * of six-digit codes no longer gets it.
+     * Unbiased 12-digit Short Authentication String binding both devices' public
+     * keys and fresh nonces. Uses rejection sampling below 4294 * 10^6 so every
+     * 6-digit chunk is strictly uniform over [0, 999999].
      */
-    async function linkCheckCodeLong(publicB64) {
-        const digest = new Uint8Array(await subtle.digest("SHA-256", encoder.encode("seres-link-check-v1|" + publicB64)));
-        const part = (i) => String(((digest[i] << 16) | (digest[i + 1] << 8) | digest[i + 2]) % 1000000).padStart(6, "0");
-        const a = part(0);
-        const b = part(3);
-        return [a.slice(0, 3), a.slice(3), b.slice(0, 3), b.slice(3)].join(" ");
+    async function linkSasCode(devicePubB64, deviceNonce, mainPubB64, mainNonce) {
+        const seed = new Uint8Array(await subtle.digest("SHA-256", encoder.encode(["seres-link-sas-v1", devicePubB64, deviceNonce, mainPubB64, mainNonce].join("|"))));
+        const input = new Uint8Array(36);
+        input.set(seed, 0);
+        const chunks = [];
+        for (let ctr = 0; chunks.length < 2; ctr++) {
+            input[32] = (ctr >>> 24) & 0xff;
+            input[33] = (ctr >>> 16) & 0xff;
+            input[34] = (ctr >>> 8) & 0xff;
+            input[35] = ctr & 0xff;
+            const block = new Uint8Array(await subtle.digest("SHA-256", input));
+            for (let offset = 0; offset < 32 && chunks.length < 2; offset += 4) {
+                const word = ((block[offset] << 24) |
+                    (block[offset + 1] << 16) |
+                    (block[offset + 2] << 8) |
+                    block[offset + 3]) >>>
+                    0;
+                if (word < SAS_REJECTION_LIMIT) {
+                    chunks.push(String(word % 1000000).padStart(6, "0"));
+                }
+            }
+        }
+        return `${chunks[0].slice(0, 3)} ${chunks[0].slice(3, 6)} ${chunks[1].slice(0, 3)} ${chunks[1].slice(3, 6)}`;
     }
-    function linkAad(userId, devicePub, epub) {
-        return encoder.encode(["seres-link-v2", userId, devicePub, epub].join("|"));
+    /** Domain-separated binding digest authenticating a v3 sealed identity for a SAS exchange. */
+    async function linkSasBinding(mainPubB64, mainNonce, deviceNonce) {
+        const digest = new Uint8Array(await subtle.digest("SHA-256", encoder.encode(["seres-link-bind-sas-v1", mainPubB64, mainNonce, deviceNonce].join("|"))));
+        return toB64url(digest);
     }
-    function linkSigningInput(userId, devicePub, epub, ecdhB64, signB64) {
-        return encoder.encode(["seres-link-seal-v2", userId, devicePub, epub, ecdhB64, signB64].join("\n"));
+    async function linkOfferHmac(domain, offerKeyB64url, offerToken, devicePubB64) {
+        if (!isValidLinkParam(offerKeyB64url)) {
+            throw new Error("Invalid offer key");
+        }
+        const keyBytes = fromB64url(offerKeyB64url);
+        if (keyBytes.length !== 32) {
+            throw new Error("Invalid offer key length");
+        }
+        const key = await subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+        const mac = await subtle.sign("HMAC", key, encoder.encode([domain, offerToken, devicePubB64].join("|")));
+        return toB64url(mac);
     }
-    function linkKemSigningInput(userId, devicePub, epub, kem) {
-        return encoder.encode(["seres-link-kem-v1", userId, devicePub, epub, kem].join("\n"));
+    /** HMAC proving possession of the reverse-QR secret key when claiming an offer. */
+    function linkOfferClaimMac(offerKeyB64url, offerToken, devicePubB64) {
+        return linkOfferHmac("seres-offer-claim-v1", offerKeyB64url, offerToken, devicePubB64);
+    }
+    /** Domain-separated binding digest authenticating a v3 sealed identity for a reverse-QR offer. */
+    function linkOfferBinding(offerKeyB64url, offerToken, devicePubB64) {
+        return linkOfferHmac("seres-link-bind-offer-v1", offerKeyB64url, offerToken, devicePubB64);
+    }
+    function linkSealParams(userId, devicePub, epub, binding) {
+        if (binding !== undefined) {
+            if (!isValidLinkParam(binding)) {
+                throw new Error("Invalid link binding");
+            }
+            return {
+                version: 3,
+                aad: encoder.encode(["seres-link-v3", userId, devicePub, epub, binding].join("|")),
+                signingInput: (ecdhB64, signB64) => encoder.encode(["seres-link-seal-v3", userId, devicePub, epub, binding, ecdhB64, signB64].join("\n")),
+                kemSigningInput: (kem) => encoder.encode(["seres-link-kem-v2", userId, devicePub, epub, binding, kem].join("\n")),
+            };
+        }
+        return {
+            version: 2,
+            aad: encoder.encode(["seres-link-v2", userId, devicePub, epub].join("|")),
+            signingInput: (ecdhB64, signB64) => encoder.encode(["seres-link-seal-v2", userId, devicePub, epub, ecdhB64, signB64].join("\n")),
+            kemSigningInput: (kem) => encoder.encode(["seres-link-kem-v1", userId, devicePub, epub, kem].join("\n")),
+        };
     }
     function linkTrustAad(userId, devicePub, epub) {
         return encoder.encode(["seres-link-trust-v1", userId, devicePub, epub].join("|"));
@@ -441,16 +521,15 @@ const SeresCrypto = (() => {
     function linkTrustSigningInput(userId, devicePub, epub, data) {
         return encoder.encode(["seres-link-trust-v1", userId, devicePub, epub, data].join("\n"));
     }
-    /** Main device: decrypts encPrivate with wrapKey, signs, and seals the account keys for the new device. */
-    async function sealPrivateKeys(encPrivate, wrapKey, devicePub, identity, 
-    // For a new device that is the iOS/Android app: it only opens format 1
-    // (no signature, fixed AAD), compared by the six-digit check code.
-    legacy = false, 
-    // Web to web only: the contact trust store, signed and sealed alongside.
-    trust) {
+    /**
+     * Main device: decrypts encPrivate with wrapKey, signs, and seals the account
+     * keys for the new device in strict v2 (no binding) or v3 (with binding).
+     */
+    async function sealPrivateKeys(encPrivate, wrapKey, devicePubB64, identity, options) {
         if (!identity?.userId || !identity?.signPriv) {
             throw new Error("Missing identity for sealing keys");
         }
+        const binding = options?.binding;
         const raw = await decryptPrivateKeys(encPrivate, wrapKey, {
             userId: identity.userId,
             pubEcdh: identity.pubEcdh,
@@ -459,43 +538,38 @@ const SeresCrypto = (() => {
         try {
             const ephemeral = await subtle.generateKey(ECDH, false, ["deriveBits"]);
             const epub = toB64(await subtle.exportKey("spki", ephemeral.publicKey));
-            const key = await linkKey(ephemeral.privateKey, devicePub);
+            const params = linkSealParams(identity.userId, devicePubB64, epub, binding);
+            const key = await linkKey(ephemeral.privateKey, devicePubB64);
             const iv = randomBytes(12);
             const ecdhB64 = toB64(raw.ecdh);
             const signB64 = toB64(raw.sign);
             const kemB64 = raw.kem ? toB64(raw.kem) : "";
-            if (legacy) {
-                const plainV1 = encoder.encode(JSON.stringify({ ecdh: ecdhB64, sign: signB64 }));
-                try {
-                    const ct = await subtle.encrypt({ name: "AES-GCM", iv, additionalData: LINK_INFO }, key, plainV1);
-                    return { epub, iv: toB64(iv), ct: toB64(ct) };
-                }
-                finally {
-                    plainV1.fill(0);
-                }
-            }
-            const sigBytes = await subtle.sign({ name: "ECDSA", hash: "SHA-256" }, identity.signPriv, linkSigningInput(identity.userId, devicePub, epub, ecdhB64, signB64));
-            const sealedKeys = { v: 2, ecdh: ecdhB64, sign: signB64, sig: toB64(sigBytes) };
+            const sigBytes = await subtle.sign({ name: "ECDSA", hash: "SHA-256" }, identity.signPriv, params.signingInput(ecdhB64, signB64));
+            const sealedKeys = {
+                v: params.version,
+                ecdh: ecdhB64,
+                sign: signB64,
+                sig: toB64(sigBytes),
+            };
             if (kemB64) {
-                // Separate signature: older web versions check "sig" over ecdh/sign only.
-                const kemSig = await subtle.sign({ name: "ECDSA", hash: "SHA-256" }, identity.signPriv, linkKemSigningInput(identity.userId, devicePub, epub, kemB64));
+                const kemSig = await subtle.sign({ name: "ECDSA", hash: "SHA-256" }, identity.signPriv, params.kemSigningInput(kemB64));
                 sealedKeys.kem = kemB64;
                 sealedKeys.kem_sig = toB64(kemSig);
             }
             const plain = encoder.encode(JSON.stringify(sealedKeys));
             let sealed;
             try {
-                const ct = await subtle.encrypt({ name: "AES-GCM", iv, additionalData: linkAad(identity.userId, devicePub, epub) }, key, plain);
+                const ct = await subtle.encrypt({ name: "AES-GCM", iv, additionalData: params.aad }, key, plain);
                 sealed = { epub, iv: toB64(iv), ct: toB64(ct) };
             }
             finally {
                 plain.fill(0);
             }
-            if (trust !== undefined) {
-                const data = JSON.stringify(trust);
-                const trustSig = await subtle.sign({ name: "ECDSA", hash: "SHA-256" }, identity.signPriv, linkTrustSigningInput(identity.userId, devicePub, epub, data));
+            if (options?.trust !== undefined) {
+                const data = JSON.stringify(options.trust);
+                const trustSig = await subtle.sign({ name: "ECDSA", hash: "SHA-256" }, identity.signPriv, linkTrustSigningInput(identity.userId, devicePubB64, epub, data));
                 const trustIv = randomBytes(12);
-                const trustCt = await subtle.encrypt({ name: "AES-GCM", iv: trustIv, additionalData: linkTrustAad(identity.userId, devicePub, epub) }, key, encoder.encode(JSON.stringify({ v: 1, data, sig: toB64(trustSig) })));
+                const trustCt = await subtle.encrypt({ name: "AES-GCM", iv: trustIv, additionalData: linkTrustAad(identity.userId, devicePubB64, epub) }, key, encoder.encode(JSON.stringify({ v: 1, data, sig: toB64(trustSig) })));
                 sealed.trust = { iv: toB64(trustIv), ct: toB64(trustCt) };
             }
             return sealed;
@@ -504,35 +578,23 @@ const SeresCrypto = (() => {
             wipeRaw(raw);
         }
     }
-    /** New device: verifies AAD and signature, then opens what the main device sealed for it. */
+    /**
+     * New device: strictly verifies version, AAD (v3 when binding is provided,
+     * otherwise v2), and ECDSA signature with no fallback to older formats.
+     */
     async function openSealedIdentity(userId, privateKey, sealed, pubEcdh, pubSign, devicePubOrOpts) {
-        const devicePub = (typeof devicePubOrOpts === "string" ? devicePubOrOpts : devicePubOrOpts?.devicePub) ??
+        const opts = typeof devicePubOrOpts === "object" ? devicePubOrOpts : undefined;
+        const devicePub = (typeof devicePubOrOpts === "string" ? devicePubOrOpts : opts?.devicePub) ??
             linkPubByPriv.get(privateKey);
         if (!devicePub)
             throw new Error("Missing device public key");
-        const signerPub = (typeof devicePubOrOpts === "object" && devicePubOrOpts?.signerPubSign) || pubSign;
+        const params = linkSealParams(userId, devicePub, sealed.epub, opts?.binding);
         const key = await linkKey(privateKey, sealed.epub);
-        let plain;
-        let legacy = false;
-        try {
-            plain = new Uint8Array(await subtle.decrypt({
-                name: "AES-GCM",
-                iv: fromB64(sealed.iv),
-                additionalData: linkAad(userId, devicePub, sealed.epub),
-            }, key, fromB64(sealed.ct)));
-        }
-        catch (error) {
-            // Sealed by the iOS/Android app as main device (format 1: fixed AAD, no
-            // signature). The keys are still checked against the account's public
-            // keys below, and both devices showed the same check code.
-            try {
-                plain = new Uint8Array(await subtle.decrypt({ name: "AES-GCM", iv: fromB64(sealed.iv), additionalData: LINK_INFO }, key, fromB64(sealed.ct)));
-                legacy = true;
-            }
-            catch {
-                throw error;
-            }
-        }
+        const plain = new Uint8Array(await subtle.decrypt({
+            name: "AES-GCM",
+            iv: fromB64(sealed.iv),
+            additionalData: params.aad,
+        }, key, fromB64(sealed.ct)));
         let keys;
         try {
             keys = JSON.parse(decoder.decode(plain));
@@ -540,19 +602,16 @@ const SeresCrypto = (() => {
         finally {
             plain.fill(0);
         }
-        if (legacy) {
-            return identityFromRaw(userId, { ecdh: fromB64(keys.ecdh), sign: fromB64(keys.sign) }, pubEcdh, pubSign);
+        if (keys.v !== params.version || typeof keys.sig !== "string" || !keys.sig) {
+            throw new Error("Invalid sealed identity version or signature");
         }
-        if (keys.v !== 2 || typeof keys.sig !== "string" || !keys.sig) {
-            throw new Error("Missing sealed identity signature");
-        }
-        const verified = await subtle.verify({ name: "ECDSA", hash: "SHA-256" }, await importSignPublic(signerPub), fromB64(keys.sig), linkSigningInput(userId, devicePub, sealed.epub, keys.ecdh, keys.sign));
+        const verified = await subtle.verify({ name: "ECDSA", hash: "SHA-256" }, await importSignPublic(pubSign), fromB64(keys.sig), params.signingInput(keys.ecdh, keys.sign));
         if (!verified)
             throw new Error("Invalid sealed identity signature");
         let kem;
         if (typeof keys.kem === "string" && typeof keys.kem_sig === "string") {
             const kemOk = await subtle
-                .verify({ name: "ECDSA", hash: "SHA-256" }, await importSignPublic(signerPub), fromB64(keys.kem_sig), linkKemSigningInput(userId, devicePub, sealed.epub, keys.kem))
+                .verify({ name: "ECDSA", hash: "SHA-256" }, await importSignPublic(pubSign), fromB64(keys.kem_sig), params.kemSigningInput(keys.kem))
                 .catch(() => false);
             // Without a valid signature the keys still work, just without ML-KEM.
             if (kemOk)
@@ -1082,9 +1141,15 @@ const SeresCrypto = (() => {
         unlockIdentityWithKem,
         kemPublic,
         newLinkKeyPair,
+        isValidLinkParam,
+        ctEqual,
+        newLinkNonce,
         linkPubHash,
-        linkCheckCode,
-        linkCheckCodeLong,
+        linkSasCommit,
+        linkSasCode,
+        linkSasBinding,
+        linkOfferClaimMac,
+        linkOfferBinding,
         sealPrivateKeys,
         openSealedIdentity,
         openLinkTrust,
