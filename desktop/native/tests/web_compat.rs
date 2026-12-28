@@ -180,38 +180,110 @@ fn shares_a_key_only_with_members_of_the_message() {
 #[test]
 fn opens_keys_the_browser_sealed_for_a_new_device() {
     let f = fixture();
-    let device =
-        LinkKeyPair::from_pkcs8(&from_b64(s(&f, &["link", "device_pkcs8"])).unwrap()).unwrap();
-    assert_eq!(device.public, s(&f, &["link", "device_pub"]));
-    assert_eq!(
-        link_check_code(&device.public),
-        s(&f, &["link", "check_code"])
-    );
-    assert_eq!(
-        link_check_code_long(&device.public),
-        s(&f, &["link", "check_code_long"])
-    );
+    let link = &f["link"];
+    let device = LinkKeyPair::from_pkcs8(&from_b64(s(link, &["device_pkcs8"])).unwrap()).unwrap();
+    assert_eq!(device.public, s(link, &["device_pub"]));
+
     let alice = public(&f, "alice");
-    for key in ["sealed", "sealed_v2"] {
-        let sealed: SealedIdentity = serde_json::from_value(f["link"][key].clone()).unwrap();
-        let identity = open_sealed_identity(
-            &alice.id,
-            &device,
-            &sealed,
-            &alice.pub_ecdh,
-            &alice.pub_sign,
-        )
-        .unwrap();
-        assert_eq!(identity.pub_ecdh, alice.pub_ecdh);
-    }
-    // Format 2 is bound to the account: as another account it fails.
-    let sealed: SealedIdentity = serde_json::from_value(f["link"]["sealed_v2"].clone()).unwrap();
+    let device_nonce = s(link, &["device_nonce"]);
+    let main_nonce = s(link, &["main_nonce"]);
+    let offer_token = s(link, &["offer_token"]);
+    let offer_key = s(link, &["offer_key"]);
+    let sas_binding = s(link, &["sas_binding"]);
+
+    assert_eq!(link_pub_hash(&device.public), s(link, &["pub_hash"]));
+    assert_eq!(
+        link_sas_commit(&device.public, device_nonce),
+        s(link, &["sas_commit"])
+    );
+    assert_eq!(
+        link_sas_code(&device.public, device_nonce, &alice.pub_sign, main_nonce),
+        s(link, &["sas_code"])
+    );
+    assert_eq!(
+        link_sas_binding(&alice.pub_sign, main_nonce, device_nonce),
+        sas_binding
+    );
+    assert_eq!(
+        link_offer_claim_mac(offer_key, offer_token, &device.public).unwrap(),
+        s(link, &["offer_claim_mac"])
+    );
+    assert_eq!(
+        link_offer_binding(offer_key, offer_token, &device.public).unwrap(),
+        s(link, &["offer_binding"])
+    );
+
+    // Unsigned v1 payload must be rejected.
+    let sealed_v1: SealedIdentity = serde_json::from_value(link["sealed"].clone()).unwrap();
+    assert!(open_sealed_identity(
+        &alice.id,
+        &device,
+        &sealed_v1,
+        &alice.pub_ecdh,
+        &alice.pub_sign,
+        None,
+    )
+    .is_err());
+
+    // Format 2 opens without binding, rejects wrong account, and rejects required binding.
+    let sealed_v2: SealedIdentity = serde_json::from_value(link["sealed_v2"].clone()).unwrap();
+    let identity = open_sealed_identity(
+        &alice.id,
+        &device,
+        &sealed_v2,
+        &alice.pub_ecdh,
+        &alice.pub_sign,
+        None,
+    )
+    .unwrap();
+    assert_eq!(identity.pub_ecdh, alice.pub_ecdh);
     assert!(open_sealed_identity(
         "user-bob",
         &device,
-        &sealed,
+        &sealed_v2,
         &alice.pub_ecdh,
-        &alice.pub_sign
+        &alice.pub_sign,
+        None,
+    )
+    .is_err());
+    assert!(open_sealed_identity(
+        &alice.id,
+        &device,
+        &sealed_v2,
+        &alice.pub_ecdh,
+        &alice.pub_sign,
+        Some(sas_binding),
+    )
+    .is_err());
+
+    // Browser-sealed format 3 opens with exact binding, rejects missing/wrong binding.
+    let sealed_v3: SealedIdentity = serde_json::from_value(link["sealed_v3"].clone()).unwrap();
+    let identity_v3 = open_sealed_identity(
+        &alice.id,
+        &device,
+        &sealed_v3,
+        &alice.pub_ecdh,
+        &alice.pub_sign,
+        Some(sas_binding),
+    )
+    .unwrap();
+    assert_eq!(identity_v3.pub_ecdh, alice.pub_ecdh);
+    assert!(open_sealed_identity(
+        &alice.id,
+        &device,
+        &sealed_v3,
+        &alice.pub_ecdh,
+        &alice.pub_sign,
+        None,
+    )
+    .is_err());
+    assert!(open_sealed_identity(
+        &alice.id,
+        &device,
+        &sealed_v3,
+        &alice.pub_ecdh,
+        &alice.pub_sign,
+        Some(s(link, &["offer_binding"])),
     )
     .is_err());
 }
