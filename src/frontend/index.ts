@@ -5952,39 +5952,73 @@
     });
   }
 
-  /** Asks the main device about a new login or a device to link: true = allow, false = refuse, null = closed. */
-  function askAboutDevice(options: { icon: string; title: string; text: string; check?: string }): Promise<boolean | null> {
+  interface LinkFound {
+    id: string;
+    pub: string;
+    user_agent: string | null;
+    created_at?: string;
+    sas_commit?: string | null;
+    claim_mac?: string | null;
+  }
+
+  /** Opens the device confirmation dialog with live-updatable controls for pending checks. */
+  function openDeviceRequest(options: {
+    icon: string;
+    title: string;
+    text: string;
+    check?: string;
+    allowDisabled?: boolean;
+  }) {
     const modal = $("device-request-modal");
+    const allowBtn = $("device-request-allow") as HTMLButtonElement;
+    const denyBtn = $("device-request-deny") as HTMLButtonElement;
+    const checkEl = $("device-request-check");
+    const warningEl = $("device-request-warning");
     $("device-request-icon").textContent = options.icon;
     $("device-request-title").textContent = options.title;
     $("device-request-text").textContent = options.text;
-    $("device-request-check").textContent = options.check || "";
-    $("device-request-warning").textContent = "";
+    checkEl.textContent = options.check || "";
+    warningEl.textContent = "";
+    allowBtn.disabled = !!options.allowDisabled;
     modal.classList.remove("modal-hidden");
     deviceDialogOpen = true;
-    return new Promise((resolve) => {
-      const finish = (result: boolean | null) => {
-        deviceDialogOpen = false;
-        modal.classList.add("modal-hidden");
-        $("device-request-allow").removeEventListener("click", onAllow);
-        $("device-request-deny").removeEventListener("click", onDeny);
-        modal.removeEventListener("click", onOutside);
-        document.removeEventListener("keydown", onKey);
-        resolve(result);
-      };
-      const onKey = (event: KeyboardEvent) => {
-        if (event.key === "Escape") finish(null);
-      };
-      document.addEventListener("keydown", onKey);
-      const onAllow = () => finish(true);
-      const onDeny = () => finish(false);
-      const onOutside = (event: Event) => {
-        if (event.target === modal) finish(null);
-      };
-      $("device-request-allow").addEventListener("click", onAllow);
-      $("device-request-deny").addEventListener("click", onDeny);
-      modal.addEventListener("click", onOutside);
+    let done = false;
+    let resolvePromise!: (result: boolean | null) => void;
+    const finish = (result: boolean | null) => {
+      if (done) return;
+      done = true;
+      deviceDialogOpen = false;
+      allowBtn.disabled = false;
+      modal.classList.add("modal-hidden");
+      allowBtn.removeEventListener("click", onAllow);
+      denyBtn.removeEventListener("click", onDeny);
+      modal.removeEventListener("click", onOutside);
+      document.removeEventListener("keydown", onKey);
+      resolvePromise(result);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") finish(null);
+    };
+    const onAllow = () => {
+      if (!allowBtn.disabled) finish(true);
+    };
+    const onDeny = () => finish(false);
+    const onOutside = (event: Event) => {
+      if (event.target === modal) finish(null);
+    };
+    const promise = new Promise<boolean | null>((resolve) => {
+      resolvePromise = resolve;
     });
+    document.addEventListener("keydown", onKey);
+    allowBtn.addEventListener("click", onAllow);
+    denyBtn.addEventListener("click", onDeny);
+    modal.addEventListener("click", onOutside);
+    return { allowBtn, checkEl, warningEl, promise, close: () => finish(null) };
+  }
+
+  /** Asks the main device about a new login or a device to link: true = allow, false = refuse, null = closed. */
+  function askAboutDevice(options: { icon: string; title: string; text: string; check?: string }): Promise<boolean | null> {
+    return openDeviceRequest(options).promise;
   }
 
   /** First start with several devices and no main device: pick one, the others are logged out. */
@@ -6038,8 +6072,9 @@
   }
 
   /**
-   * The main device links a new device: from the QR code / link (token) or
-   * the typed code. The account keys go sealed for the new device.
+   * The main device links a new device: from the QR code / link (token, which
+   * MUST carry a valid #k= public-key hash) or the typed 8-char code (which
+   * MUST use commit-then-reveal SAS).
    */
   async function linkDevice(query: { token?: string; code?: string; keyHash?: string }) {
     try {
@@ -6048,45 +6083,35 @@
         showAlert(t("link.mainOnly"));
         return;
       }
-      const found = await post("/api/link/find", {
-        ...(query.token ? { token: query.token } : {}),
-        ...(query.code ? { code: query.code } : {}),
-      });
-      if (query.keyHash) {
-        const actualHash = await SeresCrypto.linkPubHash(found.pub);
-        if (actualHash !== query.keyHash) {
-          await post("/api/link/deny", { id: found.id }).catch(() => {});
-          showAlert(t("link.keyMismatch"));
+      if (query.token) {
+        if (typeof query.keyHash !== "string" || !SeresCrypto.isValidLinkParam(query.keyHash)) {
+          showAlert(t("link.missingKey"));
           return;
         }
+        const found: LinkFound = await post("/api/link/find", { token: query.token });
+        const actualHash = await SeresCrypto.linkPubHash(found.pub);
+        if (!SeresCrypto.ctEqual(actualHash, query.keyHash)) {
+          await post("/api/link/deny", { id: found.id }).catch(() => {});
+          showAlert(t("link.tampered"));
+          return;
+        }
+        await approveLink(found, { verifiedByQr: true });
+      } else if (query.code) {
+        const found: LinkFound = await post("/api/link/find", { code: query.code });
+        if (typeof found.sas_commit !== "string" || !SeresCrypto.isValidLinkParam(found.sas_commit)) {
+          showAlert(t("link.unsupportedLegacy"));
+          return;
+        }
+        await approveWithSas(found);
       }
-      await approveLink(found);
     } catch (error) {
       showAlert(errorText(error));
     }
     loadDevices().catch(() => {});
   }
 
-  /**
-   * Asks whether to link the device found (check number compared on both
-   * screens), then seals the account keys for it with the password.
-   */
-  async function approveLink(found: { id: string; pub: string; user_agent: string | null }) {
-    // Twelve digits for every new device (browser, Windows app, iOS app). Older
-    // app versions show only the first six; a six-digit table is all a server
-    // would need to swap in its own key (issue #65).
-    const check = await SeresCrypto.linkCheckCodeLong(found.pub);
-    const allow = await askAboutDevice({
-      icon: "qr_code_2",
-      title: t("link.confirmTitle"),
-      text: t("link.confirmText", { device: deviceName(found.user_agent) }),
-      check: t("link.checkCompare", { code: check }),
-    });
-    if (allow === null) return;
-    if (!allow) {
-      await post("/api/link/deny", { id: found.id });
-      return;
-    }
+  /** Prompts for the account password, seals the keys under v2 (no binding) or v3 (with binding), and approves. */
+  async function sealAndApproveLink(found: LinkFound, binding?: string) {
     const password = await askPassword(t("link.needPassword"));
     if (password === null) return;
     const pre = await post("/api/prelogin", { nameomail: me.username });
@@ -6094,10 +6119,8 @@
     const fresh = (await api("/api/me")).user;
     let sealed: SeresSealedIdentity;
     try {
-      // The iOS/Android app as new device only opens the earlier format.
+      // Mobile app omits only the optional trust store payload; crypto signing/AAD/KEM is never downgraded.
       const forApp = SeresDevices.describe(found.user_agent).browser === "SereS App";
-      // A new browser also gets the trusted contact keys (pins and their
-      // history), so it can read messages from before a contact's key change.
       const trust = forApp
         ? undefined
         : {
@@ -6107,7 +6130,10 @@
             pinHistory: readJsonStore<Record<string, PinHistoryEntry[]>>("pin-history", {}),
             verified: readStore("verified"),
           };
-      sealed = await SeresCrypto.sealPrivateKeys(fresh.enc_private, keys.wrapKey, found.pub, identity, forApp, trust);
+      sealed = await SeresCrypto.sealPrivateKeys(fresh.enc_private, keys.wrapKey, found.pub, identity, {
+        binding,
+        trust,
+      });
     } catch {
       showAlert(t("settings.wrongPassword"));
       return;
@@ -6116,10 +6142,165 @@
     showAlert(t("link.done"));
   }
 
+  /** Confirms a QR-verified device (forward #k= hash or reverse-QR offer HMAC), then seals and sends the keys. */
+  async function approveLink(found: LinkFound, options?: { verifiedByQr?: boolean; binding?: string }) {
+    const allow = await askAboutDevice({
+      icon: "qr_code_2",
+      title: t("link.confirmTitle"),
+      text: t("link.confirmText", { device: deviceName(found.user_agent) }),
+      check: options?.verifiedByQr ? t("link.verifiedQr") : undefined,
+    });
+    if (allow === null) return;
+    if (!allow) {
+      await post("/api/link/deny", { id: found.id });
+      return;
+    }
+    await sealAndApproveLink(found, options?.binding);
+  }
+
+  /**
+   * Commit-then-reveal SAS verification for manual code linking (or reverse QR
+   * without a claim_mac). Challenges the new device with a fresh main nonce,
+   * verifies its revealed nonce against sas_commit, and binds the v3 sealed
+   * identity to both nonces and the main signing public key.
+   */
+  async function approveWithSas(found: LinkFound) {
+    if (typeof found.sas_commit !== "string" || !SeresCrypto.isValidLinkParam(found.sas_commit)) {
+      showAlert(t("link.unsupportedLegacy"));
+      return;
+    }
+    const sasCommit = found.sas_commit;
+    const mainPub = identity?.pubSign || me.pub_sign;
+    const mainNonce = SeresCrypto.newLinkNonce();
+    await post("/api/link/challenge", { id: found.id, main_nonce: mainNonce, main_pub: mainPub });
+
+    const dialog = openDeviceRequest({
+      icon: "qr_code_2",
+      title: t("link.confirmTitle"),
+      text: t("link.confirmText", { device: deviceName(found.user_agent) }),
+      check: t("link.verifying"),
+      allowDisabled: true,
+    });
+
+    let stopped = false;
+    let pollTimer: number | null = null;
+    let wakeSleep: (() => void) | null = null;
+    let revealed = false;
+    let binding: string | undefined;
+    let deniedByAbort = false;
+
+    const stopPolling = () => {
+      stopped = true;
+      if (pollTimer !== null) {
+        window.clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+      if (wakeSleep) {
+        const wake = wakeSleep;
+        wakeSleep = null;
+        wake();
+      }
+    };
+
+    const sleep = (ms: number) =>
+      new Promise<void>((resolve) => {
+        if (stopped) {
+          resolve();
+          return;
+        }
+        wakeSleep = resolve;
+        pollTimer = window.setTimeout(() => {
+          pollTimer = null;
+          wakeSleep = null;
+          resolve();
+        }, ms);
+      });
+
+    const denyAndAbort = (message: string) => {
+      if (deniedByAbort || stopped) return;
+      deniedByAbort = true;
+      stopPolling();
+      dialog.close();
+      post("/api/link/deny", { id: found.id }).catch(() => {});
+      showAlert(message);
+    };
+
+    const poll = (async () => {
+      while (!stopped) {
+        await sleep(1000);
+        if (stopped) return;
+        let status: { state: string; device_nonce?: string };
+        try {
+          status = await post("/api/link/challenge/status", { id: found.id });
+        } catch (error) {
+          if (stopped) return;
+          if (error instanceof ApiError && error.status === 410) {
+            stopped = true;
+            deniedByAbort = true;
+            dialog.close();
+            showAlert(t("link.expired"));
+            return;
+          }
+          if (error instanceof ApiError && error.status >= 400 && error.status < 500) {
+            stopped = true;
+            deniedByAbort = true;
+            dialog.close();
+            showAlert(errorText(error));
+            return;
+          }
+          continue;
+        }
+        if (stopped) return;
+        if (status.state !== "revealed") continue;
+
+        if (typeof status.device_nonce !== "string" || !SeresCrypto.isValidLinkParam(status.device_nonce)) {
+          denyAndAbort(t("link.tampered"));
+          return;
+        }
+        const expectedCommit = await SeresCrypto.linkSasCommit(found.pub, status.device_nonce);
+        if (stopped) return;
+        if (!SeresCrypto.ctEqual(expectedCommit, sasCommit)) {
+          denyAndAbort(t("link.tampered"));
+          return;
+        }
+        const [sasCode, sasBinding] = await Promise.all([
+          SeresCrypto.linkSasCode(found.pub, status.device_nonce, mainPub, mainNonce),
+          SeresCrypto.linkSasBinding(mainPub, mainNonce, status.device_nonce),
+        ]);
+        if (stopped) return;
+        binding = sasBinding;
+        revealed = true;
+        dialog.checkEl.textContent = t("link.checkCompare", { code: sasCode });
+        dialog.allowBtn.disabled = false;
+        return;
+      }
+    })();
+
+    let allow: boolean | null;
+    try {
+      allow = await dialog.promise;
+    } finally {
+      stopPolling();
+    }
+    await poll.catch(() => {});
+
+    if (deniedByAbort) return;
+    if (!revealed) {
+      await post("/api/link/deny", { id: found.id }).catch(() => {});
+      return;
+    }
+    if (allow === null) return;
+    if (!allow) {
+      await post("/api/link/deny", { id: found.id }).catch(() => {});
+      return;
+    }
+    await sealAndApproveLink(found, binding);
+  }
+
   /**
    * The other way round, for a phone with a camera: this main device shows a
-   * QR code, the phone scans it on its login page and sends its key. Then the
-   * usual question with the check number follows.
+   * QR code containing a one-time offer token and a local 256-bit secret key
+   * (#offer=...&k=..., never sent to the server) to authenticate the claim.
    */
   /** Set while a QR code for a phone is being asked for or shown (double clicks open it once). */
   let linkOfferOpen = false;
@@ -6140,6 +6321,8 @@
       showAlert(errorText(error));
       return;
     }
+    // Stays strictly in the QR fragment; the server never receives offerKey.
+    const offerKey = SeresCrypto.newLinkNonce();
     const session = { stop: false };
     // Closed by the button, Escape or a click beside the box (the modal is
     // data-locked, so closeAllModals leaves it to this function).
@@ -6168,9 +6351,11 @@
     modal.addEventListener("click", onOutside);
     document.addEventListener("keydown", onKey);
     // The https link opens the login page when scanned with a phone camera;
-    // the SereS app's own scanner reads it as well. The one-time offer is in
-    // the #fragment, which browsers never send to the server (no logs).
-    qr.appendChild(SeresQR.toSvg(`${window.location.origin}/login.html#offer=${encodeURIComponent(offer.offer)}`));
+    // the SereS app's own scanner reads it as well. Both offer and k stay in
+    // the #fragment, which browsers never send to the server.
+    qr.appendChild(
+      SeresQR.toSvg(`${window.location.origin}/login.html#offer=${encodeURIComponent(offer.offer)}&k=${offerKey}`),
+    );
     deviceDialogOpen = true;
     modal.classList.remove("modal-hidden");
     const until = Date.now() + Number(offer.expires_in ?? 600) * 1000;
@@ -6185,7 +6370,15 @@
         expired();
         return;
       }
-      let status: { state: string; id?: string; pub?: string; user_agent?: string | null };
+      let status: {
+        state: string;
+        id?: string;
+        pub?: string;
+        user_agent?: string | null;
+        created_at?: string;
+        sas_commit?: string | null;
+        claim_mac?: string | null;
+      };
       try {
         status = await post("/api/link/offer/status", { code: offer.code });
       } catch (error) {
@@ -6198,12 +6391,35 @@
       if (session.stop) return;
       if (status.state === "scanned" && status.id && status.pub) {
         close();
+        const found: LinkFound = {
+          id: status.id,
+          pub: status.pub,
+          user_agent: status.user_agent ?? null,
+          created_at: status.created_at,
+          sas_commit: status.sas_commit,
+          claim_mac: status.claim_mac,
+        };
         try {
-          await approveLink({ id: status.id, pub: status.pub, user_agent: status.user_agent ?? null });
+          if (found.claim_mac !== undefined && found.claim_mac !== null) {
+            const expectedMac = await SeresCrypto.linkOfferClaimMac(offerKey, offer.offer, found.pub);
+            if (!SeresCrypto.isValidLinkParam(found.claim_mac) || !SeresCrypto.ctEqual(found.claim_mac, expectedMac)) {
+              await post("/api/link/deny", { id: found.id }).catch(() => {});
+              showAlert(t("link.tampered"));
+              return;
+            }
+            const binding = await SeresCrypto.linkOfferBinding(offerKey, offer.offer, found.pub);
+            await approveLink(found, { verifiedByQr: true, binding });
+          } else if (typeof found.sas_commit === "string" && SeresCrypto.isValidLinkParam(found.sas_commit)) {
+            await approveWithSas(found);
+          } else {
+            await post("/api/link/deny", { id: found.id }).catch(() => {});
+            showAlert(t("link.unsupportedLegacy"));
+          }
         } catch (error) {
           showAlert(errorText(error));
+        } finally {
+          loadDevices().catch(() => {});
         }
-        loadDevices().catch(() => {});
         return;
       }
     }
@@ -6224,7 +6440,7 @@
     const hash = new URLSearchParams(url.hash.replace(/^#/, ""));
     if (url.protocol === "seres:" || url.origin === window.location.origin) {
       const token = url.searchParams.get("link");
-      if (token) return { token, keyHash: url.searchParams.get("k") || hash.get("k") || undefined };
+      if (token) return { token, keyHash: hash.get("k") ?? url.searchParams.get("k") ?? undefined };
     }
     if (url.origin === window.location.origin && url.searchParams.get("invite")) return { invite: url.href };
     return null;
@@ -6334,11 +6550,10 @@
 
   async function boot() {
     const matrixLogin = pendingMatrixLogin || new URLSearchParams(window.location.search).has("loginToken");
-    const linkToken = new URLSearchParams(window.location.search).get("link");
-    const linkKeyHash =
-      new URLSearchParams(window.location.hash.replace(/^#/, "")).get("k") ||
-      new URLSearchParams(window.location.search).get("k") ||
-      undefined;
+    const linkParams = new URLSearchParams(window.location.search);
+    const linkHash = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+    const linkToken = linkParams.get("link");
+    const linkKeyHash = linkHash.get("k") ?? linkParams.get("k") ?? undefined;
     SeresI18n.apply();
     $("my-username-display").textContent = t("common.loading");
     $("mobile-username").textContent = t("common.loading");
