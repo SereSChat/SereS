@@ -15,6 +15,7 @@ mod profile;
 pub(crate) mod push;
 mod reports;
 mod social;
+pub(crate) mod status;
 
 use axum::{
     Json, Router,

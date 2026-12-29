@@ -507,11 +507,6 @@ pub(crate) fn send_mail(to: &str, subject: &str, text: &str) -> anyhow::Result<(
         tracing::info!(to, subject, body = text, "MAIL_DEBUG: email");
         return Ok(());
     }
-    let host = std::env::var("SMTP_HOST")?;
-    let port = std::env::var("SMTP_PORT")
-        .ok()
-        .and_then(|v| v.parse::<u16>().ok())
-        .unwrap_or(587);
     let from = std::env::var("MAIL_FROM")
         .ok()
         .map(|v| v.trim().to_owned())
@@ -525,6 +520,18 @@ pub(crate) fn send_mail(to: &str, subject: &str, text: &str) -> anyhow::Result<(
         .to(Mailbox::new(None, to_addr))
         .subject(subject)
         .body(text.to_owned())?;
+    smtp_transport(None)?.send(&message)?;
+    Ok(())
+}
+
+/// The SMTP connection from SMTP_HOST, SMTP_PORT, SMTP_SECURITY, SMTP_USER
+/// and SMTP_PASSWORD.
+fn smtp_transport(timeout: Option<std::time::Duration>) -> anyhow::Result<SmtpTransport> {
+    let host = std::env::var("SMTP_HOST")?;
+    let port = std::env::var("SMTP_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or(587);
     let security = std::env::var("SMTP_SECURITY").unwrap_or_else(|_| "starttls".to_owned());
     let mut builder = match security.to_ascii_lowercase().as_str() {
         "ssl" => SmtpTransport::relay(&host)?.port(port),
@@ -541,8 +548,24 @@ pub(crate) fn send_mail(to: &str, subject: &str, text: &str) -> anyhow::Result<(
             std::env::var("SMTP_PASSWORD").unwrap_or_default(),
         ));
     }
-    builder.build().send(&message)?;
-    Ok(())
+    if let Some(timeout) = timeout {
+        builder = builder.timeout(Some(timeout));
+    }
+    Ok(builder.build())
+}
+
+/// Status page: connects to the mail server and says hello, sends nothing.
+/// `Ok(false)`: MAIL_DEBUG only logs mails.
+pub(crate) fn check_mail_server() -> anyhow::Result<bool> {
+    if std::env::var("MAIL_DEBUG").as_deref() == Ok("1") {
+        return Ok(false);
+    }
+    let transport = smtp_transport(Some(std::time::Duration::from_secs(10)))?;
+    if transport.test_connection()? {
+        Ok(true)
+    } else {
+        anyhow::bail!("the mail server did not answer")
+    }
 }
 
 fn mail_copy(language: &str) -> (&'static str, &'static str) {

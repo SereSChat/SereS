@@ -64,6 +64,16 @@ fn config() -> Option<&'static Config> {
     CONFIG.get_or_init(load_config).as_ref()
 }
 
+/// Status page: None when APNs is not set up, Some(false) when the key can't
+/// be read, Some(true) when pushes can be signed.
+pub(crate) fn key_status() -> Option<bool> {
+    let set = |name: &str| std::env::var(name).is_ok_and(|v| !v.trim().is_empty());
+    if !set("APNS_KEY_P8") && !set("APNS_KEY_ID") && !set("APNS_TEAM_ID") {
+        return None;
+    }
+    Some(config().is_some())
+}
+
 fn load_config() -> Option<Config> {
     let setting = |name: &str| {
         std::env::var(name)

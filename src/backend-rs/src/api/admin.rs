@@ -91,6 +91,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/admin/users/{id}/export", get(user_export))
         .route("/api/admin/system", get(system_info))
         .route("/api/admin/system/cleanup", post(system_cleanup))
+        .route("/api/admin/status", get(status_info))
+        .route("/api/admin/status/check", post(status_check))
         .route("/api/admin/store", get(store_info))
         .route("/api/admin/store/check", post(store_check))
         .route("/api/admin/store/release", post(store_release))
@@ -2353,6 +2355,30 @@ async fn system_info(
         "passkeys": count(&state, "SELECT COUNT(*) FROM passkeys", &[]).await,
         "totp_users": count(&state, "SELECT COUNT(*) FROM users WHERE totp_secret IS NOT NULL", &[]).await,
     }))
+}
+
+/// Status page: the last checks of every service and their last 24 hours.
+async fn status_info(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let _admin = admin_or_return!(state, headers, peer, false);
+    json_ok(super::status::report(&state.db).await)
+}
+
+/// "Check now" on the status page.
+async fn status_check(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let admin = admin_or_return!(state, headers, peer, true);
+    if state.rate_limited(format!("admin-status:{}", admin.oid), 6, 60) {
+        return error("Bitte kurz warten", StatusCode::TOO_MANY_REQUESTS);
+    }
+    super::status::check_now(&state.db).await;
+    json_ok(super::status::report(&state.db).await)
 }
 
 /// Removes expired sessions, reset links, device links and 2FA challenges.

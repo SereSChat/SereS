@@ -115,6 +115,8 @@ async fn main() -> Result<()> {
         if let Err(reason) = api::admin::config() {
             tracing::warn!(reason, "admin panel is locked until it is configured");
         }
+        // Status page: checks web, server, apps, calls and mail every 5 minutes.
+        api::status::start(pool.clone());
         let app = Router::new()
             .merge(api::admin_router())
             .fallback_service(ServeDir::new(admin_ui).append_index_html_on_directories(true))
