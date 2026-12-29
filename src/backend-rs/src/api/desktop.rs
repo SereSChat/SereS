@@ -43,6 +43,12 @@ use crate::{database::Db, state::AppState};
 const CHECK_EVERY: Duration = Duration::from_secs(30 * 60);
 const RETRY_AFTER_ERROR: Duration = Duration::from_secs(5 * 60);
 const CATALOG: &str = "https://displaycatalog.mp.microsoft.com/v7.0/products";
+/// "Microsoft Root Certificate Authority 2011", from
+/// <https://www.microsoft.com/pki/certs/MicRooCerAut2011_2011_03_22.crt>.
+/// Microsoft signs some of its update and Store hosts with it, and it is not
+/// among the web's usual root certificates that reqwest brings along. Trusted
+/// only for the Store check.
+const MICROSOFT_ROOT: &[u8] = include_bytes!("../../certs/microsoft-root-2011.pem");
 
 pub fn router() -> Router<AppState> {
     Router::new().route("/desktop/version.json", get(version_file))
@@ -530,14 +536,34 @@ pub async fn check_store_now(db: &Db) -> Result<Value, &'static str> {
     Ok(store_status(db).await)
 }
 
-async fn fetch_store_version(product: &str, identity: &str) -> Result<Option<String>, String> {
-    let client = reqwest::Client::builder()
+fn store_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
         .user_agent(concat!("SereS-Server/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
+        .add_root_certificate(reqwest::Certificate::from_pem(MICROSOFT_ROOT)?)
         .build()
-        .map_err(|e| e.to_string())?;
+}
+
+/// The error with everything that caused it. reqwest itself only says "error
+/// sending request"; the reason (DNS, certificate, timeout) is underneath.
+fn error_text(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let cause_text = cause.to_string();
+        if !text.contains(&cause_text) {
+            text.push_str(": ");
+            text.push_str(&cause_text);
+        }
+        source = cause.source();
+    }
+    text
+}
+
+async fn fetch_store_version(product: &str, identity: &str) -> Result<Option<String>, String> {
+    let client = store_client().map_err(|e| error_text(&e))?;
     let response = client
         .get(CATALOG)
         .query(&[
@@ -548,8 +574,11 @@ async fn fetch_store_version(product: &str, identity: &str) -> Result<Option<Str
         .send()
         .await
         .and_then(|r| r.error_for_status())
-        .map_err(|e| e.to_string())?;
-    let bytes = response.bytes().await.map_err(|e| e.to_string())?;
+        .map_err(|e| error_text(&e.without_url()))?;
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|e| error_text(&e.without_url()))?;
     if bytes.len() > 4 * 1024 * 1024 {
         return Err("catalogue answer too large".into());
     }
@@ -561,6 +590,31 @@ async fn fetch_store_version(product: &str, identity: &str) -> Result<Option<Str
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn store_client_accepts_the_microsoft_root() {
+        assert!(store_client().is_ok());
+    }
+
+    #[tokio::test]
+    async fn store_errors_name_the_cause() {
+        // Bind and drop: nothing listens on this port any more.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let error = store_client()
+            .unwrap()
+            .get(format!("https://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .unwrap_err()
+            .without_url();
+        let text = error_text(&error);
+        assert!(text.to_lowercase().contains("refused"), "{text}");
+        assert!(!text.contains("127.0.0.1:"), "{text}");
+    }
 
     #[test]
     fn finds_the_highest_package_version() {
