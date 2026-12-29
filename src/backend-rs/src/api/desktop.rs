@@ -43,12 +43,6 @@ use crate::{database::Db, state::AppState};
 const CHECK_EVERY: Duration = Duration::from_secs(30 * 60);
 const RETRY_AFTER_ERROR: Duration = Duration::from_secs(5 * 60);
 const CATALOG: &str = "https://displaycatalog.mp.microsoft.com/v7.0/products";
-/// "Microsoft Root Certificate Authority 2011", from
-/// <https://www.microsoft.com/pki/certs/MicRooCerAut2011_2011_03_22.crt>.
-/// Microsoft signs some of its update and Store hosts with it, and it is not
-/// among the web's usual root certificates that reqwest brings along. Trusted
-/// only for the Store check.
-const MICROSOFT_ROOT: &[u8] = include_bytes!("../../certs/microsoft-root-2011.pem");
 
 pub fn router() -> Router<AppState> {
     Router::new().route("/desktop/version.json", get(version_file))
@@ -291,14 +285,14 @@ impl StoreCheck {
     }
 }
 
-/// `SERES_MSSTORE_GRACE_HOURS` (default 1, 0 = none): how long a new Store
+/// `SERES_MSSTORE_GRACE_HOURS` (default 2, 0 = none): how long a new Store
 /// version waits before it locks older installs.
 fn grace_period() -> Duration {
     let hours = std::env::var("SERES_MSSTORE_GRACE_HOURS")
         .ok()
         .and_then(|v| v.trim().parse::<f64>().ok())
         .filter(|h| h.is_finite() && *h >= 0.0 && *h <= 24.0 * 60.0)
-        .unwrap_or(1.0);
+        .unwrap_or(2.0);
     Duration::from_secs_f64(hours * 3600.0)
 }
 
@@ -403,19 +397,15 @@ pub async fn check_store(db: &Db, product: &str, identity: &str) -> StoreCheck {
 }
 
 /// Takes a version found in the catalogue. A new one starts its grace
-/// period; the very first one found counts at once (nothing to wait for).
+/// period, also the very first one found: until then the version from the
+/// file counts, so nobody is locked without the notice first.
 fn note_version(check: &mut StoreCheck, version: String, now: chrono::DateTime<chrono::Utc>) {
     if check.version.as_deref() == Some(version.as_str()) {
         return;
     }
-    let first = check.version.is_none();
     check.previous = check.released(now);
     check.version = Some(version);
-    check.seen_at = if first {
-        None
-    } else {
-        Some(now.format("%Y-%m-%dT%H:%M:%SZ").to_string())
-    };
+    check.seen_at = Some(now.format("%Y-%m-%dT%H:%M:%SZ").to_string());
 }
 
 /// "Sofort freigeben" in the admin panel: the new version counts now.
@@ -542,7 +532,6 @@ fn store_client() -> reqwest::Result<reqwest::Client> {
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
-        .add_root_certificate(reqwest::Certificate::from_pem(MICROSOFT_ROOT)?)
         .build()
 }
 
@@ -590,11 +579,6 @@ async fn fetch_store_version(product: &str, identity: &str) -> Result<Option<Str
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn store_client_accepts_the_microsoft_root() {
-        assert!(store_client().is_ok());
-    }
 
     #[tokio::test]
     async fn store_errors_name_the_cause() {
@@ -712,18 +696,24 @@ mod tests {
             key: "P/A.B".into(),
             ..StoreCheck::default()
         };
-        // The first version found counts at once.
+        // The first version found waits too (default: 2 hours).
         note_version(&mut check, "2.2.0".into(), now);
+        assert_eq!(check.released(now), None);
+        assert_eq!(
+            check.releases_at(now).as_deref(),
+            Some("2026-12-10T14:00:00Z")
+        );
+        let now = now + chrono::Duration::hours(2);
         assert_eq!(check.released(now).as_deref(), Some("2.2.0"));
         assert_eq!(check.releases_at(now), None);
-        // A newer one waits (default: 1 hour).
+        // So does a newer one.
         note_version(&mut check, "2.3.0".into(), now);
         assert_eq!(check.released(now).as_deref(), Some("2.2.0"));
         assert_eq!(
             check.releases_at(now).as_deref(),
-            Some("2026-12-10T13:00:00Z")
+            Some("2026-12-10T16:00:00Z")
         );
-        let later = now + chrono::Duration::minutes(61);
+        let later = now + chrono::Duration::minutes(121);
         assert_eq!(check.released(later).as_deref(), Some("2.3.0"));
         assert_eq!(check.releases_at(later), None);
         // Seen again: the grace period doesn't start over.

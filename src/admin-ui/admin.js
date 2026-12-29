@@ -982,7 +982,7 @@ function storeCard(store) {
     }
     const status = el("div", null, "check-list");
     const live = store.store_version ? String(store.store_version) : "";
-    const grace = Number(store.grace_hours ?? 1);
+    const grace = Number(store.grace_hours ?? 2);
     status.append(check("Automatische Abfrage", !!store.enabled && !!store.configured, !store.enabled ? "aus (SERES_MSSTORE_CHECK=0)" : store.configured ? `alle ${store.check_every_minutes} Min. und nach jedem Neustart` : "version.json ohne msstore.identity"), check("Schonfrist für neue Versionen", grace > 0, grace > 0 ? `${num(grace)} Std. (SERES_MSSTORE_GRACE_HOURS)` : "aus"), check("Letzte Abfrage", !!store.checked_at && !store.error, store.checked_at ? (store.error ? `fehlgeschlagen ${ago(store.checked_at)}` : ago(store.checked_at)) : "noch nie"));
     const rows = [
         ["Version im Store", live || "–"],
