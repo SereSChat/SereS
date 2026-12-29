@@ -1,10 +1,10 @@
 //! Status page of the admin panel: checks every few minutes whether the parts
-//! of SereS work (web app, chat server, database, Windows app updates, Apple
-//! push for the iOS app, web push, calls, mail) and keeps a week of results.
+//! of SereS work (web app, chat server, database, Windows app updates,
+//! web push, calls, mail) and keeps a week of results.
 //!
 //! The checks only look: they load a page, ask the TURN server for our address
-//! (STUN), greet the mail server and open a connection to Apple. Nothing is
-//! sent to users. Runs only in the admin container.
+//! (STUN) and greet the mail server. Nothing is sent to users. Runs only in the
+//! admin container.
 
 use crate::database::Db;
 use serde::{Deserialize, Serialize};
@@ -28,7 +28,7 @@ const SLOW_MS: u64 = 3000;
 
 /// The services in the order the page shows them.
 pub const SERVICES: &[&str] = &[
-    "web", "server", "database", "windows", "ios", "web_push", "turn", "mail",
+    "web", "server", "database", "windows", "web_push", "turn", "mail",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -263,41 +263,6 @@ async fn check_windows(db: &Db) -> Check {
     Check::new(timed(State::Ok, ms), detail, Some(ms))
 }
 
-/// The iOS app gets messages and calls through Apple's push service.
-async fn check_ios(db: &Db) -> Check {
-    let devices = count(db, "SELECT COUNT(*) FROM apns_tokens").await;
-    match super::apns::key_status() {
-        None => {
-            return Check::new(
-                State::Off,
-                "Apple-Push nicht eingerichtet (APNS_KEY_P8)",
-                None,
-            );
-        }
-        Some(false) => {
-            return Check::new(
-                State::Down,
-                "APNs-Schlüssel ungültig oder unvollständig (APNS_KEY_P8, APNS_KEY_ID, APNS_TEAM_ID)",
-                None,
-            );
-        }
-        Some(true) => {}
-    }
-    // Any HTTP answer means Apple is reachable; nothing is sent.
-    match get("https://api.push.apple.com/").await {
-        (Ok(_), ms) => Check::new(
-            timed(State::Ok, ms),
-            format!("Apple erreichbar · {devices} Gerät(e)"),
-            Some(ms),
-        ),
-        (Err(e), ms) => Check::new(
-            State::Down,
-            format!("Apple nicht erreichbar: {e}"),
-            Some(ms),
-        ),
-    }
-}
-
 async fn check_web_push(db: &Db) -> Check {
     if count(db, "SELECT COUNT(*) FROM meta WHERE key='vapid_private'").await == 0 {
         return Check::new(State::Off, "Kein Push-Schlüssel", None);
@@ -529,12 +494,11 @@ async fn count(db: &Db, sql: &str) -> i64 {
 // ------------------------------------------------------------- running
 
 async fn run_checks(db: &Db) -> BTreeMap<String, Check> {
-    let (web, server, database, windows, ios, web_push, turn, mail) = tokio::join!(
+    let (web, server, database, windows, web_push, turn, mail) = tokio::join!(
         check_web(),
         check_server(),
         check_database(db),
         check_windows(db),
-        check_ios(db),
         check_web_push(db),
         check_turn(),
         check_mail(),
@@ -544,7 +508,6 @@ async fn run_checks(db: &Db) -> BTreeMap<String, Check> {
         ("server", server),
         ("database", database),
         ("windows", windows),
-        ("ios", ios),
         ("web_push", web_push),
         ("turn", turn),
         ("mail", mail),

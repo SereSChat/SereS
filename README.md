@@ -151,7 +151,7 @@ encrypted and can't be read there.
 
 Status page (System tab): every 5 minutes the admin container checks the web app (`PUBLIC_URL`),
 the chat server, the database, the Windows app updates (`/desktop/version.json` and the Microsoft
-Store check), Apple push for the iOS app, web push, the TURN servers for calls (STUN request) and
+Store check), web push, the TURN servers for calls (STUN request) and
 the mail server (connects, sends nothing). It shows each result, the last 24 hours as bars and the
 uptime of the last 24 hours and 7 days; "Check now" runs the checks right away.
 
