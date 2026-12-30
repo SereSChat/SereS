@@ -149,7 +149,8 @@ def test_call_messages_in_the_chat(alice_bob):
     bob.post(f"/api/calls/{call['id']}/answer")
     bob.post(f"/api/calls/{call['id']}/leave")
     answered = last_system(alice, chat_id)
-    assert answered["event"] == "call" and answered["seconds"] == 0
+    # Times are whole seconds, so a call across a second boundary counts as 1.
+    assert answered["event"] == "call" and answered["seconds"] in (0, 1)
 
 
 def test_adding_people_makes_a_group_and_calls_it(make_client):
