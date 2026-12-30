@@ -453,7 +453,7 @@ fn consent_cookie(response: &mut Response, accepted: bool, headers: &HeaderMap) 
     }
 }
 
-pub(crate) async fn fake_salt(state: &AppState, identifier: &str) -> ApiResult<String> {
+pub(crate) async fn prelogin_hmac(state: &AppState, identifier: &str) -> ApiResult<[u8; 32]> {
     let secret =
         crate::database::query_scalar::<String>("SELECT value FROM meta WHERE key='server_secret'")
             .fetch_one(&state.db)
@@ -465,6 +465,13 @@ pub(crate) async fn fake_salt(state: &AppState, identifier: &str) -> ApiResult<S
         .map_err(|_| ApiError::new("Internal error", StatusCode::INTERNAL_SERVER_ERROR))?;
     hmac::Mac::update(&mut mac, identifier.to_lowercase().as_bytes());
     let digest = hmac::Mac::finalize(mac).into_bytes();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Ok(out)
+}
+
+pub(crate) async fn fake_salt(state: &AppState, identifier: &str) -> ApiResult<String> {
+    let digest = prelogin_hmac(state, identifier).await?;
     Ok(STANDARD.encode(&digest[..16]))
 }
 
@@ -500,10 +507,18 @@ async fn prelogin(
         Err(_) => return error("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR),
     };
     let Some(user) = user else {
-        return match fake_salt(&state, name).await {
-            Ok(salt) => json_ok(
-                json!({"kdf_salt":salt,"kdf_iterations":DEFAULT_KDF_ITERATIONS,"legacy":false}),
-            ),
+        return match prelogin_hmac(&state, name).await {
+            Ok(digest) => {
+                // Derive the salt and the "legacy" flag deterministically from the
+                // server secret, so an unknown account is indistinguishable from a
+                // real one: a "legacy":true response no longer proves an account
+                // exists (previously the unknown path always returned "legacy":false).
+                let salt = STANDARD.encode(&digest[..16]);
+                let legacy = digest[16] & 1 == 1;
+                json_ok(
+                    json!({"kdf_salt":salt,"kdf_iterations":DEFAULT_KDF_ITERATIONS,"legacy":legacy}),
+                )
+            }
             Err(e) => axum::response::IntoResponse::into_response(e),
         };
     };
