@@ -1060,6 +1060,9 @@ async fn revoke_all_admin_sessions(
     headers: HeaderMap,
 ) -> Response {
     let admin = admin_or_return!(state, headers, peer, true);
+    if let Err(response) = need_fresh(&admin) {
+        return response;
+    }
     let _ = crate::database::query("DELETE FROM admin_sessions")
         .execute(&state.db)
         .await;
@@ -1547,6 +1550,9 @@ async fn user_send_reset(
     Json(body): Json<Value>,
 ) -> Response {
     let admin = admin_or_return!(state, headers, peer, true);
+    if let Err(response) = need_fresh(&admin) {
+        return response;
+    }
     let url = match crate::api::password_reset::admin_reset_settings() {
         Ok(url) => url,
         Err(reason) => return fail(reason, "mail", StatusCode::SERVICE_UNAVAILABLE),
@@ -2071,6 +2077,9 @@ async fn user_set_email(
     Json(body): Json<Value>,
 ) -> Response {
     let admin = admin_or_return!(state, headers, peer, true);
+    if let Err(response) = need_fresh(&admin) {
+        return response;
+    }
     let name = match user_name(&state, &id).await {
         Ok(name) => name,
         Err(response) => return response,
@@ -2639,6 +2648,9 @@ async fn user_create(
     Json(body): Json<Value>,
 ) -> Response {
     let admin = admin_or_return!(state, headers, peer, true);
+    if let Err(response) = need_fresh(&admin) {
+        return response;
+    }
     let username = body["username"].as_str().unwrap_or("").trim().to_owned();
     let email = body["email"].as_str().unwrap_or("").trim().to_owned();
     if !crate::api::auth::username_valid(&username) {
@@ -2723,6 +2735,9 @@ async fn user_temp_password(
     Json(body): Json<Value>,
 ) -> Response {
     let admin = admin_or_return!(state, headers, peer, true);
+    if let Err(response) = need_fresh(&admin) {
+        return response;
+    }
     let name = match user_name(&state, &id).await {
         Ok(name) => name,
         Err(response) => return response,
