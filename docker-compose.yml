@@ -102,6 +102,8 @@ services:
       BACKUP_KEEP: ${BACKUP_KEEP:-4}
       # Set: back up MariaDB with mariadb-dump instead of the SQLite file.
       SERES_DATABASE_URL: ${SERES_DATABASE_URL:-}
+      # Public key for copies fetched by another machine (deploy/offsite-backup.sh).
+      OFFSITE_BACKUP_RECIPIENT: ${OFFSITE_BACKUP_RECIPIENT:-}
     volumes:
       - ./data:/data
       - ./backups:/backups

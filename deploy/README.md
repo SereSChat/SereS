@@ -189,3 +189,53 @@ service now saves `backups/seres-mariadb-<date>.sql.gz` with `mariadb-dump`.
 Back to SQLite: put a `#` in front of `SERES_DATABASE_URL` in `.env` and run
 `docker compose up -d`. SereS then uses `data/users.db` again, without what
 was written while it ran on MariaDB.
+
+## Copy on a home server
+
+If the SereS server breaks, `./backups` is gone with it. A home server (Ubuntu)
+can fetch a copy every 25 hours. It opens the SSH connection itself, so it needs
+**no port forwarding and no fixed IP**. It only has to reach the SereS server
+by SSH.
+
+A copy holds the whole database (with profile pictures and attachments), `.env`
+and `admin.env`. The SereS server encrypts it with [age](https://age-encryption.org)
+before sending. The home server never has the secret key, and its SSH key can do
+nothing on the SereS server except fetch encrypted copies.
+
+On the home server, as your normal user:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/SereSChat/SereS/main/deploy/home-backup.sh
+bash home-backup.sh setup user@seres-server
+```
+
+`user` is the user that runs `docker compose` on the SereS server. The script
+shows one command to run there. That command prints the **secret key for
+restoring, once**: keep it in your password manager, not only on one of the two
+servers. Then press Enter on the home server; it fetches the first copy and
+installs a systemd timer.
+
+Options for `setup`: `--hours 24`, `--keep 28`, `--dir /mnt/disk/seres`,
+`--port 2200`. Run `setup` again to change them. If the home server was off, the
+copy is fetched shortly after it is back.
+
+```bash
+seres-home-backup status              # copies, warns when one is overdue
+seres-home-backup now                 # fetch one right away
+journalctl -u seres-home-backup       # log
+```
+
+### Restore, also on a new server
+
+Install Docker, then:
+
+```bash
+git clone https://github.com/SereSChat/SereS.git && cd SereS
+# on the home server: scp ~/seres-backups/seres-<date>.tar.age user@new-server:
+./deploy/offsite-backup.sh restore ~/seres-<date>.tar.age
+```
+
+It asks for the secret key, checks the copy, puts back the settings and the
+database (SQLite or MariaDB) and starts SereS. Things outside the SereS folder,
+such as the Cloudflare tunnel, reverse proxy or TURN server, have to be set up
+again. Afterwards run `setup` on the home server again with the new address.

@@ -1,6 +1,7 @@
 # Never put data or secrets into the image.
 .env
 **/.env
+**/*.env.before-restore-*
 users.db*
 **/users.db*
 *.p8

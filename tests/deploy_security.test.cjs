@@ -1,6 +1,6 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { readFileSync, existsSync, mkdtempSync, writeFileSync, rmSync, mkdirSync, statSync } = require('node:fs');
+const { readFileSync, existsSync, mkdtempSync, writeFileSync, rmSync, mkdirSync, readdirSync, statSync } = require('node:fs');
 const { resolve, join } = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { tmpdir } = require('node:os');
@@ -385,4 +385,64 @@ print("MIGRATION_OK")
   const res = runPython(py);
   assert.equal(res.status, 0, `${res.stderr}\n${res.stdout}`);
   assert.match(res.stdout, /MIGRATION_OK/);
+});
+
+const hasBackupTools = ['age', 'age-keygen', 'sqlite3', 'sh'].every(
+  (bin) => spawnSync(bin, ['--version'], { encoding: 'utf8' }).error === undefined,
+);
+
+test('offsite copies: export is encrypted, unpack and restore-db bring everything back', { skip: !hasBackupTools && 'age or sqlite3 missing' }, () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'seres-offsite-'));
+  try {
+    const dirs = { data: join(tmp, 'data'), backups: join(tmp, 'backups'), settings: join(tmp, 'settings') };
+    for (const dir of Object.values(dirs)) mkdirSync(dir);
+    const db = join(dirs.data, 'users.db');
+    const sql = (query) => {
+      const res = spawnSync('sqlite3', [db, query], { encoding: 'utf8' });
+      assert.equal(res.status, 0, res.stderr);
+      return res.stdout.trim();
+    };
+    sql("CREATE TABLE t(a); INSERT INTO t VALUES('chat')");
+    writeFileSync(join(dirs.settings, '.env'), 'SMTP_PASSWORD=hunter2\n');
+
+    const pair = spawnSync('age-keygen', [], { encoding: 'utf8' }).stdout;
+    const secret = pair.match(/AGE-SECRET-KEY-\S+/)[0];
+    const recipient = pair.match(/public key: (age1\S+)/)[1];
+    const run = (mode, input, extra = {}) => spawnSync('sh', [resolve(ROOT, 'deploy/backup/backup.sh'), mode], {
+      input,
+      env: { PATH: process.env.PATH, BACKUP_DB: db, BACKUP_DIR: dirs.backups, ...extra },
+    });
+
+    const settings = spawnSync('tar', ['-cf', '-', '-C', dirs.settings, '.env']).stdout;
+    assert.notEqual(run('export', settings).status, 0, 'export must fail without a public key');
+    const copy = run('export', settings, { OFFSITE_BACKUP_RECIPIENT: recipient });
+    assert.equal(copy.status, 0, String(copy.stderr));
+    assert.equal(copy.stdout.subarray(0, 21).toString(), 'age-encryption.org/v1');
+    assert.equal(copy.stdout.includes('hunter2'), false);
+    assert.deepEqual(readdirSync(dirs.backups), [], 'nothing may stay behind');
+
+    const wrong = spawnSync('age-keygen', [], { encoding: 'utf8' }).stdout.match(/AGE-SECRET-KEY-\S+/)[0];
+    assert.notEqual(run('unpack', Buffer.concat([Buffer.from(`${wrong}\n`), copy.stdout])).status, 0);
+    const cut = copy.stdout.subarray(0, copy.stdout.length - 50);
+    assert.notEqual(run('unpack', Buffer.concat([Buffer.from(`${secret}\n`), cut])).status, 0);
+    assert.deepEqual(readdirSync(dirs.backups), []);
+
+    sql('DELETE FROM t');
+    const unpacked = run('unpack', Buffer.concat([Buffer.from(`${secret}\n`), copy.stdout]));
+    assert.equal(unpacked.status, 0, String(unpacked.stderr));
+    assert.ok(unpacked.stdout.includes('hunter2'), 'settings come back on stdout');
+    const restored = run('restore-db', '');
+    assert.equal(restored.status, 0, String(restored.stderr));
+    assert.equal(sql('SELECT a FROM t'), 'chat');
+    assert.ok(readdirSync(dirs.data).some((name) => name.startsWith('users.db.before-restore-')));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('offsite-backup.sh limits the SSH key of the home server to fetching copies', () => {
+  const script = read('deploy/offsite-backup.sh');
+  assert.match(script, /restrict,command="%s\/deploy\/offsite-backup\.sh send" %s/);
+  assert.match(read('deploy/home-backup.sh'), /StrictHostKeyChecking=/);
+  assert.doesNotMatch(read('deploy/home-backup.sh'), /StrictHostKeyChecking=(no|accept-new)/);
 });

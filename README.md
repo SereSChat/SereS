@@ -116,6 +116,9 @@ including profile pictures and attachments, is kept in `./data`, the settings an
   `docker compose run --rm backup now`. To restore one: `docker compose stop seres`, then
   `gunzip -c backups/users-….db.gz > data/users.db`, remove `data/users.db-wal` and
   `data/users.db-shm`, and `docker compose start seres`.
+- **Copy on another machine:** a home server can fetch an encrypted copy (database and settings)
+  every 25 hours, without port forwarding or a fixed IP:
+  [deploy/README.md](deploy/README.md#copy-on-a-home-server)
 - **Update:** `git pull && docker compose up -d --build`
 - **Log:** `docker compose logs -f`
 - **Move an existing installation:** build first (`docker compose build`, the old one keeps
