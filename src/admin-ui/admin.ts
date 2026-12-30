@@ -1070,10 +1070,9 @@ function storeCard(store: Json | null): HTMLDivElement {
 /// Name and icon of each service on the status page (ids from the server).
 const SERVICES: Record<string, [string, string, string]> = {
   web: ["Web-App", "language", "Chat-Seite über die öffentliche Adresse"],
-  server: ["Chat-Server", "dns", "API für Web, iOS- und Windows-App"],
+  server: ["Chat-Server", "dns", "API für Web und Apps"],
   database: ["Datenbank", "database", "Konten, Chats, Nachrichten"],
   windows: ["Windows-App", "desktop_windows", "Update-Datei und Microsoft Store"],
-  ios: ["iOS-App", "phone_iphone", "Apple-Push für Nachrichten und Anrufe"],
   web_push: ["Web-Push", "notifications", "Benachrichtigungen im Browser"],
   turn: ["Anrufe", "call", "TURN-Server für Sprach- und Videoanrufe"],
   mail: ["E-Mail", "mail", "Codes und Passwort-Links"],
@@ -1173,7 +1172,6 @@ async function loadSystem(): Promise<void> {
     check("E-Mail-Versand", !!st.mail, st.mail ? "eingerichtet" : "nicht eingerichtet"),
     check("TURN-Server für Anrufe", !!st.turn, st.turn ? "eingerichtet" : "fehlt"),
     check("Web-Push", !!st.web_push, st.web_push ? "aktiv" : "aus"),
-    check("Apple-Push (iOS)", !!st.apns, st.apns ? "eingerichtet" : "aus"),
     check("Discord-Hinweis bei Meldungen", !!st.report_webhook, st.report_webhook ? "eingerichtet" : "aus"),
   );
   const security = el("div", null, "check-list");
