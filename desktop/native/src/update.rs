@@ -19,7 +19,7 @@
 //!
 //! Grace period: the Store's catalogue shows a new version before the Store
 //! offers it on every PC. The server therefore keeps `msstore.version` at the
-//! old version for a while (default 1 h, `SERES_MSSTORE_GRACE_HOURS`) and sends the new one as `latest`,
+//! old version for a while (default 2 h, `SERES_MSSTORE_GRACE_HOURS`) and sends the new one as `latest`,
 //! with `required_at` (when it becomes required). Meanwhile the app only
 //! shows "A new version is available" with "Later"; after `required_at` the
 //! server raises `version` and the app is locked as before.

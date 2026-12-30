@@ -156,6 +156,6 @@ alle 30 Minuten, `src/backend-rs/src/api/desktop.rs`; aus mit
 Er fragt auch direkt nach jedem Neustart; das Admin-Panel (Reiter System)
 zeigt die Store-Version und kann sofort abfragen. Eine neue Store-Version
 ist erst nach einer Schonfrist Pflicht (`SERES_MSSTORE_GRACE_HOURS`,
-Standard 1 Stunde): bis dahin zeigt die App nur „Eine neue Version ist
+Standard 2 Stunden): bis dahin zeigt die App nur „Eine neue Version ist
 verfügbar“ mit „Später“, weil der Store sie nicht auf allen PCs sofort
 anbietet.

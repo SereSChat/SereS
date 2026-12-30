@@ -1019,7 +1019,7 @@ function storeCard(store: Json | null): HTMLDivElement {
   }
   const status = el("div", null, "check-list");
   const live = store.store_version ? String(store.store_version) : "";
-  const grace = Number(store.grace_hours ?? 1);
+  const grace = Number(store.grace_hours ?? 2);
   status.append(
     check("Automatische Abfrage", !!store.enabled && !!store.configured,
       !store.enabled ? "aus (SERES_MSSTORE_CHECK=0)" : store.configured ? `alle ${store.check_every_minutes} Min. und nach jedem Neustart` : "version.json ohne msstore.identity"),

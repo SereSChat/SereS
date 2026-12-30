@@ -285,14 +285,14 @@ impl StoreCheck {
     }
 }
 
-/// `SERES_MSSTORE_GRACE_HOURS` (default 1, 0 = none): how long a new Store
+/// `SERES_MSSTORE_GRACE_HOURS` (default 2, 0 = none): how long a new Store
 /// version waits before it locks older installs.
 fn grace_period() -> Duration {
     let hours = std::env::var("SERES_MSSTORE_GRACE_HOURS")
         .ok()
         .and_then(|v| v.trim().parse::<f64>().ok())
         .filter(|h| h.is_finite() && *h >= 0.0 && *h <= 24.0 * 60.0)
-        .unwrap_or(1.0);
+        .unwrap_or(2.0);
     Duration::from_secs_f64(hours * 3600.0)
 }
 
@@ -397,19 +397,15 @@ pub async fn check_store(db: &Db, product: &str, identity: &str) -> StoreCheck {
 }
 
 /// Takes a version found in the catalogue. A new one starts its grace
-/// period; the very first one found counts at once (nothing to wait for).
+/// period, also the very first one found: until then the version from the
+/// file counts, so nobody is locked without the notice first.
 fn note_version(check: &mut StoreCheck, version: String, now: chrono::DateTime<chrono::Utc>) {
     if check.version.as_deref() == Some(version.as_str()) {
         return;
     }
-    let first = check.version.is_none();
     check.previous = check.released(now);
     check.version = Some(version);
-    check.seen_at = if first {
-        None
-    } else {
-        Some(now.format("%Y-%m-%dT%H:%M:%SZ").to_string())
-    };
+    check.seen_at = Some(now.format("%Y-%m-%dT%H:%M:%SZ").to_string());
 }
 
 /// "Sofort freigeben" in the admin panel: the new version counts now.
@@ -530,14 +526,33 @@ pub async fn check_store_now(db: &Db) -> Result<Value, &'static str> {
     Ok(store_status(db).await)
 }
 
-async fn fetch_store_version(product: &str, identity: &str) -> Result<Option<String>, String> {
-    let client = reqwest::Client::builder()
+fn store_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
         .user_agent(concat!("SereS-Server/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|e| e.to_string())?;
+}
+
+/// The error with everything that caused it. reqwest itself only says "error
+/// sending request"; the reason (DNS, certificate, timeout) is underneath.
+fn error_text(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let cause_text = cause.to_string();
+        if !text.contains(&cause_text) {
+            text.push_str(": ");
+            text.push_str(&cause_text);
+        }
+        source = cause.source();
+    }
+    text
+}
+
+async fn fetch_store_version(product: &str, identity: &str) -> Result<Option<String>, String> {
+    let client = store_client().map_err(|e| error_text(&e))?;
     let response = client
         .get(CATALOG)
         .query(&[
@@ -548,8 +563,11 @@ async fn fetch_store_version(product: &str, identity: &str) -> Result<Option<Str
         .send()
         .await
         .and_then(|r| r.error_for_status())
-        .map_err(|e| e.to_string())?;
-    let bytes = response.bytes().await.map_err(|e| e.to_string())?;
+        .map_err(|e| error_text(&e.without_url()))?;
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|e| error_text(&e.without_url()))?;
     if bytes.len() > 4 * 1024 * 1024 {
         return Err("catalogue answer too large".into());
     }
@@ -561,6 +579,26 @@ async fn fetch_store_version(product: &str, identity: &str) -> Result<Option<Str
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn store_errors_name_the_cause() {
+        // Bind and drop: nothing listens on this port any more.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let error = store_client()
+            .unwrap()
+            .get(format!("https://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .unwrap_err()
+            .without_url();
+        let text = error_text(&error);
+        assert!(text.to_lowercase().contains("refused"), "{text}");
+        assert!(!text.contains("127.0.0.1:"), "{text}");
+    }
 
     #[test]
     fn finds_the_highest_package_version() {
@@ -658,18 +696,24 @@ mod tests {
             key: "P/A.B".into(),
             ..StoreCheck::default()
         };
-        // The first version found counts at once.
+        // The first version found waits too (default: 2 hours).
         note_version(&mut check, "2.2.0".into(), now);
+        assert_eq!(check.released(now), None);
+        assert_eq!(
+            check.releases_at(now).as_deref(),
+            Some("2026-12-10T14:00:00Z")
+        );
+        let now = now + chrono::Duration::hours(2);
         assert_eq!(check.released(now).as_deref(), Some("2.2.0"));
         assert_eq!(check.releases_at(now), None);
-        // A newer one waits (default: 1 hour).
+        // So does a newer one.
         note_version(&mut check, "2.3.0".into(), now);
         assert_eq!(check.released(now).as_deref(), Some("2.2.0"));
         assert_eq!(
             check.releases_at(now).as_deref(),
-            Some("2026-12-10T13:00:00Z")
+            Some("2026-12-10T16:00:00Z")
         );
-        let later = now + chrono::Duration::minutes(61);
+        let later = now + chrono::Duration::minutes(121);
         assert_eq!(check.released(later).as_deref(), Some("2.3.0"));
         assert_eq!(check.releases_at(later), None);
         // Seen again: the grace period doesn't start over.
