@@ -1036,10 +1036,9 @@ function storeCard(store) {
 /// Name and icon of each service on the status page (ids from the server).
 const SERVICES = {
     web: ["Web-App", "language", "Chat-Seite über die öffentliche Adresse"],
-    server: ["Chat-Server", "dns", "API für Web, iOS- und Windows-App"],
+    server: ["Chat-Server", "dns", "API für Web und Apps"],
     database: ["Datenbank", "database", "Konten, Chats, Nachrichten"],
     windows: ["Windows-App", "desktop_windows", "Update-Datei und Microsoft Store"],
-    ios: ["iOS-App", "phone_iphone", "Apple-Push für Nachrichten und Anrufe"],
     web_push: ["Web-Push", "notifications", "Benachrichtigungen im Browser"],
     turn: ["Anrufe", "call", "TURN-Server für Sprach- und Videoanrufe"],
     mail: ["E-Mail", "mail", "Codes und Passwort-Links"],
@@ -1131,7 +1130,7 @@ async function loadSystem() {
     };
     const st = s.settings || {};
     const features = el("div", null, "check-list");
-    features.append(check("E-Mail-Versand", !!st.mail, st.mail ? "eingerichtet" : "nicht eingerichtet"), check("TURN-Server für Anrufe", !!st.turn, st.turn ? "eingerichtet" : "fehlt"), check("Web-Push", !!st.web_push, st.web_push ? "aktiv" : "aus"), check("Apple-Push (iOS)", !!st.apns, st.apns ? "eingerichtet" : "aus"), check("Discord-Hinweis bei Meldungen", !!st.report_webhook, st.report_webhook ? "eingerichtet" : "aus"));
+    features.append(check("E-Mail-Versand", !!st.mail, st.mail ? "eingerichtet" : "nicht eingerichtet"), check("TURN-Server für Anrufe", !!st.turn, st.turn ? "eingerichtet" : "fehlt"), check("Web-Push", !!st.web_push, st.web_push ? "aktiv" : "aus"), check("Discord-Hinweis bei Meldungen", !!st.report_webhook, st.report_webhook ? "eingerichtet" : "aus"));
     const security = el("div", null, "check-list");
     security.append(check("Admin-Freigabe über App-Rolle", !!st.admin_role, st.admin_role || "aus"), check("Objekt-ID-Liste", st.admin_oid_list > 0, st.admin_oid_list ? `${st.admin_oid_list} Konto/Konten` : "nicht genutzt"), check("IP-Freigabeliste", !!st.admin_ip_allowlist, st.admin_ip_allowlist ? "aktiv" : "aus"));
     const c = s.cleanup || {};

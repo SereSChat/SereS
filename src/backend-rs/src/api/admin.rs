@@ -2337,7 +2337,6 @@ async fn system_info(
         "settings": {
             "mail": set("SMTP_HOST") || std::env::var("MAIL_DEBUG").as_deref() == Ok("1"),
             "turn": set("TURN_URLS") && set("TURN_SECRET"),
-            "apns": set("APNS_KEY_P8") && set("APNS_KEY_ID"),
             "web_push": count(&state, "SELECT COUNT(*) FROM meta WHERE key='vapid_private'", &[]).await > 0,
             "report_webhook": set("REPORT_WEBHOOK_URL"),
             "admin_ip_allowlist": cfg.as_ref().map(|c| !c.allowed_ips.is_empty()).unwrap_or(false),
