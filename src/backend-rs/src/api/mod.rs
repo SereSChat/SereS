@@ -142,7 +142,7 @@ fn prepare_security_request(request: &mut Request<Body>) -> Result<bool, Respons
 
 fn apply_security_headers(response: &mut Response, is_api: bool, is_https: bool) {
     let headers = response.headers_mut();
-    headers.entry("Content-Security-Policy").or_insert(HeaderValue::from_static("default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data: https://tile.openstreetmap.org; media-src 'self' blob:; object-src 'self'; frame-src 'self'; connect-src 'self' https: wss: http://localhost:* http://127.0.0.1:* http://[::1]:*; base-uri 'none'; form-action 'self'; frame-ancestors 'self'"));
+    headers.entry("Content-Security-Policy").or_insert(HeaderValue::from_static("default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data: https://tile.openstreetmap.org; media-src 'self' blob:; object-src 'none'; frame-src 'self'; connect-src 'self' https: wss: http://localhost:* http://127.0.0.1:* http://[::1]:*; base-uri 'none'; form-action 'self'; frame-ancestors 'self'"));
     headers
         .entry("X-Content-Type-Options")
         .or_insert(HeaderValue::from_static("nosniff"));
