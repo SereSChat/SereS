@@ -7,6 +7,8 @@ users.db
 __pycache__/
 .env
 admin.env
+.env.before-restore-*
+admin.env.before-restore-*
 users.db-wal
 users.db-shm
 .pytest_cache/
