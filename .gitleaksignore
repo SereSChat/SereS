@@ -1,2 +1,6 @@
 # Test vector (made-up input) in a unit test of the password check value, not a secret.
 19db24f45171c9b74edb4f05a5de6d1669c44d8e:src/backend-rs/src/api/auth.rs:generic-api-key:1503
+
+# Synthetic sequential-byte test vector (base64url(0x40..0x5F)) in frontend security tests, not a secret.
+bb7ecfe6ac32870806a4145f011fd9219447f554:tests/frontend_security.test.cjs:generic-api-key:2218
+bb7ecfe6ac32870806a4145f011fd9219447f554:tests/frontend_security.test.cjs:generic-api-key:2537

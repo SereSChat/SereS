@@ -883,12 +883,13 @@ test("post-quantum: the ML-KEM seed travels in enc_private, password changes, co
   const fromCode = await C.unlockIdentity("u-alice", codes.stored[0].enc_private, codeKeys.wrapKey, ctx.pubEcdh, ctx.pubSign);
   assert.equal(C.kemPublic(fromCode).pub_kem, pub);
   const link = await C.newLinkKeyPair();
-  const sealed = await C.sealPrivateKeys(alice.bundle.enc_private, alice.wrapKey, link.pub, alice.identity);
-  const linked = await C.openSealedIdentity("u-alice", link.privateKey, sealed, ctx.pubEcdh, ctx.pubSign);
-  assert.equal(C.kemPublic(linked).pub_kem, pub);
-  const legacy = await C.sealPrivateKeys(alice.bundle.enc_private, alice.wrapKey, link.pub, alice.identity, true);
-  const linkedApp = await C.openSealedIdentity("u-alice", link.privateKey, legacy, ctx.pubEcdh, ctx.pubSign);
-  assert.equal(C.kemPublic(linkedApp), null, "format 1 for the apps carries no ML-KEM key");
+  const sealedV2 = await C.sealPrivateKeys(alice.bundle.enc_private, alice.wrapKey, link.pub, alice.identity);
+  const linkedV2 = await C.openSealedIdentity("u-alice", link.privateKey, sealedV2, ctx.pubEcdh, ctx.pubSign);
+  assert.equal(C.kemPublic(linkedV2).pub_kem, pub);
+  const binding = C.newLinkNonce();
+  const sealedV3 = await C.sealPrivateKeys(alice.bundle.enc_private, alice.wrapKey, link.pub, alice.identity, { binding });
+  const linkedV3 = await C.openSealedIdentity("u-alice", link.privateKey, sealedV3, ctx.pubEcdh, ctx.pubSign, { devicePub: link.pub, binding });
+  assert.equal(C.kemPublic(linkedV3).pub_kem, pub);
 
   // Keys stored without the seed (an older app changed the password): the
   // login reuses this browser's key for the published one, or makes a new one.
@@ -906,37 +907,155 @@ test("post-quantum: the ML-KEM seed travels in enc_private, password changes, co
   assert.equal(unchanged.encPrivate, undefined);
 });
 
-test("#65: sealPrivateKeys signs SeresSealedIdentity + binds userId/devicePub AAD, openSealedIdentity verifies", async () => {
+// Helper: derives the AES-GCM-256 link key used by SeresCrypto for low-level tamper/v1 tests.
+async function deriveRawLinkKey(devicePriv, epubB64) {
+  const subtle = webcrypto.subtle;
+  const epub = await subtle.importKey(
+    "spki",
+    Buffer.from(epubB64, "base64"),
+    { name: "ECDH", namedCurve: "P-256" },
+    false,
+    [],
+  );
+  const shared = await subtle.deriveBits({ name: "ECDH", public: epub }, devicePriv, 256);
+  const hkdf = await subtle.importKey("raw", shared, "HKDF", false, ["deriveKey"]);
+  return subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(0), info: new TextEncoder().encode("seres-link-v1") },
+    hkdf,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"],
+  );
+}
+
+// Helper: manually encrypts a crafted inner payload under a specific AAD for tamper/v1 tests.
+async function craftSealed(devicePubB64, aadStr, innerObj) {
+  const subtle = webcrypto.subtle;
+  const ephem = await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
+  const epub = Buffer.from(await subtle.exportKey("spki", ephem.publicKey)).toString("base64");
+  const key = await deriveRawLinkKey(ephem.privateKey, devicePubB64);
+  const iv = webcrypto.getRandomValues(new Uint8Array(12));
+  const ct = await subtle.encrypt(
+    { name: "AES-GCM", iv, additionalData: new TextEncoder().encode(aadStr) },
+    key,
+    new TextEncoder().encode(JSON.stringify(innerObj)),
+  );
+  return { epub, iv: Buffer.from(iv).toString("base64"), ct: Buffer.from(ct).toString("base64") };
+}
+
+test("#65: sealPrivateKeys enforces strict v2/v3, binds userId/devicePub/binding, and rejects v1 and tampering", async () => {
   const env = loadCryptoEnv();
   const SeresCrypto = env.window.SeresCrypto;
   const alice = await makeUserAccount(SeresCrypto, "u-alice", "strongpassword1");
   const bob = await makeUserAccount(SeresCrypto, "u-bob", "strongpassword2");
   const linkPair = await SeresCrypto.newLinkKeyPair();
   const otherPair = await SeresCrypto.newLinkKeyPair();
+  const binding = SeresCrypto.newLinkNonce();
+  const wrongBinding = SeresCrypto.newLinkNonce();
 
-  const sealed = await SeresCrypto.sealPrivateKeys(alice.bundle.enc_private, alice.wrapKey, linkPair.pub, alice.identity);
-  assert.deepEqual(Object.keys(sealed).sort(), ["ct", "epub", "iv"], "outer sealed object must match devices.rs {epub, iv, ct}");
+  // --- Strict v2 (no binding) ---
+  const sealedV2 = await SeresCrypto.sealPrivateKeys(alice.bundle.enc_private, alice.wrapKey, linkPair.pub, alice.identity);
+  assert.deepEqual(Object.keys(sealedV2).sort(), ["ct", "epub", "iv"], "outer sealed object must match devices.rs {epub, iv, ct}");
 
-  // Valid open
-  const opened = await SeresCrypto.openSealedIdentity("u-alice", linkPair.privateKey, sealed, alice.bundle.pub_ecdh, alice.bundle.pub_sign, linkPair.pub);
-  assert.equal(opened.userId, "u-alice");
-  assert.equal(opened.pubEcdh, alice.bundle.pub_ecdh);
+  const openedV2 = await SeresCrypto.openSealedIdentity("u-alice", linkPair.privateKey, sealedV2, alice.bundle.pub_ecdh, alice.bundle.pub_sign, linkPair.pub);
+  assert.equal(openedV2.userId, "u-alice");
+  assert.equal(openedV2.pubEcdh, alice.bundle.pub_ecdh);
 
-  // Wrong userId in AAD/signature fails
+  // v2 fails when binding is expected (no downgrade)
   await assert.rejects(() =>
-    SeresCrypto.openSealedIdentity("u-evil", linkPair.privateKey, sealed, alice.bundle.pub_ecdh, alice.bundle.pub_sign, linkPair.pub),
+    SeresCrypto.openSealedIdentity("u-alice", linkPair.privateKey, sealedV2, alice.bundle.pub_ecdh, alice.bundle.pub_sign, { devicePub: linkPair.pub, binding }),
   );
-  // Wrong devicePub / recipient key fails
+  // Wrong userId / devicePub / signer fail
   await assert.rejects(() =>
-    SeresCrypto.openSealedIdentity("u-alice", linkPair.privateKey, sealed, alice.bundle.pub_ecdh, alice.bundle.pub_sign, otherPair.pub),
+    SeresCrypto.openSealedIdentity("u-evil", linkPair.privateKey, sealedV2, alice.bundle.pub_ecdh, alice.bundle.pub_sign, linkPair.pub),
   );
-  // Unsigned or wrong-signer sealed payload fails
+  await assert.rejects(() =>
+    SeresCrypto.openSealedIdentity("u-alice", linkPair.privateKey, sealedV2, alice.bundle.pub_ecdh, alice.bundle.pub_sign, otherPair.pub),
+  );
   const sealedByBob = await SeresCrypto.sealPrivateKeys(alice.bundle.enc_private, alice.wrapKey, linkPair.pub, {
     ...alice.identity,
     signPriv: bob.identity.signPriv,
   });
   await assert.rejects(() =>
     SeresCrypto.openSealedIdentity("u-alice", linkPair.privateKey, sealedByBob, alice.bundle.pub_ecdh, alice.bundle.pub_sign, linkPair.pub),
+  );
+
+  // Tampered ciphertext byte fails
+  const ctBytes = Buffer.from(sealedV2.ct, "base64");
+  ctBytes[0] ^= 0xff;
+  await assert.rejects(() =>
+    SeresCrypto.openSealedIdentity("u-alice", linkPair.privateKey, { ...sealedV2, ct: ctBytes.toString("base64") }, alice.bundle.pub_ecdh, alice.bundle.pub_sign, linkPair.pub),
+  );
+
+  // Tampered inner ECDSA sig under valid AES-GCM AAD fails
+  const rawAlice = await SeresCrypto.decryptPrivateKeys(alice.bundle.enc_private, alice.wrapKey, {
+    userId: alice.userId,
+    pubEcdh: alice.bundle.pub_ecdh,
+    pubSign: alice.bundle.pub_sign,
+  });
+  const badSigInner = { v: 2, ecdh: Buffer.from(rawAlice.ecdh).toString("base64"), sign: Buffer.from(rawAlice.sign).toString("base64"), sig: Buffer.alloc(64, 1).toString("base64") };
+  const fakeEphem = await webcrypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
+  const fakeEpub = Buffer.from(await webcrypto.subtle.exportKey("spki", fakeEphem.publicKey)).toString("base64");
+  const fakeKey = await deriveRawLinkKey(fakeEphem.privateKey, linkPair.pub);
+  const fakeIv = webcrypto.getRandomValues(new Uint8Array(12));
+  const fakeCt = await webcrypto.subtle.encrypt(
+    { name: "AES-GCM", iv: fakeIv, additionalData: new TextEncoder().encode(["seres-link-v2", "u-alice", linkPair.pub, fakeEpub].join("|")) },
+    fakeKey,
+    new TextEncoder().encode(JSON.stringify(badSigInner)),
+  );
+  await assert.rejects(() =>
+    SeresCrypto.openSealedIdentity(
+      "u-alice",
+      linkPair.privateKey,
+      { epub: fakeEpub, iv: Buffer.from(fakeIv).toString("base64"), ct: Buffer.from(fakeCt).toString("base64") },
+      alice.bundle.pub_ecdh,
+      alice.bundle.pub_sign,
+      linkPair.pub,
+    ),
+  );
+
+  // --- Strict v3 (with binding) ---
+  await assert.rejects(() =>
+    SeresCrypto.sealPrivateKeys(alice.bundle.enc_private, alice.wrapKey, linkPair.pub, alice.identity, { binding: "not-valid" }),
+  );
+  const sealedV3 = await SeresCrypto.sealPrivateKeys(alice.bundle.enc_private, alice.wrapKey, linkPair.pub, alice.identity, { binding });
+  const openedV3 = await SeresCrypto.openSealedIdentity("u-alice", linkPair.privateKey, sealedV3, alice.bundle.pub_ecdh, alice.bundle.pub_sign, { devicePub: linkPair.pub, binding });
+  assert.equal(openedV3.userId, "u-alice");
+  // Omitted, swapped, malformed binding, wrong userId, wrong devicePub, wrong pubSign all fail
+  await assert.rejects(() =>
+    SeresCrypto.openSealedIdentity("u-alice", linkPair.privateKey, sealedV3, alice.bundle.pub_ecdh, alice.bundle.pub_sign, linkPair.pub),
+  );
+  await assert.rejects(() =>
+    SeresCrypto.openSealedIdentity("u-alice", linkPair.privateKey, sealedV3, alice.bundle.pub_ecdh, alice.bundle.pub_sign, { devicePub: linkPair.pub, binding: wrongBinding }),
+  );
+  await assert.rejects(() =>
+    SeresCrypto.openSealedIdentity("u-alice", linkPair.privateKey, sealedV3, alice.bundle.pub_ecdh, alice.bundle.pub_sign, { devicePub: linkPair.pub, binding: "bad" }),
+  );
+  await assert.rejects(() =>
+    SeresCrypto.openSealedIdentity("u-evil", linkPair.privateKey, sealedV3, alice.bundle.pub_ecdh, alice.bundle.pub_sign, { devicePub: linkPair.pub, binding }),
+  );
+  await assert.rejects(() =>
+    SeresCrypto.openSealedIdentity("u-alice", linkPair.privateKey, sealedV3, alice.bundle.pub_ecdh, alice.bundle.pub_sign, { devicePub: otherPair.pub, binding }),
+  );
+  await assert.rejects(() =>
+    SeresCrypto.openSealedIdentity("u-alice", linkPair.privateKey, sealedV3, alice.bundle.pub_ecdh, bob.bundle.pub_sign, { devicePub: linkPair.pub, binding }),
+  );
+  const v3CtBytes = Buffer.from(sealedV3.ct, "base64");
+  v3CtBytes[0] ^= 0xff;
+  await assert.rejects(() =>
+    SeresCrypto.openSealedIdentity("u-alice", linkPair.privateKey, { ...sealedV3, ct: v3CtBytes.toString("base64") }, alice.bundle.pub_ecdh, alice.bundle.pub_sign, { devicePub: linkPair.pub, binding }),
+  );
+
+  // --- Unsigned v1 ALWAYS rejected (both with and without binding) ---
+  const craftedV1 = await craftSealed(linkPair.pub, "seres-link-v1", {
+    ecdh: Buffer.from(rawAlice.ecdh).toString("base64"),
+    sign: Buffer.from(rawAlice.sign).toString("base64"),
+  });
+  await assert.rejects(() =>
+    SeresCrypto.openSealedIdentity("u-alice", linkPair.privateKey, craftedV1, alice.bundle.pub_ecdh, alice.bundle.pub_sign, linkPair.pub),
+  );
+  await assert.rejects(() =>
+    SeresCrypto.openSealedIdentity("u-alice", linkPair.privateKey, craftedV1, alice.bundle.pub_ecdh, alice.bundle.pub_sign, { devicePub: linkPair.pub, binding }),
   );
 });
 
@@ -949,24 +1068,27 @@ test("link trust store: sealed and signed for this link only, ignored when forge
   const otherPair = await SeresCrypto.newLinkKeyPair();
   const trust = { v: 1, pins: { "u-carol": "fp-new" }, pinHistory: { "u-carol": [{ fp: "fp-old", pub_ecdh: "a", pub_sign: "b", until: "2026-01-01T00:00:00Z" }] } };
 
-  const sealed = await SeresCrypto.sealPrivateKeys(alice.bundle.enc_private, alice.wrapKey, linkPair.pub, alice.identity, false, trust);
+  // v2 + trust store
+  const sealed = await SeresCrypto.sealPrivateKeys(alice.bundle.enc_private, alice.wrapKey, linkPair.pub, alice.identity, { trust });
   assert.deepEqual(Object.keys(sealed).sort(), ["ct", "epub", "iv", "trust"]);
-  // The keys themselves still open as before.
   const opened = await SeresCrypto.openSealedIdentity("u-alice", linkPair.privateKey, sealed, alice.bundle.pub_ecdh, alice.bundle.pub_sign, linkPair.pub);
   assert.equal(opened.userId, "u-alice");
   assert.deepEqual(JSON.parse(JSON.stringify(await SeresCrypto.openLinkTrust("u-alice", linkPair.privateKey, sealed, alice.bundle.pub_sign, linkPair.pub))), trust);
 
+  // v3 + trust store
+  const binding = SeresCrypto.newLinkNonce();
+  const sealedV3 = await SeresCrypto.sealPrivateKeys(alice.bundle.enc_private, alice.wrapKey, linkPair.pub, alice.identity, { binding, trust });
+  assert.deepEqual(Object.keys(sealedV3).sort(), ["ct", "epub", "iv", "trust"]);
+  const openedV3 = await SeresCrypto.openSealedIdentity("u-alice", linkPair.privateKey, sealedV3, alice.bundle.pub_ecdh, alice.bundle.pub_sign, { devicePub: linkPair.pub, binding });
+  assert.equal(openedV3.userId, "u-alice");
+  assert.deepEqual(JSON.parse(JSON.stringify(await SeresCrypto.openLinkTrust("u-alice", linkPair.privateKey, sealedV3, alice.bundle.pub_sign, linkPair.pub))), trust);
+
   // Other account, other device or a different signer: refused.
   assert.equal(await SeresCrypto.openLinkTrust("u-evil", linkPair.privateKey, sealed, alice.bundle.pub_sign, linkPair.pub), null);
   assert.equal(await SeresCrypto.openLinkTrust("u-alice", linkPair.privateKey, sealed, alice.bundle.pub_sign, otherPair.pub), null);
-  const forged = await SeresCrypto.sealPrivateKeys(alice.bundle.enc_private, alice.wrapKey, linkPair.pub, { ...alice.identity, signPriv: bob.identity.signPriv }, false, trust);
+  const forged = await SeresCrypto.sealPrivateKeys(alice.bundle.enc_private, alice.wrapKey, linkPair.pub, { ...alice.identity, signPriv: bob.identity.signPriv }, { trust });
   assert.equal(await SeresCrypto.openLinkTrust("u-alice", linkPair.privateKey, { ...sealed, trust: forged.trust }, alice.bundle.pub_sign, linkPair.pub), null);
   assert.equal(await SeresCrypto.openLinkTrust("u-alice", linkPair.privateKey, forged, alice.bundle.pub_sign, linkPair.pub), null);
-
-  // The app format carries no trust store.
-  const legacy = await SeresCrypto.sealPrivateKeys(alice.bundle.enc_private, alice.wrapKey, linkPair.pub, alice.identity, true, trust);
-  assert.deepEqual(Object.keys(legacy).sort(), ["ct", "epub", "iv"]);
-  assert.equal(await SeresCrypto.openLinkTrust("u-alice", linkPair.privateKey, legacy, alice.bundle.pub_sign, linkPair.pub), null);
 });
 
 test("#65: linkDevice aborts and calls /api/link/deny on #k= hash mismatch", async () => {
@@ -2040,15 +2162,224 @@ test("#73 index.js: unsigned silent flag can't hide real messages or turn reacti
   assert.match(textRow.textContent, /👍/, "the reaction is still counted on its target");
 });
 
-test("#65: twelve-digit link check code starts with the six-digit code the app shows", async () => {
+test("#65: removed vulnerable linkCheckCode APIs and strict helpers", () => {
   const env = loadCryptoEnv();
   const { SeresCrypto } = env.window;
-  for (const pub of ["pub-a", "pub-b", "BFxk0wZ3"]) {
-    const short = await SeresCrypto.linkCheckCode(pub);
-    const long = await SeresCrypto.linkCheckCodeLong(pub);
-    assert.match(long, /^\d{3} \d{3} \d{3} \d{3}$/);
-    assert.ok(long.startsWith(short + " "), `${long} should start with ${short}`);
+
+  assert.equal(SeresCrypto.linkCheckCode, undefined, "linkCheckCode must be removed");
+  assert.equal(SeresCrypto.linkCheckCodeLong, undefined, "linkCheckCodeLong must be removed");
+
+  // isValidLinkParam: exact 43-char unpadded base64url only
+  const valid = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+  assert.equal(SeresCrypto.isValidLinkParam(valid), true);
+  for (const bad of [
+    "",
+    valid.slice(0, 42),
+    valid + "A",
+    valid.slice(0, 42) + "=",
+    valid.slice(0, 42) + "+",
+    valid.slice(0, 42) + "/",
+    " " + valid.slice(1),
+    null,
+    undefined,
+    12345,
+    {},
+  ]) {
+    assert.equal(SeresCrypto.isValidLinkParam(bad), false, `expected invalid for ${String(bad)}`);
   }
+
+  // ctEqual: constant-time string equality
+  assert.equal(SeresCrypto.ctEqual(valid, valid), true);
+  assert.equal(SeresCrypto.ctEqual(valid, valid.slice(0, 42) + "9"), false);
+  assert.equal(SeresCrypto.ctEqual(valid, valid.slice(0, 42)), false);
+  assert.equal(SeresCrypto.ctEqual(valid, valid + "A"), false);
+  assert.equal(SeresCrypto.ctEqual(null, null), false);
+
+  // newLinkNonce: unique valid 43-char b64url values
+  const n1 = SeresCrypto.newLinkNonce();
+  const n2 = SeresCrypto.newLinkNonce();
+  assert.equal(SeresCrypto.isValidLinkParam(n1), true);
+  assert.equal(SeresCrypto.isValidLinkParam(n2), true);
+  assert.notEqual(n1, n2);
+});
+
+test("#65: cross-platform deterministic vectors match web-crypto.json", async () => {
+  const fixturePath = path.resolve(__dirname, "..", "desktop", "native", "tests", "fixtures", "web-crypto.json");
+  const fixture = JSON.parse(fs.readFileSync(fixturePath, "utf8"));
+  const env = loadCryptoEnv();
+  const { SeresCrypto } = env.window;
+
+  const vec = fixture.link;
+
+  assert.equal(await SeresCrypto.linkPubHash(vec.device_pub), vec.pub_hash);
+  assert.equal(await SeresCrypto.linkSasCommit(vec.device_pub, vec.device_nonce), vec.sas_commit);
+  assert.equal(
+    await SeresCrypto.linkSasCode(vec.device_pub, vec.device_nonce, fixture.accounts.alice.pub_sign, vec.main_nonce),
+    vec.sas_code,
+  );
+  assert.equal(
+    await SeresCrypto.linkSasBinding(fixture.accounts.alice.pub_sign, vec.main_nonce, vec.device_nonce),
+    vec.sas_binding,
+  );
+  assert.equal(await SeresCrypto.linkOfferClaimMac(vec.offer_key, vec.offer_token, vec.device_pub), vec.offer_claim_mac);
+  assert.equal(await SeresCrypto.linkOfferBinding(vec.offer_key, vec.offer_token, vec.device_pub), vec.offer_binding);
+
+  const devicePriv = await webcrypto.subtle.importKey(
+    "pkcs8",
+    Buffer.from(fixture.link.device_pkcs8, "base64"),
+    { name: "ECDH", namedCurve: "P-256" },
+    false,
+    ["deriveBits"],
+  );
+  const alice = fixture.accounts.alice;
+
+  // sealed_v3 opens ONLY with exact matching sas_binding
+  const openedV3 = await SeresCrypto.openSealedIdentity(
+    alice.id,
+    devicePriv,
+    vec.sealed_v3,
+    alice.pub_ecdh,
+    alice.pub_sign,
+    { devicePub: vec.device_pub, binding: vec.sas_binding },
+  );
+  assert.equal(openedV3.userId, alice.id);
+  assert.equal(openedV3.pubEcdh, alice.pub_ecdh);
+  await assert.rejects(() =>
+    SeresCrypto.openSealedIdentity(alice.id, devicePriv, vec.sealed_v3, alice.pub_ecdh, alice.pub_sign, { devicePub: vec.device_pub }),
+  );
+  await assert.rejects(() =>
+    SeresCrypto.openSealedIdentity(alice.id, devicePriv, vec.sealed_v3, alice.pub_ecdh, alice.pub_sign, { devicePub: vec.device_pub, binding: vec.offer_binding }),
+  );
+  await assert.rejects(() =>
+    SeresCrypto.openSealedIdentity(alice.id, devicePriv, vec.sealed_v3, alice.pub_ecdh, alice.pub_sign, { devicePub: vec.device_pub, binding: "malformed" }),
+  );
+
+  // sealed_v2 opens ONLY without binding
+  const openedV2 = await SeresCrypto.openSealedIdentity(
+    alice.id,
+    devicePriv,
+    fixture.link.sealed_v2,
+    alice.pub_ecdh,
+    alice.pub_sign,
+    { devicePub: vec.device_pub },
+  );
+  assert.equal(openedV2.userId, alice.id);
+  await assert.rejects(() =>
+    SeresCrypto.openSealedIdentity(alice.id, devicePriv, fixture.link.sealed_v2, alice.pub_ecdh, alice.pub_sign, { devicePub: vec.device_pub, binding: vec.sas_binding }),
+  );
+
+  // Unsigned v1 (fixture.link.sealed) is ALWAYS rejected
+  await assert.rejects(() =>
+    SeresCrypto.openSealedIdentity(alice.id, devicePriv, fixture.link.sealed, alice.pub_ecdh, alice.pub_sign, { devicePub: vec.device_pub }),
+  );
+  await assert.rejects(() =>
+    SeresCrypto.openSealedIdentity(alice.id, devicePriv, fixture.link.sealed, alice.pub_ecdh, alice.pub_sign, { devicePub: vec.device_pub, binding: vec.sas_binding }),
+  );
+});
+
+test("#65: linkSasCode is 12 digits, sensitive to every input, and rejects commitment tampering", async () => {
+  const env = loadCryptoEnv();
+  const { SeresCrypto } = env.window;
+  const flipLast = (s) => s.slice(0, -1) + (s.endsWith("A") ? "B" : "A");
+
+  const dPub = "device-pub-key-b64";
+  const dNonce = SeresCrypto.newLinkNonce();
+  const mPub = "main-pub-key-b64";
+  const mNonce = SeresCrypto.newLinkNonce();
+
+  const base = await SeresCrypto.linkSasCode(dPub, dNonce, mPub, mNonce);
+  assert.match(base, /^\d{3} \d{3} \d{3} \d{3}$/);
+  assert.notEqual(await SeresCrypto.linkSasCode(flipLast(dPub), dNonce, mPub, mNonce), base);
+  assert.notEqual(await SeresCrypto.linkSasCode(dPub, flipLast(dNonce), mPub, mNonce), base);
+  assert.notEqual(await SeresCrypto.linkSasCode(dPub, dNonce, flipLast(mPub), mNonce), base);
+  assert.notEqual(await SeresCrypto.linkSasCode(dPub, dNonce, mPub, flipLast(mNonce)), base);
+
+  const commit = await SeresCrypto.linkSasCommit(dPub, dNonce);
+  assert.notEqual(await SeresCrypto.linkSasCommit("attacker-pub-key-b64", dNonce), commit);
+  assert.notEqual(await SeresCrypto.linkSasCommit("attacker-pub-key-b64", SeresCrypto.newLinkNonce()), commit);
+  assert.notEqual(await SeresCrypto.linkSasCommit(dPub, flipLast(dNonce)), commit);
+
+  // Offer MAC helpers reject malformed offer keys
+  await assert.rejects(() => SeresCrypto.linkOfferClaimMac("short", "tok", dPub));
+  await assert.rejects(() => SeresCrypto.linkOfferBinding("short", "tok", dPub));
+});
+
+test("#65: ML-KEM seed in v2 and v3 sealed identity rejects tampered kem_sig and wrong binding", async () => {
+  const env = createDomEnv();
+  env.loadScripts(["pqc.js", "crypto.js"]);
+  const C = env.window.SeresCrypto;
+  const alice = await makeUserAccount(C, "u-alice", "strongpassword1");
+  const bob = await makeUserAccount(C, "u-bob", "strongpassword2");
+  const pub = C.kemPublic(alice.identity).pub_kem;
+  const link = await C.newLinkKeyPair();
+  const binding = C.newLinkNonce();
+  const otherBinding = C.newLinkNonce();
+
+  // v3 round-trip preserves ML-KEM seed, wrong binding rejects
+  const sealedV3 = await C.sealPrivateKeys(alice.bundle.enc_private, alice.wrapKey, link.pub, alice.identity, { binding });
+  const openedV3 = await C.openSealedIdentity("u-alice", link.privateKey, sealedV3, alice.bundle.pub_ecdh, alice.bundle.pub_sign, { devicePub: link.pub, binding });
+  assert.equal(C.kemPublic(openedV3).pub_kem, pub);
+  await assert.rejects(() =>
+    C.openSealedIdentity("u-alice", link.privateKey, sealedV3, alice.bundle.pub_ecdh, alice.bundle.pub_sign, { devicePub: link.pub, binding: otherBinding }),
+  );
+
+  // Tampered kem_sig (valid outer sig by alice, invalid kem_sig signed by bob) drops ML-KEM cleanly
+  const raw = await C.decryptPrivateKeys(alice.bundle.enc_private, alice.wrapKey, {
+    userId: alice.userId,
+    pubEcdh: alice.bundle.pub_ecdh,
+    pubSign: alice.bundle.pub_sign,
+  });
+  const ecdhB64 = Buffer.from(raw.ecdh).toString("base64");
+  const signB64 = Buffer.from(raw.sign).toString("base64");
+  const kemB64 = Buffer.from(raw.kem).toString("base64");
+  const ephem = await webcrypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
+  const epub = Buffer.from(await webcrypto.subtle.exportKey("spki", ephem.publicKey)).toString("base64");
+  const enc = new TextEncoder();
+  const sig = await webcrypto.subtle.sign(
+    { name: "ECDSA", hash: "SHA-256" },
+    alice.identity.signPriv,
+    enc.encode(["seres-link-seal-v3", "u-alice", link.pub, epub, binding, ecdhB64, signB64].join("\n")),
+  );
+  const badKemSig = await webcrypto.subtle.sign(
+    { name: "ECDSA", hash: "SHA-256" },
+    bob.identity.signPriv,
+    enc.encode(["seres-link-kem-v2", "u-alice", link.pub, epub, binding, kemB64].join("\n")),
+  );
+  const key = await deriveRawLinkKey(ephem.privateKey, link.pub);
+  const iv = webcrypto.getRandomValues(new Uint8Array(12));
+  const ct = await webcrypto.subtle.encrypt(
+    { name: "AES-GCM", iv, additionalData: enc.encode(["seres-link-v3", "u-alice", link.pub, epub, binding].join("|")) },
+    key,
+    enc.encode(JSON.stringify({ v: 3, ecdh: ecdhB64, sign: signB64, sig: Buffer.from(sig).toString("base64"), kem: kemB64, kem_sig: Buffer.from(badKemSig).toString("base64") })),
+  );
+  const openedBadKem = await C.openSealedIdentity(
+    "u-alice",
+    link.privateKey,
+    { epub, iv: Buffer.from(iv).toString("base64"), ct: Buffer.from(ct).toString("base64") },
+    alice.bundle.pub_ecdh,
+    alice.bundle.pub_sign,
+    { devicePub: link.pub, binding },
+  );
+  assert.equal(C.kemPublic(openedBadKem), null, "tampered kem_sig must be rejected and not load ML-KEM");
+});
+
+test("#65: protocol source-level security invariants in login.js and index.js", () => {
+  const loginJs = fs.readFileSync(path.join(PUBLIC_DIR, "login.js"), "utf8");
+  const indexJs = fs.readFileSync(path.join(PUBLIC_DIR, "index.js"), "utf8");
+
+  // login.js: commit-then-reveal SAS, strict param validation, main_pub verification
+  assert.match(loginJs, /sas_commit/, "login.js must send sas_commit");
+  assert.match(loginJs, /\/api\/link\/reveal/, "login.js must call /api/link/reveal");
+  assert.match(loginJs, /isValidLinkParam/, "login.js must validate link params with isValidLinkParam");
+  assert.match(loginJs, /ctEqual[\s\S]{0,120}pub_sign|pub_sign[\s\S]{0,120}ctEqual/, "login.js must constant-time verify pub_sign against mainPub");
+
+  // index.js: strict token #k= check, challenge polling, reverse QR &k= + claim_mac, no legacy v1 flag
+  assert.match(indexJs, /isValidLinkParam/, "index.js must validate #k= with isValidLinkParam");
+  assert.match(indexJs, /\/api\/link\/challenge/, "index.js must call /api/link/challenge");
+  assert.match(indexJs, /\/api\/link\/challenge\/status/, "index.js must poll /api/link/challenge/status");
+  assert.match(indexJs, /&k=/, "index.js must embed &k= in reverse QR offer");
+  assert.match(indexJs, /claim_mac/, "index.js must verify claim_mac on reverse QR offer");
+  assert.doesNotMatch(indexJs, /sealPrivateKeys\([^;]*\blegacy\b/, "index.js must never pass a legacy flag to sealPrivateKeys");
 });
 
 test("delete account: needs the exact username, sends the password hash, then clears the browser", async () => {
@@ -2147,7 +2478,11 @@ test("link offer: the main device shows the offer in the #fragment, once, and ca
   for (let i = 0; i < 50 && modal.classList.contains("modal-hidden"); i++) await new Promise((r) => setTimeout(r, 10));
   assert.equal(calls.filter((c) => c.url === "/api/link/offer").length, 1, "one offer per open dialog");
   assert.equal(modal.classList.contains("modal-hidden"), false, "the QR code is shown");
-  assert.equal(qrPayload, "https://seres.example/login.html#offer=offer-token", `offer belongs in the fragment, got ${qrPayload}`);
+  assert.match(
+    qrPayload,
+    /^https:\/\/seres\.example\/login\.html#offer=offer-token&k=[A-Za-z0-9_-]{43}$/,
+    `offer and secret key belong in the fragment, got ${qrPayload}`,
+  );
 
   // A click beside the box (the modal is data-locked) cancels the offer.
   modal.click();
@@ -2181,8 +2516,15 @@ function offerLoginEnv(url, calls) {
   return env;
 }
 
-test("link offer: the phone claims an offer from #offer= (and older ?offer=) and drops it from the address", async () => {
-  for (const url of ["https://seres.example/login.html#offer=tok%2Fa", "https://seres.example/login.html?offer=tok%2Fa"]) {
+const TEST_OFFER_KEY = JSON.parse(
+  fs.readFileSync(path.resolve(__dirname, "..", "desktop", "native", "tests", "fixtures", "web-crypto.json"), "utf8"),
+).link.offer_key;
+
+test("link offer: the phone claims an offer from #offer=&k= (and older ?offer=&k=) and drops it from the address", async () => {
+  for (const url of [
+    `https://seres.example/login.html#offer=tok%2Fa&k=${TEST_OFFER_KEY}`,
+    `https://seres.example/login.html?offer=tok%2Fa&k=${TEST_OFFER_KEY}`,
+  ]) {
     const calls = [];
     const env = offerLoginEnv(url, calls);
     await env.fireDomContentLoaded();
@@ -2190,17 +2532,29 @@ test("link offer: the phone claims an offer from #offer= (and older ?offer=) and
     const claim = calls.find((c) => c.url === "/api/link/claim");
     assert.ok(claim, `claimed from ${url}`);
     assert.equal(claim.body.offer, "tok/a");
+    assert.match(claim.body.sas_commit, /^[A-Za-z0-9_-]{43}$/, "claim must send sas_commit");
+    assert.match(claim.body.claim_mac, /^[A-Za-z0-9_-]{43}$/, "claim must send claim_mac");
     assert.equal(env.window.location.href, "https://seres.example/login.html", "offer removed from the address");
     for (let i = 0; i < 50 && !calls.some((c) => c.url === "/api/link/status"); i++) await new Promise((r) => setTimeout(r, 50));
     const status = calls.find((c) => c.url === "/api/link/status");
     assert.equal(status && status.body.token, "fresh-token", "waits with the fresh token, not the offer");
   }
+
+  // An offer missing &k= must be refused without calling /api/link/claim.
+  const callsNoKey = [];
+  const envNoKey = offerLoginEnv("https://seres.example/login.html#offer=tok%2Fa", callsNoKey);
+  await envNoKey.fireDomContentLoaded();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(callsNoKey.filter((c) => c.url === "/api/link/claim").length, 0, "offer without k= must not be claimed");
 });
 
 test("link offer: a scanned QR code of another server is refused", async () => {
   const calls = [];
   const env = offerLoginEnv("https://seres.example/login.html", calls);
-  const scans = ["https://evil.example/login.html#offer=x", "https://seres.example/login.html#offer=mine"];
+  const scans = [
+    `https://evil.example/login.html#offer=x&k=${TEST_OFFER_KEY}`,
+    `https://seres.example/login.html#offer=mine&k=${TEST_OFFER_KEY}`,
+  ];
   env.window.SeresQRScan = { available: () => true, scan: async () => scans.shift() };
   await env.fireDomContentLoaded();
   env.getById("offer-scan-link").click();
@@ -2211,3 +2565,147 @@ test("link offer: a scanned QR code of another server is refused", async () => {
   for (let i = 0; i < 50 && !calls.some((c) => c.url === "/api/link/claim"); i++) await new Promise((r) => setTimeout(r, 10));
   assert.equal(calls.find((c) => c.url === "/api/link/claim").body.offer, "mine");
 });
+
+test("#65: login.js latches first SAS challenge before /api/link/reveal, rejects mutated challenge, and recovers on revealed", async () => {
+  const mainPub1 = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEWFGjZ/PLQe08SCkBfIisgW/2c3Gj97mMYsvotMXbhwkB2OBnhXkcToH8khlHfNnbpasvEdGVKWjC8CBE5iWmgw==";
+  const mainPub2 = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAESJfx+eabSxAkH1B3tm4K8EOBz9P5LBNo+m9XDjrb6A8g9ZYMFpHlzEqraX3PxltZAIbQuhNRfeOy+5f1Gw7Fag==";
+  const nonce1 = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8";
+  const nonce2 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+
+  async function runScenario(statusReplies) {
+    const calls = [];
+    let statusIdx = 0;
+    let capturedDevicePub = null;
+    let capturedDeviceNonce = null;
+    const env = createDomEnv({
+      url: "https://seres.example/login.html",
+      fetch: async (u, opts) => {
+        const body = opts && opts.body ? JSON.parse(opts.body) : null;
+        calls.push({ url: u, body });
+        if (u === "/api/link/start") {
+          capturedDevicePub = body.pub;
+          return { ok: true, status: 200, json: async () => ({ success: true, token: "tok-1", code: "ABCD1234", expires_in: 600 }) };
+        }
+        if (u === "/api/link/status") {
+          const reply = statusReplies[Math.min(statusIdx++, statusReplies.length - 1)];
+          return { ok: true, status: 200, json: async () => reply };
+        }
+        if (u === "/api/link/reveal") {
+          capturedDeviceNonce = body.nonce;
+          return { ok: false, status: 500, json: async () => ({ success: false, message: "server error" }) };
+        }
+        return { ok: false, status: 404, json: async () => ({}) };
+      },
+    });
+    env.window.setTimeout = (fn, ms, ...args) => {
+      const id = setTimeout(fn, Math.min(ms || 0, 5), ...args);
+      id.unref?.();
+      return id;
+    };
+    env.loadScripts(["language/en.js", "i18n.js", "qr.js", "devices.js", "crypto.js", "codes.js", "passkeys.js", "login.js"]);
+    await env.fireDomContentLoaded();
+    env.getById("link-device-link").click();
+    for (let i = 0; i < 80 && !env.getById("link-warning").textContent; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    return { env, calls, capturedDevicePub, capturedDeviceNonce };
+  }
+
+  // (a) Malicious server fails /api/link/reveal (500) then sends a second mutated main_nonce.
+  const resMutNonce = await runScenario([
+    { state: "challenged", main_nonce: nonce1, main_pub: mainPub1 },
+    { state: "challenged", main_nonce: nonce2, main_pub: mainPub1 },
+  ]);
+  assert.equal(resMutNonce.calls.filter((c) => c.url === "/api/link/reveal").length, 1, "must not retry reveal on mutated main_nonce");
+  assert.equal(
+    resMutNonce.env.getById("link-warning").textContent,
+    resMutNonce.env.window.SeresI18n.t("link.tampered"),
+    "mutated second main_nonce must abort with link.tampered",
+  );
+
+  // (b) Malicious server fails /api/link/reveal (500) then mutates main_pub.
+  const resMutPub = await runScenario([
+    { state: "challenged", main_nonce: nonce1, main_pub: mainPub1 },
+    { state: "challenged", main_nonce: nonce1, main_pub: mainPub2 },
+  ]);
+  assert.equal(resMutPub.calls.filter((c) => c.url === "/api/link/reveal").length, 1, "must not retry reveal on mutated main_pub");
+  assert.equal(
+    resMutPub.env.getById("link-warning").textContent,
+    resMutPub.env.window.SeresI18n.t("link.tampered"),
+    "mutated second main_pub must abort with link.tampered",
+  );
+
+  // (c) Honest network drops HTTP 200 on /api/link/reveal, next poll returns state='revealed'.
+  const resRecover = await runScenario([
+    { state: "challenged", main_nonce: nonce1, main_pub: mainPub1 },
+    { state: "revealed" },
+    { state: "denied" },
+  ]);
+  const expectedSas = await resRecover.env.window.SeresCrypto.linkSasCode(
+    resRecover.capturedDevicePub,
+    resRecover.capturedDeviceNonce,
+    mainPub1,
+    nonce1,
+  );
+  assert.equal(resRecover.env.getById("link-check").textContent, expectedSas, "must display latched SAS code when revealed state arrives after dropped 200");
+
+  // (d) Empty #offer=...&k= must NOT fall back to ?k=<valid>.
+  const callsEmptyFragK = [];
+  const envEmptyFragK = offerLoginEnv(`https://seres.example/login.html?k=${TEST_OFFER_KEY}#offer=tok%2Fa&k=`, callsEmptyFragK);
+  await envEmptyFragK.fireDomContentLoaded();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(callsEmptyFragK.filter((c) => c.url === "/api/link/claim").length, 0, "empty #k= must not fall back to ?k=");
+  assert.equal(envEmptyFragK.getById("warning").textContent, envEmptyFragK.window.SeresI18n.t("link.missingKey"));
+});
+
+test("#65: showLinkOffer() strictly requires claim_mac and auto-denies missing claim_mac without calling /api/link/challenge", async () => {
+  const validSasCommit = "mdyw6bYQYA3UUiMdQ_yNJ9x_GuznAgKrCCX4uBjvdcw";
+
+  for (const scenario of [
+    { id: "req-stripped", sas_commit: validSasCommit, expectedKey: "link.tampered" },
+    { id: "req-legacy", sas_commit: null, expectedKey: "link.unsupportedLegacy" },
+  ]) {
+    const calls = [];
+    const env = await offerIndexEnv(calls);
+    const origFetch = env.window.fetch;
+    env.window.fetch = async (url, opts) => {
+      if (url === "/api/link/offer/status") {
+        calls.push({ url, body: opts && opts.body ? JSON.parse(opts.body) : null });
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            success: true,
+            state: "scanned",
+            id: scenario.id,
+            pub: "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEWFGjZ/PLQe08SCkBfIisgW/2c3Gj97mMYsvotMXbhwkB2OBnhXkcToH8khlHfNnbpasvEdGVKWjC8CBE5iWmgw==",
+            user_agent: "Mozilla/5.0",
+            sas_commit: scenario.sas_commit,
+            claim_mac: null,
+          }),
+        };
+      }
+      return origFetch(url, opts);
+    };
+    env.window.setTimeout = (fn, ms, ...args) => {
+      const id = setTimeout(fn, Math.min(ms || 0, 5), ...args);
+      id.unref?.();
+      return id;
+    };
+    await env.fireDomContentLoaded();
+    for (let i = 0; i < 80 && !calls.some((c) => c.url === "/api/devices"); i++) await new Promise((r) => setTimeout(r, 10));
+    env.getById("link-offer-btn").click();
+    for (let i = 0; i < 80 && !calls.some((c) => c.url === "/api/link/deny"); i++) await new Promise((r) => setTimeout(r, 10));
+
+    const denies = calls.filter((c) => c.url === "/api/link/deny");
+    assert.deepEqual(denies.map((c) => c.body), [{ id: scenario.id }], `missing claim_mac (${scenario.id}) must auto-deny`);
+    assert.equal(calls.filter((c) => c.url === "/api/link/challenge").length, 0, "showLinkOffer must never downgrade to /api/link/challenge");
+    const toast = env.getById("toast-stack").querySelector(".app-toast-message");
+    assert.equal(
+      toast && toast.textContent,
+      env.window.SeresI18n.t(scenario.expectedKey),
+      `expected ${scenario.expectedKey} toast for ${scenario.id}`,
+    );
+  }
+});
+

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use seres_native::{
     api::Api,
-    client::{ApprovalState, Client, LinkState, LoginStep, ShownKind},
+    client::{ApprovalState, Client, LinkState, LinkVerification, LoginStep, ShownKind},
     models::Content,
     storage::Storage,
 };
@@ -150,18 +150,42 @@ fn two_accounts_devices_and_linking() {
         ["Hallo von Windows ✓ 😀", "Antwort"]
     );
 
-    // Third device linked by its code (keys sealed by this app as main device).
+    // Third device linked by its manual code (Commit-then-Reveal SAS, sealed v3).
     let (mut phone, _phone_dir) = new_client(&server);
-    let link = phone.link_start().unwrap();
-    let request = alice.find_link(&link.code).unwrap();
+    let mut link = phone.link_start().unwrap();
+    assert!(
+        link.check.is_none(),
+        "no precomputable check code before challenge"
+    );
+    let mut request = alice.find_link(&link.code).unwrap();
+    assert!(
+        matches!(request.verification, LinkVerification::SasPending { .. }),
+        "manual code starts in SasPending"
+    );
+    assert!(
+        alice.approve_link(&request).is_err(),
+        "cannot approve before SAS reveal"
+    );
+    let phone_sas = match phone.link_status(&mut link).unwrap() {
+        LinkState::Challenged(code) => code,
+        _ => panic!("expected Challenged state after alice sent challenge"),
+    };
+    assert!(
+        alice.poll_link_challenge(&mut request).unwrap(),
+        "challenge should be revealed after phone called link_status"
+    );
+    let alice_sas = match &request.verification {
+        LinkVerification::SasReady { check, .. } => check.clone(),
+        other => panic!("expected SasReady, got {other:?}"),
+    };
     assert_eq!(
-        request.check, link.check,
-        "both devices show the same check code"
+        alice_sas, phone_sas,
+        "both devices compute the same 12-digit Joint SAS"
     );
     alice.approve_link(&request).unwrap();
     let started = Instant::now();
     loop {
-        match phone.link_status(&link).unwrap() {
+        match phone.link_status(&mut link).unwrap() {
             LinkState::Done => break,
             LinkState::Waiting if started.elapsed() < Duration::from_secs(10) => {
                 std::thread::sleep(Duration::from_millis(300))
@@ -171,6 +195,40 @@ fn two_accounts_devices_and_linking() {
     }
     assert_eq!(phone.me().unwrap().username, alice_name);
     assert_eq!(text_of(&mut phone, &chat)[1], "Antwort");
+
+    // Fourth device linked via Forward URL #k= (sealed v2).
+    let (mut tablet, _tablet_dir) = new_client(&server);
+    let qr_link = tablet.link_start().unwrap();
+    let url_without_k = qr_link.url.split('#').next().unwrap().to_string();
+    assert!(
+        alice.find_link(&url_without_k).is_err(),
+        "token link missing #k= must be rejected"
+    );
+    let tampered_k = seres_native::crypto::new_link_nonce();
+    let url_tampered_k = format!("{url_without_k}#k={tampered_k}");
+    assert!(
+        alice.find_link(&url_tampered_k).is_err(),
+        "token link with tampered #k= must be rejected and denied"
+    );
+    let mut qr_link = tablet.link_start().unwrap();
+    let qr_request = alice.find_link(&qr_link.url).unwrap();
+    assert!(matches!(
+        qr_request.verification,
+        LinkVerification::QrVerified
+    ));
+    alice.approve_link(&qr_request).unwrap();
+    let started = Instant::now();
+    loop {
+        match tablet.link_status(&mut qr_link).unwrap() {
+            LinkState::Done => break,
+            LinkState::Waiting if started.elapsed() < Duration::from_secs(10) => {
+                std::thread::sleep(Duration::from_millis(300))
+            }
+            _ => panic!("QR linking failed"),
+        }
+    }
+    assert_eq!(tablet.me().unwrap().username, alice_name);
+    assert_eq!(text_of(&mut tablet, &chat)[1], "Antwort");
 
     // Restart: the stored session opens again without a password.
     let mut restarted = Client::new(
