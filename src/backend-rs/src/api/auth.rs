@@ -1069,8 +1069,8 @@ pub(crate) async fn login_response(
 }
 
 /// Starts a session for `user_id`; `extra` fields are merged into the reply.
-/// While the account has a main device, the new device waits until the main
-/// device allows it (see devices.rs).
+/// While any device is logged in, the new one waits until the main device
+/// allows it (see devices.rs).
 async fn session_response(
     state: &AppState,
     user_id: &str,
@@ -1115,7 +1115,10 @@ pub(crate) async fn create_session(
     let main = if trusted {
         None
     } else {
-        super::devices::main_session(&state.db, user_id).await
+        match super::devices::main_for_new_login(&state.db, user_id).await {
+            Ok(main) => main,
+            Err(_) => return error("Database unavailable", StatusCode::INTERNAL_SERVER_ERROR),
+        }
     };
     let approved = main.is_none();
     let expires = if approved {
@@ -2008,6 +2011,55 @@ mod tests {
                     && v.contains("Max-Age="))
         );
 
+        state.db.close().await;
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn login_waits_when_the_main_device_is_gone_but_others_are_logged_in() {
+        let (state, path) = test_state().await;
+        let user_id = Uuid::new_v4().to_string();
+        crate::database::query("INSERT INTO users(id,email,username,passwd,auth_version,created_at) VALUES(?,?,?,?,1,?)")
+            .bind(&user_id).bind("gone@example.test").bind("maingone").bind("hash").bind(now_iso())
+            .execute(&state.db).await.unwrap();
+        for (session, seen) in [("older", iso_after(-7200)), ("newer", iso_after(-60))] {
+            crate::database::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,last_seen,approved) VALUES(?,?,?,?,?,1)")
+                .bind(session).bind(&user_id).bind(iso_after(86400)).bind(iso_after(-9000)).bind(seen)
+                .execute(&state.db).await.unwrap();
+        }
+
+        let resp = create_session(&state, &user_id, &HeaderMap::new(), json!({}), false).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["approval_required"], true);
+        assert!(body.get("user").is_none() && body.get("enc_private").is_none());
+        // The device used last allows it now.
+        assert_eq!(
+            super::super::devices::main_session(&state.db, &user_id)
+                .await
+                .as_deref(),
+            Some("newer")
+        );
+
+        // Nobody logged in any more: the login starts at once and becomes main.
+        crate::database::query("DELETE FROM user_sessions WHERE user_id=?")
+            .bind(&user_id)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        let resp = create_session(&state, &user_id, &HeaderMap::new(), json!({}), false).await;
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(body.get("approval_required").is_none());
+        assert!(
+            super::super::devices::main_session(&state.db, &user_id)
+                .await
+                .is_some()
+        );
         state.db.close().await;
         let _ = std::fs::remove_file(path);
     }

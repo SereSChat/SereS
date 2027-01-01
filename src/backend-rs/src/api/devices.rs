@@ -102,6 +102,47 @@ pub(crate) async fn adopt_main_if_alone(pool: &SqlitePool, user_id: &str) {
     }
 }
 
+/// The device that must allow a new login; `None` only when nobody is logged in.
+/// If the account lost its main device while others stayed logged in, the one
+/// used last takes over: otherwise the password alone would let anyone in, and
+/// the new device could even make itself the main device. Errors are passed on,
+/// so a login never skips the approval because the database didn't answer.
+pub(crate) async fn main_for_new_login(
+    pool: &SqlitePool,
+    user_id: &str,
+) -> Result<Option<String>, crate::database::Error> {
+    let now = now_iso();
+    let mut tx = pool.begin_write().await?;
+    let main = crate::database::query_scalar::<String>(
+        "SELECT u.main_session FROM users u JOIN user_sessions s ON s.token_hash=u.main_session
+         WHERE u.id=? AND s.expires_at>? AND s.approved=1",
+    )
+    .bind(user_id)
+    .bind(&now)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if main.is_some() {
+        return Ok(main);
+    }
+    let latest = crate::database::query_scalar::<String>(
+        "SELECT token_hash FROM user_sessions WHERE user_id=? AND expires_at>? AND approved=1
+         ORDER BY COALESCE(last_seen,created_at) DESC LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(&now)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(latest) = &latest {
+        crate::database::query("UPDATE users SET main_session=? WHERE id=?")
+            .bind(latest)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+    }
+    Ok(latest)
+}
+
 async fn forget_old_requests(pool: &SqlitePool) {
     let _ = crate::database::query("DELETE FROM user_sessions WHERE approved=0 AND created_at<?")
         .bind(iso_ago(PENDING_SECONDS))
