@@ -8482,6 +8482,8 @@ var init_event = __esm({
       EventType2["GroupCallMemberPrefix"] = "org.matrix.msc3401.call.member";
       EventType2["RTCSlot"] = "org.matrix.msc4143.rtc.slot";
       EventType2["RTCMembership"] = "org.matrix.msc4143.rtc.member";
+      EventType2["RTCMembershipStable"] = "m.rtc.member";
+      EventType2["RTCEncryptionKey"] = "m.rtc.encryption_key";
       EventType2["CallNotify"] = "org.matrix.msc4075.call.notify";
       EventType2["RTCNotification"] = "org.matrix.msc4075.rtc.notification";
       EventType2["RTCDecline"] = "org.matrix.msc4310.rtc.decline";
@@ -12467,6 +12469,7 @@ var init_event_timeline_set = __esm({
         _defineProperty(this, "relations", void 0);
         _defineProperty(this, "timelineSupport", void 0);
         _defineProperty(this, "displayPendingEvents", void 0);
+        _defineProperty(this, "includeThreadedEvents", void 0);
         _defineProperty(this, "liveTimeline", void 0);
         _defineProperty(this, "timelines", void 0);
         _defineProperty(this, "_eventIdToTimeline", /* @__PURE__ */ new Map());
@@ -12477,6 +12480,7 @@ var init_event_timeline_set = __esm({
         this.timelineSupport = Boolean(opts.timelineSupport);
         this.liveTimeline = new EventTimeline(this);
         this.displayPendingEvents = opts.pendingEvents !== false;
+        this.includeThreadedEvents = !thread && Boolean(opts.includeThreadedEvents);
         this.timelines = [this.liveTimeline];
         this._eventIdToTimeline = /* @__PURE__ */ new Map();
         this.filter = opts.filter;
@@ -13005,7 +13009,8 @@ var init_event_timeline_set = __esm({
        * Determine whether a given event can sanely be added to this event timeline set,
        * for timeline sets relating to a thread, only return true for events in the same
        * thread timeline, for timeline sets not relating to a thread only return true
-       * for events which should be shown in the main room timeline.
+       * for events which should be shown in the main room timeline (or in any thread
+       * timeline as well, if {@link EventTimelineSet#includeThreadedEvents} is set).
        * Requires the `room` property to have been set at EventTimelineSet construction time.
        *
        * @param event - the event to check whether it belongs to this timeline set.
@@ -13027,6 +13032,9 @@ var init_event_timeline_set = __esm({
         }
         if (!shouldLiveInRoom && !shouldLiveInThread) {
           logger.warn(`EventTimelineSet:canContain event encountered which cannot be added to any timeline roomId=${this.room?.roomId} eventId=${event.getId()} threadId=${event.threadRootId}`);
+        }
+        if (this.includeThreadedEvents) {
+          return shouldLiveInRoom || shouldLiveInThread;
         }
         return shouldLiveInRoom;
       }
@@ -15060,9 +15068,10 @@ var init_dist = __esm({
 // node_modules/matrix-js-sdk/lib/http-api/utils.js
 function timeoutSignal(ms) {
   const controller = new AbortController();
-  setTimeout(() => {
+  const timer = setTimeout(() => {
     controller.abort();
   }, ms);
+  if (typeof timer !== "number") timer.unref();
   return controller.signal;
 }
 function anySignal(signals) {
@@ -15985,6 +15994,16 @@ var init_refresh = __esm({
 });
 
 // node_modules/matrix-js-sdk/lib/http-api/fetch.js
+async function getUnknownTokenError(res) {
+  if (res.status !== 401) return void 0;
+  let error;
+  try {
+    error = parseErrorResponse(res, await res.clone().text());
+  } catch {
+    return void 0;
+  }
+  return error instanceof MatrixError && error.errcode === "M_UNKNOWN_TOKEN" ? error : void 0;
+}
 var FetchHttpApi;
 var init_fetch2 = __esm({
   "node_modules/matrix-js-sdk/lib/http-api/fetch.js"() {
@@ -16097,6 +16116,72 @@ var init_fetch2 = __esm({
         }, paramOpts.inhibitLogoutEmit);
       }
       /**
+       * Perform an authorised `fetch` to an arbitrary URL, returning the raw {@link Response}.
+       *
+       * This is a wrapper over standard `fetch`, that injects the `Authorization: Bearer` header and
+       * handles token refresh.
+       *
+       * If the response is a 401 with a Matrix `M_UNKNOWN_TOKEN` error, the token is refreshed and the
+       * request is retried. If token refresh fails, a {@link HttpApiEvent.SessionLoggedOut} is emitted.
+       *
+       * **NOTE:** This function will send the authentication token to any endpoint specified, so extreme
+       * care must be taken.
+       *     *
+       * @returns The response, regardless of status code.
+       * @throws if `init.headers` contains an `Authorization` header.
+       * @throws if the request could not be made, as `fetch` does.
+       * @throws {@link TokenRefreshError} if the access token had expired and refreshing it failed in a way
+       * which does not indicate that the session is invalid.
+       */
+      async authedFetch(resource, init = {}) {
+        if (new Headers(init.headers).has("Authorization")) {
+          throw new Error("Invalid call to `authedFetch` sets an `Authorization` header: use `fetch` instead");
+        }
+        const urlForLogs = sanitizeUrlForLogs(resource);
+        const method = init.method ?? Method.Get;
+        const canRetry = !(init.body instanceof ReadableStream);
+        let unknownTokenError;
+        let unknownTokenResponse;
+        try {
+          return await this.withTokenRefresh(async (accessToken) => {
+            const headers = new Headers(init.headers);
+            if (accessToken) {
+              headers.set("Authorization", `Bearer ${accessToken}`);
+            }
+            const signals = [this.abortController.signal];
+            if (init.signal) {
+              signals.push(init.signal);
+            }
+            this.opts.logger?.debug(`FetchHttpApi: --> ${method} ${urlForLogs}`);
+            const start2 = Date.now();
+            let res;
+            try {
+              res = await this.fetch(resource, _objectSpread2(_objectSpread2({}, init), {}, {
+                headers,
+                signal: AbortSignal.any(signals)
+              }));
+            } catch (e) {
+              this.opts.logger?.debug(`FetchHttpApi: <-- ${method} ${urlForLogs} [${Date.now() - start2}ms ${e}]`);
+              throw e;
+            }
+            this.opts.logger?.debug(`FetchHttpApi: <-- ${method} ${urlForLogs} [${Date.now() - start2}ms ${res.status}]`);
+            if (canRetry) {
+              unknownTokenError = await getUnknownTokenError(res);
+              if (unknownTokenError) {
+                unknownTokenResponse = res;
+                throw unknownTokenError;
+              }
+            }
+            return res;
+          });
+        } catch (e) {
+          if (unknownTokenResponse && e === unknownTokenError) {
+            return unknownTokenResponse;
+          }
+          throw e;
+        }
+      }
+      /**
        * Perform an authenticated request, ensuring that the access token is fresh before it is made, and
        * refreshing the token and retrying the request if it fails with `M_UNKNOWN_TOKEN`.
        *
@@ -16203,43 +16288,45 @@ var init_fetch2 = __esm({
           cleanup
         } = anySignal(signals);
         const cacheMode = "Authorization" in headers ? void 0 : "no-cache";
-        let res;
-        const start2 = Date.now();
         try {
-          res = await this.fetch(url, {
-            signal,
-            method,
-            body: data,
-            headers,
-            mode: "cors",
-            redirect: "follow",
-            referrer: "",
-            referrerPolicy: "no-referrer",
-            cache: cacheMode,
-            credentials: "omit",
-            // we send credentials via headers
-            keepalive: keepAlive,
-            priority: opts.priority
-          });
-          this.opts.logger?.debug(`FetchHttpApi: <-- ${method} ${urlForLogs} [${Date.now() - start2}ms ${res.status}]`);
-        } catch (e) {
-          this.opts.logger?.debug(`FetchHttpApi: <-- ${method} ${urlForLogs} [${Date.now() - start2}ms ${e}]`);
-          if (e.name === "AbortError") {
-            throw e;
+          let res;
+          const start2 = Date.now();
+          try {
+            res = await this.fetch(url, {
+              signal,
+              method,
+              body: data,
+              headers,
+              mode: "cors",
+              redirect: "follow",
+              referrer: "",
+              referrerPolicy: "no-referrer",
+              cache: cacheMode,
+              credentials: "omit",
+              // we send credentials via headers
+              keepalive: keepAlive,
+              priority: opts.priority
+            });
+            this.opts.logger?.debug(`FetchHttpApi: <-- ${method} ${urlForLogs} [${Date.now() - start2}ms ${res.status}]`);
+          } catch (e) {
+            this.opts.logger?.debug(`FetchHttpApi: <-- ${method} ${urlForLogs} [${Date.now() - start2}ms ${e}]`);
+            if (e.name === "AbortError") {
+              throw e;
+            }
+            throw new ConnectionError("fetch failed", e);
           }
-          throw new ConnectionError("fetch failed", e);
+          if (!res.ok) {
+            throw parseErrorResponse(res, await res.text());
+          }
+          if (opts.rawResponseBody) {
+            return await res.blob();
+          } else if (jsonResponse) {
+            return await res.json();
+          } else {
+            return await res.text();
+          }
         } finally {
           cleanup();
-        }
-        if (!res.ok) {
-          throw parseErrorResponse(res, await res.text());
-        }
-        if (opts.rawResponseBody) {
-          return await res.blob();
-        } else if (jsonResponse) {
-          return await res.json();
-        } else {
-          return await res.text();
         }
       }
       /**
@@ -16875,7 +16962,8 @@ var init_room_sticky_events = __esm({
         logger2.debug(`Redaction for ${redactEventId} under sticky map key ${mapKey}`);
         const currentEvent = events[0];
         const currentEventRedacted = index === 0;
-        const newEvents = events.filter((e) => e.getId() !== redactEventId && !e.isRedacted());
+        const now = Date.now();
+        const newEvents = events.filter((e, i) => e.getId() !== redactEventId && !e.isRedacted() && (i === 0 || !_RoomStickyEventsStore.isExpired(e, now)));
         if (newEvents.length) {
           innerMap.set(mapKey, newEvents);
         } else {
@@ -16886,6 +16974,8 @@ var init_room_sticky_events = __esm({
         }
         if (currentEventRedacted) {
           if (newEvents.length) {
+            this.nextStickyEventExpiryTs = Math.min(this.nextStickyEventExpiryTs, newEvents[0].unstableStickyExpiresAt);
+            this.scheduleStickyTimer();
             this.emit(RoomStickyEventsEvent.Update, [], [{
               previous: currentEvent,
               current: newEvents[0]
@@ -16900,6 +16990,7 @@ var init_room_sticky_events = __esm({
        */
       clear() {
         this.stickyEventsMap.clear();
+        this.unkeyedStickyEvents.clear();
         this.nextStickyEventExpiryTs = Number.MAX_SAFE_INTEGER;
         this.scheduleStickyTimer();
       }
@@ -16950,14 +17041,14 @@ var init_room_retention = __esm({
         });
         _defineProperty(this, "handleRetentionUpdate", () => {
           if (this.disposed) return;
-          const hadRetentionPeriod = this.maxRetention !== null;
+          const previousMaxRetention = this.maxRetention;
           try {
             this.maxRetention = this.computeMaxRetention(this.getRoomStatePolicy());
           } catch (err) {
             this.logger.warn("Failed to recalculate retention policy", err);
             return;
           }
-          if (hadRetentionPeriod !== (this.maxRetention !== null)) {
+          if (previousMaxRetention !== null !== (this.maxRetention !== null)) {
             this.logger.info("retention recalculated to be", this.maxRetention);
             if (this.maxRetention) {
               this.room.on(RoomEvent.Timeline, this.timelineUpdated);
@@ -16965,7 +17056,14 @@ var init_room_retention = __esm({
               this.room.off(RoomEvent.Timeline, this.timelineUpdated);
             }
           }
-          this.processTimeline();
+          try {
+            this.processTimeline();
+          } catch (err) {
+            this.logger.warn("Failed to update retention policy", err);
+          }
+          if (previousMaxRetention !== this.maxRetention) {
+            this.room.emit(RoomEvent.RetentionChanged, this.room, this.maxRetention);
+          }
         });
         _defineProperty(this, "timelineUpdated", () => {
           this.logger.info("timelineUpdated");
@@ -16999,6 +17097,13 @@ var init_room_retention = __esm({
         this.retentionService.off("update", this.onRetentionServiceUpdate);
         clearTimeout(this.retentionTimeout);
         this.retentionTimeout = void 0;
+      }
+      /**
+       * The effective maximum lifetime of messages in the room, in milliseconds, or `null` when messages
+       * are kept forever.
+       */
+      getMaxLifetime() {
+        return this.maxRetention;
       }
       /**
        * Whether the room's current retention policy keeps an event. State events and redactions are
@@ -17162,8 +17267,8 @@ var init_room = __esm({
     init_serverCapabilities();
     init_room_sticky_events();
     init_room_retention();
-    KNOWN_SAFE_ROOM_VERSION = "10";
-    SAFE_ROOM_VERSIONS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"];
+    KNOWN_SAFE_ROOM_VERSION = "12";
+    SAFE_ROOM_VERSIONS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"];
     MAX_NUMBER_OF_VISIBILITY_EVENTS_TO_SCAN_THROUGH = 30;
     NotificationCountType = /* @__PURE__ */ (function(NotificationCountType2) {
       NotificationCountType2["Highlight"] = "highlight";
@@ -17175,6 +17280,7 @@ var init_room = __esm({
       RoomEvent2["Tags"] = "Room.tags";
       RoomEvent2["AccountData"] = "Room.accountData";
       RoomEvent2["Receipt"] = "Room.receipt";
+      RoomEvent2["RetentionChanged"] = "Room.retentionChanged";
       RoomEvent2["Name"] = "Room.name";
       RoomEvent2["Redaction"] = "Room.redaction";
       RoomEvent2["RedactionCancelled"] = "Room.redactionCancelled";
@@ -17377,6 +17483,13 @@ var init_room = __esm({
         if (this.client?._unstable_shouldApplyMessageRetention) {
           this.retention = new RoomRetentionPolicy(this, client2.retentionPolicyService, client2.store);
         }
+      }
+      /**
+       * Gets the room's message retention lifetime
+       * @returns The lifetime in milliseconds, or null if messages are kept forever
+       */
+      getRetentionMaxLifetime() {
+        return this.retention?.getMaxLifetime() ?? null;
       }
       /**
        * Stop any background work owned by this room. Call this when the room is being
@@ -18476,14 +18589,16 @@ var init_room = __esm({
       getOrCreateFilteredTimelineSet(filter, {
         prepopulateTimeline = true,
         useSyncEvents = true,
-        pendingEvents = true
+        pendingEvents = true,
+        includeThreadedEvents = false
       } = {}) {
         if (this.filteredTimelineSets[filter.filterId]) {
           return this.filteredTimelineSets[filter.filterId];
         }
         const opts = Object.assign({
           filter,
-          pendingEvents
+          pendingEvents,
+          includeThreadedEvents
         }, this.opts);
         const timelineSet = new EventTimelineSet(this, opts);
         this.reEmitter.reEmit(timelineSet, [RoomEvent.Timeline, RoomEvent.TimelineReset]);
@@ -18492,7 +18607,7 @@ var init_room = __esm({
           this.timelineSets.push(timelineSet);
         }
         const unfilteredLiveTimeline = this.getLiveTimeline();
-        if (prepopulateTimeline) {
+        if (prepopulateTimeline && !includeThreadedEvents) {
           unfilteredLiveTimeline.getEvents().forEach(function(event) {
             timelineSet.addLiveEvent(event, {
               addToState: false
@@ -19047,6 +19162,7 @@ var init_room = __esm({
           this.removePendingEvent(oldEventId);
         }
         localEvent.handleRemoteEcho(remoteEvent.event);
+        this.updatePendingAssociations(oldEventId, newEventId);
         const {
           shouldLiveInRoom,
           threadId
@@ -19054,10 +19170,9 @@ var init_room = __esm({
         const thread = threadId ? this.getThread(threadId) : null;
         thread?.setEventMetadata(localEvent);
         thread?.timelineSet.handleRemoteEcho(localEvent, oldEventId, newEventId);
-        if (shouldLiveInRoom) {
-          for (const timelineSet of this.timelineSets) {
-            timelineSet.handleRemoteEcho(localEvent, oldEventId, newEventId);
-          }
+        for (const timelineSet of this.timelineSets) {
+          if (!shouldLiveInRoom && !timelineSet.includeThreadedEvents) continue;
+          timelineSet.handleRemoteEcho(localEvent, oldEventId, newEventId);
         }
         this.emit(RoomEvent.LocalEchoUpdated, localEvent, this, oldEventId, oldStatus);
       }
@@ -19106,6 +19221,7 @@ var init_room = __esm({
         event.setStatus(newStatus);
         if (newStatus == EventStatus.SENT) {
           event.replaceLocalEventId(newEventId);
+          this.updatePendingAssociations(oldEventId, newEventId);
           const {
             shouldLiveInRoom,
             threadId
@@ -19113,10 +19229,9 @@ var init_room = __esm({
           const thread = threadId ? this.getThread(threadId) : void 0;
           thread?.setEventMetadata(event);
           thread?.timelineSet.replaceEventId(oldEventId, newEventId);
-          if (shouldLiveInRoom) {
-            for (const timelineSet of this.timelineSets) {
-              timelineSet.replaceEventId(oldEventId, newEventId);
-            }
+          for (const timelineSet of this.timelineSets) {
+            if (!shouldLiveInRoom && !timelineSet.includeThreadedEvents) continue;
+            timelineSet.replaceEventId(oldEventId, newEventId);
           }
         } else if (newStatus == EventStatus.CANCELLED) {
           if (this.pendingEventList) {
@@ -19130,6 +19245,36 @@ var init_room = __esm({
         }
         this.savePendingEvents();
         this.emit(RoomEvent.LocalEchoUpdated, event, this, oldEventId, oldStatus);
+      }
+      /**
+       * Points pending events which relate to, or redact, a local echo at the remote id it was given when sent.
+       *
+       * This covers pending events restored from the store after a reload, as well as those sent this session, so that
+       * none of them are sent with the local echo's placeholder id.
+       *
+       * @param oldEventId - the local echo's placeholder id
+       * @param newEventId - the remote id of the sent event
+       */
+      updatePendingAssociations(oldEventId, newEventId) {
+        if (oldEventId === newEventId) return;
+        for (const pendingEvent of this.getPendingAssociations(oldEventId)) {
+          pendingEvent.updateAssociatedId(newEventId);
+        }
+      }
+      /**
+       * Gets the pending events which relate to, or redact, the given event, such as edits of it which have not been
+       * sent yet.
+       *
+       * @param eventId - the id of the event, which may be a local echo's placeholder id
+       * @returns the pending events, in no particular order
+       *
+       * @internal
+       */
+      getPendingAssociations(eventId) {
+        return [...this.txnToEvent.values()].filter((pendingEvent) => {
+          const relation = pendingEvent.getRelation();
+          return relation ? relation.event_id === eventId : pendingEvent.event.redacts === eventId;
+        });
       }
       revertRedactionLocalEcho(redactionEvent) {
         const redactId = redactionEvent.event.redacts;
@@ -19225,7 +19370,11 @@ var init_room = __esm({
           eventsByThread[threadId]?.push(event);
           if (shouldLiveInRoom) {
             this.addLiveEvent(event, options);
-          } else if (!shouldLiveInThread && event.isRelation()) {
+          } else if (shouldLiveInThread) {
+            for (const timelineSet of this.timelineSets) {
+              if (timelineSet.includeThreadedEvents) timelineSet.addLiveEvent(event, options);
+            }
+          } else if (event.isRelation()) {
             this.relations.aggregateChildEvent(event);
           }
         }
@@ -19995,7 +20144,7 @@ function _createAndReEmitRoom(client2, roomId, opts) {
     pendingEventOrdering: opts.pendingEventOrdering,
     timelineSupport
   });
-  client2.reEmitter.reEmit(room, [RoomEvent.Name, RoomEvent.Redaction, RoomEvent.RedactionCancelled, RoomEvent.Receipt, RoomEvent.Tags, RoomEvent.LocalEchoUpdated, RoomEvent.AccountData, RoomEvent.MyMembership, RoomEvent.Timeline, RoomEvent.TimelineReset, RoomStateEvent.Events, RoomStateEvent.Members, RoomStateEvent.NewMember, RoomStateEvent.Update, BeaconEvent.New, BeaconEvent.Update, BeaconEvent.Destroy, BeaconEvent.LivenessChange]);
+  client2.reEmitter.reEmit(room, [RoomEvent.Name, RoomEvent.Redaction, RoomEvent.RedactionCancelled, RoomEvent.Receipt, RoomEvent.RetentionChanged, RoomEvent.Tags, RoomEvent.LocalEchoUpdated, RoomEvent.AccountData, RoomEvent.MyMembership, RoomEvent.Timeline, RoomEvent.TimelineReset, RoomStateEvent.Events, RoomStateEvent.Members, RoomStateEvent.NewMember, RoomStateEvent.Update, BeaconEvent.New, BeaconEvent.Update, BeaconEvent.Destroy, BeaconEvent.LivenessChange]);
   room.on(RoomStateEvent.NewMember, (event, state, member) => {
     member.user = client2.getUser(member.userId) ?? void 0;
     client2.reEmitter.reEmit(member, [RoomMemberEvent.Name, RoomMemberEvent.Typing, RoomMemberEvent.PowerLevel, RoomMemberEvent.Membership]);
@@ -20255,10 +20404,10 @@ var init_sync2 = __esm({
         const localTimeoutMs = this.opts.pollTimeout + BUFFER_PERIOD_MS;
         const filterId = await client2.getOrCreateFilter(getFilterName(client2.credentials.userId, "LEFT_ROOMS"), filter);
         const qps = {
-          "timeout": 0,
+          timeout: 0,
           // don't want to block since this is a single isolated req
-          "filter": filterId,
-          "org.matrix.msc4222.use_state_after": true
+          filter: filterId,
+          use_state_after: true
         };
         const data = await client2.http.authedRequest(Method.Get, "/sync", qps, void 0, {
           localTimeoutMs
@@ -20620,7 +20769,7 @@ var init_sync2 = __esm({
         const qps = {
           filter,
           timeout,
-          "org.matrix.msc4222.use_state_after": true
+          use_state_after: true
         };
         if (this.opts.disablePresence) {
           qps.set_presence = SetPresence.Offline;
@@ -20786,12 +20935,12 @@ var init_sync2 = __esm({
         await Promise.all(joinRooms.map(async (joinObj) => {
           const room = joinObj.room;
           const stateEvents = this.mapSyncEventsFormat(joinObj.state, room);
-          const stateAfterEvents = this.mapSyncEventsFormat(joinObj["org.matrix.msc4222.state_after"], room);
+          const stateAfterEvents = this.mapSyncEventsFormat(joinObj["state_after"], room);
           const timelineEvents = this.mapSyncEventsFormat(joinObj.timeline, room, false);
           const ephemeralEvents = this.mapSyncEventsFormat(joinObj.ephemeral);
           const accountDataEvents = this.mapSyncEventsFormat(joinObj.account_data);
           const stickyEvents = this.mapSyncEventsFormat(joinObj.msc4354_sticky, room);
-          const eventsFormingFinalState = joinObj["org.matrix.msc4222.state_after"] ? stateAfterEvents : stateEvents.concat(timelineEvents);
+          const eventsFormingFinalState = joinObj["state_after"] ? stateAfterEvents : stateEvents.concat(timelineEvents);
           const encrypted = this.isRoomEncrypted(room, eventsFormingFinalState);
           if (joinObj.unread_notifications) {
             if (!encrypted || joinObj.unread_notifications.notification_count === 0) {
@@ -20848,7 +20997,7 @@ var init_sync2 = __esm({
             await this.client.decryptEventIfNeeded(ev);
           }
           try {
-            if ("org.matrix.msc4222.state_after" in joinObj) {
+            if ("state_after" in joinObj) {
               await this.injectRoomEvents(room, void 0, stateAfterEvents, timelineEvents, syncEventData.fromCache);
             } else {
               await this.injectRoomEvents(room, stateEvents, void 0, timelineEvents, syncEventData.fromCache);
@@ -20872,7 +21021,7 @@ var init_sync2 = __esm({
           const emitEvent = (e) => client2.emit(ClientEvent.Event, e);
           stateEvents.forEach(emitEvent);
           stateAfterEvents.forEach(emitEvent);
-          const filteredTimelineEvents = "org.matrix.msc4222.state_after" in joinObj ? timelineEvents.filter((timelineEvent) => !timelineEvent.isState()) : timelineEvents;
+          const filteredTimelineEvents = "state_after" in joinObj ? timelineEvents.filter((timelineEvent) => !timelineEvent.isState()) : timelineEvents;
           filteredTimelineEvents.forEach(emitEvent);
           ephemeralEvents.forEach(emitEvent);
           accountDataEvents.forEach(emitEvent);
@@ -21084,9 +21233,9 @@ var init_sync2 = __esm({
       }
       async mapAndInjectRoomEvents(wrappedRoom) {
         const stateEvents = this.mapSyncEventsFormat(wrappedRoom.state, wrappedRoom.room);
-        const stateAfterEvents = this.mapSyncEventsFormat(wrappedRoom["org.matrix.msc4222.state_after"], wrappedRoom.room);
+        const stateAfterEvents = this.mapSyncEventsFormat(wrappedRoom["state_after"], wrappedRoom.room);
         const timelineEvents = this.mapSyncEventsFormat(wrappedRoom.timeline, wrappedRoom.room);
-        if ("org.matrix.msc4222.state_after" in wrappedRoom) {
+        if ("state_after" in wrappedRoom) {
           await this.injectRoomEvents(wrappedRoom.room, void 0, stateAfterEvents, timelineEvents);
         } else {
           await this.injectRoomEvents(wrappedRoom.room, stateEvents, void 0, timelineEvents);
@@ -22583,12 +22732,10 @@ var init_callEventHandler = __esm({
           try {
             await call.initWithInvite(event);
           } catch (e) {
-            if (e instanceof CallError) {
-              if (e.code === GroupCallErrorCode.UnknownDevice) {
-                groupCall?.emit(GroupCallEvent.Error, e);
-              } else {
-                logger.error(e);
-              }
+            if (e instanceof GroupCallError && e.code === GroupCallErrorCode.UnknownDevice) {
+              groupCall?.emit(GroupCallEvent.Error, e);
+            } else if (e instanceof CallError) {
+              logger.error(e);
             }
           }
           this.calls.set(call.callId, call);
@@ -24736,7 +24883,7 @@ var init_groupCall = __esm({
                   }
                 }).catch((e) => {
                   logger.warn(`GroupCall ${this.groupCallId} placeOutgoingCalls() failed to place call (userId=${userId})`, e);
-                  if (e instanceof CallError && e.code === GroupCallErrorCode.UnknownDevice) {
+                  if (e instanceof GroupCallError && e.code === GroupCallErrorCode.UnknownDevice) {
                     this.emit(GroupCallEvent.Error, e);
                   } else {
                     this.emit(GroupCallEvent.Error, new GroupCallError(GroupCallErrorCode.PlaceCallFailed, `Failed to place call to ${userId}`));
@@ -35940,7 +36087,7 @@ var init_sliding_sync_sdk = __esm({
           pendingEventOrdering: this.opts.pendingEventOrdering,
           timelineSupport
         });
-        this.client.reEmitter.reEmit(room, [RoomEvent.Name, RoomEvent.Redaction, RoomEvent.RedactionCancelled, RoomEvent.Receipt, RoomEvent.Tags, RoomEvent.LocalEchoUpdated, RoomEvent.AccountData, RoomEvent.MyMembership, RoomEvent.Timeline, RoomEvent.TimelineReset]);
+        this.client.reEmitter.reEmit(room, [RoomEvent.Name, RoomEvent.Redaction, RoomEvent.RedactionCancelled, RoomEvent.Receipt, RoomEvent.RetentionChanged, RoomEvent.Tags, RoomEvent.LocalEchoUpdated, RoomEvent.AccountData, RoomEvent.MyMembership, RoomEvent.Timeline, RoomEvent.TimelineReset]);
         this.registerStateListeners(room);
         return room;
       }
@@ -36246,13 +36393,30 @@ var init_scheduler = __esm({
         return calculateRetryBackoff(err, attempts, false);
       }
       /**
-       * Queues `m.room.message` events and lets other events continue
-       * concurrently.
+       * Default retry algorithm for the matrix scheduler. Retries events up to 4 times with exponential backoff,
+       * including on connection errors, so that a flaky network connection does not cause the event (and all the
+       * events queued behind it) to fail to send.
+       *
+       * Errors which did not come from the network (for example, a failure to encrypt the event) are not retried.
+       *
+       * @param attempts - Number of attempts that have been made, including the one that just failed (ie. starting at 1)
+       * @see retryAlgorithm
+       */
+      static RETRY_BACKOFF_RATELIMIT_AND_CONNECTION_ERRORS(event, attempts, err) {
+        const error = err;
+        if (!(error instanceof HTTPError) && !(error instanceof ConnectionError)) {
+          return -1;
+        }
+        return calculateRetryBackoff(err, attempts, true);
+      }
+      /**
+       * Queues `m.room.message` events, as well as events that associate with another event, per room,
+       * and lets other events continue concurrently.
        * @see queueAlgorithm
        */
       static QUEUE_MESSAGES(event) {
         if (event.getType() === EventType.RoomMessage || event.hasAssociation()) {
-          return "message";
+          return `message:${event.getRoomId()}`;
         }
         return null;
       }
@@ -36267,12 +36431,12 @@ var init_scheduler = __esm({
        * with a way of processing events.
        * @param retryAlgorithm - Optional. The retry
        * algorithm to apply when determining when to try to send an event again.
-       * Defaults to {@link MatrixScheduler.RETRY_BACKOFF_RATELIMIT}.
+       * Defaults to {@link MatrixScheduler.RETRY_BACKOFF_RATELIMIT_AND_CONNECTION_ERRORS}.
        * @param queueAlgorithm - Optional. The queuing
        * algorithm to apply when determining which events should be sent before the
        * given event. Defaults to {@link MatrixScheduler.QUEUE_MESSAGES}.
        */
-      constructor(retryAlgorithm = _MatrixScheduler.RETRY_BACKOFF_RATELIMIT, queueAlgorithm = _MatrixScheduler.QUEUE_MESSAGES) {
+      constructor(retryAlgorithm = _MatrixScheduler.RETRY_BACKOFF_RATELIMIT_AND_CONNECTION_ERRORS, queueAlgorithm = _MatrixScheduler.QUEUE_MESSAGES) {
         _defineProperty(this, "queues", {});
         _defineProperty(this, "activeQueues", []);
         _defineProperty(this, "procFn", null);
@@ -36286,11 +36450,16 @@ var init_scheduler = __esm({
           Promise.resolve().then(() => {
             return this.procFn(obj.event);
           }).then((res) => {
-            this.removeNextEvent(queueName);
+            this.removeEntry(queueName, obj);
             debuglog3("Queue '%s' sent event %s", queueName, obj.event.getId());
             obj.resolvers.resolve(res);
             this.processQueue(queueName);
           }, (err) => {
+            if (!this.queues[queueName]?.includes(obj)) {
+              debuglog3("Queue '%s' event %s failed after removal", queueName, obj.event.getId());
+              this.processQueue(queueName);
+              return;
+            }
             obj.attempts += 1;
             const waitTimeMs = this.retryAlgorithm(obj.event, obj.attempts, err);
             debuglog3("retry(%s) err=%s event_id=%s waitTime=%s", obj.attempts, err, obj.event.getId(), waitTimeMs);
@@ -36326,6 +36495,10 @@ var init_scheduler = __esm({
       /**
        * Remove this event from the queue. The event is equal to another event if they
        * have the same ID returned from event.getId().
+       *
+       * The event may be removed even if it is currently being processed: in that case, the outcome of processing it
+       * will not affect the rest of the queue. The promise returned by {@link queueEvent} for a removed event is not
+       * settled by the scheduler.
        * @param event - The event to remove.
        * @returns True if this event was removed.
        */
@@ -36410,6 +36583,11 @@ var init_scheduler = __esm({
           return void 0;
         }
         return queue[0];
+      }
+      removeEntry(queueName, entry) {
+        const queue = this.queues[queueName];
+        if (!Array.isArray(queue)) return;
+        removeElement(queue, (element) => element === entry);
       }
       removeNextEvent(queueName) {
         const queue = this.queues[queueName];
@@ -37714,7 +37892,7 @@ var init_utils3 = __esm({
 // node_modules/matrix-js-sdk/lib/matrixrtc/membershipData/common.js
 function isLeftMembershipContent(content) {
   if (content.member?.membership === "leave") return true;
-  return Object.keys(content).every((key) => key === "slot_id" || key === "msc4354_sticky_key");
+  return Object.keys(content).length === 0;
 }
 var MatrixRTCMembershipParseError;
 var init_common = __esm({
@@ -37805,7 +37983,7 @@ var init_rtc = __esm({
           errors.push(prefix + "member.device_id must be string");
         }
         if (typeof data.member.id !== "string") errors.push(prefix + "member.id must be string");
-        if (data.member.membership !== void 0 && data.member.membership !== "join") {
+        if (data.member.membership !== "join") {
           errors.push(prefix + "member.membership must be join");
         }
       }
@@ -37987,7 +38165,7 @@ var init_CallMembership = __esm({
         const data = matrixEvent.getContent();
         if (sender === void 0) throw new Error("matrixEvent is missing sender field");
         try {
-          if (evType === EventType.RTCMembership && checkRtcMembershipData(data, sender)) {
+          if (evType === EventType.RTCMembershipStable && checkRtcMembershipData(data, sender)) {
             return {
               kind: MembershipKind.RTC,
               data
@@ -38219,6 +38397,15 @@ var init_CallMembership = __esm({
        */
       get memberId() {
         return getMemberId(this.membershipData, this.matrixEventData.sender);
+      }
+      /**
+       * Whether this membership is based on a sticky event rather than a legacy state event.
+       *
+       * @experimental Part of [MSC4143](https://github.com/matrix-org/matrix-spec-proposals/pull/4143),
+       * which is merged but the MatrixRTC implementation as a whole is still settling.
+       */
+      get isSticky() {
+        return this.membershipData.kind === MembershipKind.RTC;
       }
       createdTs() {
         const {
@@ -38472,8 +38659,8 @@ var init_errors2 = __esm({
       }
     };
     UnsupportedDelayedEventsEndpointError = class extends Error {
-      constructor(message, clientEndpoint) {
-        super(message);
+      constructor(message, clientEndpoint, options) {
+        super(message, options);
         this.clientEndpoint = clientEndpoint;
         this.name = "UnsupportedDelayedEventsEndpointError";
       }
@@ -38768,7 +38955,7 @@ var init_MembershipManager = __esm({
           }
           case MembershipActionType.RestartDelayedEvent: {
             if (!this.state.delayId) {
-              return createInsertActionUpdate(MembershipActionType.SendDelayedEvent);
+              return {};
             }
             return this.restartDelayedEvent(this.state.delayId);
           }
@@ -39415,15 +39602,13 @@ var init_MembershipManager = __esm({
     StickyEventMembershipManager = class _StickyEventMembershipManager extends MembershipManager {
       constructor(joinConfig, room, clientWithSticky, sessionDescription, memberId, parentLogger) {
         super(joinConfig, room, clientWithSticky, sessionDescription, parentLogger);
-        _defineProperty(this, "clientSendDelayedDisconnectMembership", () => this.clientWithSticky._unstable_sendStickyDelayedEvent(this.room.roomId, MEMBERSHIP_STICKY_DURATION_MS, this.delayedLeaveEventDelayMs, null, EventType.RTCMembership, this.makeMyLeftMembership()));
+        _defineProperty(this, "clientSendDelayedDisconnectMembership", () => this.clientWithSticky._unstable_sendStickyDelayedEvent(this.room.roomId, MEMBERSHIP_STICKY_DURATION_MS, this.delayedLeaveEventDelayMs, null, EventType.RTCMembershipStable, this.makeMyLeftMembership()));
         _defineProperty(this, "clientSendMembership", (myMembership) => {
-          return this.clientWithSticky._unstable_sendStickyEvent(this.room.roomId, MEMBERSHIP_STICKY_DURATION_MS, null, EventType.RTCMembership, _objectSpread2(_objectSpread2({
-            slot_id: computeSlotId(this.slotDescription)
-          }, myMembership), {}, {
+          return this.clientWithSticky._unstable_sendStickyEvent(this.room.roomId, MEMBERSHIP_STICKY_DURATION_MS, null, EventType.RTCMembershipStable, _objectSpread2(_objectSpread2({}, myMembership), {}, {
             msc4354_sticky_key: this.memberId
           }));
         });
-        _defineProperty(this, "clientSendLeaveMembership", () => this.clientWithSticky._unstable_sendStickyEvent(this.room.roomId, MEMBERSHIP_STICKY_DURATION_MS, null, EventType.RTCMembership, this.makeMyLeftMembership()));
+        _defineProperty(this, "clientSendLeaveMembership", () => this.clientWithSticky._unstable_sendStickyEvent(this.room.roomId, MEMBERSHIP_STICKY_DURATION_MS, null, EventType.RTCMembershipStable, this.makeMyLeftMembership()));
         this.clientWithSticky = clientWithSticky;
         this.memberId = memberId;
       }
@@ -39443,23 +39628,18 @@ var init_MembershipManager = __esm({
           application: _objectSpread2(_objectSpread2(_objectSpread2({}, this.applicationData), {}, {
             type: this.slotDescription.application
           }, this.callIntent ? {
-            // Include both the stable and the unstable property for compatibility with older clients.
-            "intent": this.callIntent,
-            "m.call.intent": toUnstableCallIntent(this.callIntent)
+            intent: this.callIntent
           } : {}), this.callCapabilities !== void 0 ? {
             capabilities: this.callCapabilities
           } : {}),
           slot_id: computeSlotId(this.slotDescription),
           transports: {
-            // Publish LiveKit transports under both the legacy `livekit` and the stable `m.livekit`
-            // type. Clients that only know `livekit` use the first published transport via
-            // CallMembership.getTransport.
-            published: this.publishedTransports.flatMap((t) => isUnstableLivekitTransport(t) ? [_objectSpread2(_objectSpread2({}, t), {}, {
-              type: LEGACY_LIVEKIT_TRANSPORT_TYPE
-            }), _objectSpread2(_objectSpread2({}, t), {}, {
+            // Publish LiveKit transports under the stable `m.livekit` type only. Callers may still list the
+            // same transport under both the legacy and the stable type, so drop the duplicates this creates.
+            published: this.publishedTransports.map((t) => isUnstableLivekitTransport(t) ? _objectSpread2(_objectSpread2({}, t), {}, {
               type: LIVEKIT_TRANSPORT_TYPE
-            })] : [t]),
-            can_subscribe: [LEGACY_LIVEKIT_TRANSPORT_TYPE, LIVEKIT_TRANSPORT_TYPE]
+            }) : t).filter((t, index, all) => all.findIndex((other) => deepCompare(other, t)) === index),
+            can_subscribe: [LIVEKIT_TRANSPORT_TYPE]
           },
           member: {
             device_id: this.deviceId,
@@ -39707,7 +39887,8 @@ var init_RTCEncryptionManager = __esm({
           return {
             userId: membership.sender,
             deviceId: membership.deviceId,
-            membershipTs: membership.createdTs()
+            membershipTs: membership.createdTs(),
+            isStickyMembership: membership.isSticky
           };
         });
         let alreadySharedWith = this.outboundSession?.sharedWith ?? [];
@@ -39823,7 +40004,8 @@ var init_ToDeviceKeyTransport = __esm({
         super();
         _defineProperty(this, "logger", logger);
         _defineProperty(this, "onToDeviceEvent", (event) => {
-          if (event.getType() !== EventType.CallEncryptionKeysPrefix) {
+          const eventType = event.getType();
+          if (eventType !== EventType.RTCEncryptionKey && eventType !== EventType.CallEncryptionKeysPrefix) {
             return;
           }
           if (event.getWireType() != EventType.RoomMessageEncrypted) {
@@ -39847,12 +40029,26 @@ var init_ToDeviceKeyTransport = __esm({
       stop() {
         this.client.off(ClientEvent.ToDeviceEvent, this.onToDeviceEvent);
       }
+      /**
+       * Sends the key to the given members, excluding ourselves.
+       *
+       * Members that use sticky events receive the stable {@link EventType.RTCEncryptionKey} event. Members that
+       * use state events receive the legacy {@link EventType.CallEncryptionKeysPrefix} event.
+       */
       async sendKey(keyBase64Encoded, index, members) {
         const mediaKey = {
           index,
           key: keyBase64Encoded
         };
-        const content = {
+        const stableContent = {
+          room_id: this.roomId,
+          member_id: this.membership.memberId,
+          media_key: mediaKey,
+          member: {
+            claimed_device_id: this.membership.deviceId
+          }
+        };
+        const legacyContent = {
           room_id: this.roomId,
           member_id: this.membership.memberId,
           media_key: mediaKey,
@@ -39864,23 +40060,42 @@ var init_ToDeviceKeyTransport = __esm({
             id: this.membership.memberId
           }
         };
-        const targets = members.map((member) => {
-          return {
+        const stableTargets = [];
+        const legacyTargets = [];
+        for (const member of members) {
+          if (member.userId == this.membership.userId && member.deviceId == this.membership.deviceId) continue;
+          const target = {
             userId: member.userId,
             deviceId: member.deviceId
           };
-        }).filter((member) => !(member.userId == this.membership.userId && member.deviceId == this.membership.deviceId));
-        if (targets.length > 0) {
-          await this.client.encryptAndSendToDevice(EventType.CallEncryptionKeysPrefix, targets, content).catch((error) => {
-            const msg = error.message;
-            if (msg.includes("unknown variant") && msg.includes("send_to_device") || msg.includes("not supported")) {
-              throw new NotSupportedError("The widget driver does not support to-device encryption");
-            }
-          });
-          this.statistics.counters.roomEventEncryptionKeysSent += 1;
-        } else {
-          this.logger.warn("No targets found for sending key");
+          if (member.isStickyMembership) {
+            stableTargets.push(target);
+          } else {
+            legacyTargets.push(target);
+          }
         }
+        if (stableTargets.length === 0 && legacyTargets.length === 0) {
+          this.logger.warn("No targets found for sending key");
+          return;
+        }
+        const sends = [];
+        if (legacyTargets.length > 0) {
+          sends.push(this.encryptAndSendToDevice(EventType.CallEncryptionKeysPrefix, legacyTargets, legacyContent));
+        }
+        if (stableTargets.length > 0) {
+          sends.push(this.encryptAndSendToDevice(EventType.RTCEncryptionKey, stableTargets, stableContent));
+        }
+        await Promise.all(sends);
+        this.statistics.counters.roomEventEncryptionKeysSent += 1;
+      }
+      async encryptAndSendToDevice(eventType, targets, content) {
+        await this.client.encryptAndSendToDevice(eventType, targets, content).catch((error) => {
+          const msg = error.message;
+          if (msg.includes("unknown variant") && msg.includes("send_to_device") || msg.includes("not supported")) {
+            throw new NotSupportedError("The widget driver does not support to-device encryption");
+          }
+          this.logger.warn(`Failed to send ${eventType} to ${targets.length} target(s): ${msg}`);
+        });
       }
       receiveCallKeyEvent(fromUser, {
         mediaKey,
@@ -39903,6 +40118,7 @@ var init_ToDeviceKeyTransport = __esm({
       }
       /** Validates a received key event and extracts the key information from it. */
       getValidEventContent(event) {
+        const isStable = event.getType() === EventType.RTCEncryptionKey;
         const content = event.getContent();
         const roomId = content.room_id;
         if (!roomId) {
@@ -39913,12 +40129,16 @@ var init_ToDeviceKeyTransport = __esm({
           this.logger.warn("Malformed Event: Mismatch roomId");
           return;
         }
-        const mediaKey = parseMediaKey(content.media_key) ?? parseMediaKey(content.keys);
+        const mediaKey = parseMediaKey(content.media_key) ?? (isStable ? void 0 : parseMediaKey(content.keys));
         if (!mediaKey) {
           this.logger.warn("Malformed Event: Missing media key");
           return;
         }
-        const memberId = content.member_id ?? content.member?.id;
+        const memberId = content.member_id ?? (isStable ? void 0 : content.member?.id);
+        if (isStable && memberId === void 0) {
+          this.logger.warn("Malformed Event: Missing member id");
+          return;
+        }
         if (memberId !== void 0 && typeof memberId !== "string") {
           this.logger.warn("Malformed Event: Invalid member id");
           return;
@@ -39990,7 +40210,7 @@ function collectMembersEvents(room, slotDescription, options, logger3) {
   } = options;
   let callMemberEvents = [];
   if (listenForStickyEvents && !isSlotClosed(room, slotDescription)) {
-    callMemberEvents = [...room._unstable_getStickyEvents()].filter((e) => e.getType() === EventType.RTCMembership);
+    callMemberEvents = [...room._unstable_getStickyEvents()].filter((e) => e.getType() === EventType.RTCMembershipStable);
   }
   if (listenForMemberStateEvents) {
     const roomState = room.getLiveTimeline().getState(EventTimeline.FORWARDS);
@@ -40215,7 +40435,7 @@ var init_MatrixRTCSession = __esm({
           }
         });
         _defineProperty(this, "onStickyEventUpdate", (added, updated, removed) => {
-          if ([...added, ...removed, ...updated.flatMap((v) => [v.current, v.previous])].some((e) => e.getType() === EventType.RTCMembership)) {
+          if ([...added, ...removed, ...updated.flatMap((v) => [v.current, v.previous])].some((e) => e.getType() === EventType.RTCMembershipStable)) {
             void this.ensureRecalculateSessionMembers();
           }
         });
@@ -41185,6 +41405,7 @@ __export(matrix_sdk_crypto_wasm_bg_exports, {
   BackupSecretsBundle: () => BackupSecretsBundle,
   Base64EncodedPkMessage: () => Base64EncodedPkMessage,
   BaseMigrationData: () => BaseMigrationData,
+  BidirectionalCreationResult: () => BidirectionalCreationResult,
   CancelInfo: () => CancelInfo,
   CheckCode: () => CheckCode,
   CollectStrategy: () => CollectStrategy,
@@ -41217,8 +41438,14 @@ __export(matrix_sdk_crypto_wasm_bg_exports, {
   EncryptionInfo: () => EncryptionInfo,
   EncryptionSettings: () => EncryptionSettings,
   EstablishedEcies: () => EstablishedEcies,
+  EstablishedHpkeChannel: () => EstablishedHpkeChannel,
   EventId: () => EventId,
   HistoryVisibility: () => HistoryVisibility2,
+  HpkeCheckCode: () => HpkeCheckCode,
+  HpkeRecipientChannel: () => HpkeRecipientChannel,
+  HpkeRecipientCreationResult: () => HpkeRecipientCreationResult,
+  HpkeSenderChannel: () => HpkeSenderChannel,
+  HpkeSenderCreationResult: () => HpkeSenderCreationResult,
   IdentityKeys: () => IdentityKeys,
   InboundCreationResult: () => InboundCreationResult,
   InboundGroupSession: () => InboundGroupSession,
@@ -41284,6 +41511,9 @@ __export(matrix_sdk_crypto_wasm_bg_exports, {
   Tracing: () => Tracing,
   TrustRequirement: () => TrustRequirement,
   UTDToDeviceEvent: () => UTDToDeviceEvent,
+  UncommittedCrossSigningReset: () => UncommittedCrossSigningReset,
+  UnidirectionalRecipientChannel: () => UnidirectionalRecipientChannel,
+  UnidirectionalSenderChannel: () => UnidirectionalSenderChannel,
   UploadSigningKeysRequest: () => UploadSigningKeysRequest,
   UserDevices: () => UserDevices,
   UserId: () => UserId,
@@ -41291,184 +41521,185 @@ __export(matrix_sdk_crypto_wasm_bg_exports, {
   VerificationRequest: () => VerificationRequest,
   VerificationRequestPhase: () => VerificationRequestPhase,
   Versions: () => Versions,
-  __wbg_Error_67e7344beaa85059: () => __wbg_Error_67e7344beaa85059,
-  __wbg_Number_c54e7112a3fa7e3e: () => __wbg_Number_c54e7112a3fa7e3e,
+  __wbg_Error_208446807d0d1e30: () => __wbg_Error_208446807d0d1e30,
+  __wbg_Number_ff192a72a0dcdf6d: () => __wbg_Number_ff192a72a0dcdf6d,
   __wbg_String_8564e559799eccda: () => __wbg_String_8564e559799eccda,
-  __wbg_Window_241244be8c9776c1: () => __wbg_Window_241244be8c9776c1,
-  __wbg_WorkerGlobalScope_8623a7c9030fbce2: () => __wbg_WorkerGlobalScope_8623a7c9030fbce2,
-  __wbg___wbindgen_bigint_get_as_i64_b482365c149396c8: () => __wbg___wbindgen_bigint_get_as_i64_b482365c149396c8,
-  __wbg___wbindgen_boolean_get_7a12af2b3f899c5a: () => __wbg___wbindgen_boolean_get_7a12af2b3f899c5a,
-  __wbg___wbindgen_debug_string_0e68cf47c9cbd9b0: () => __wbg___wbindgen_debug_string_0e68cf47c9cbd9b0,
-  __wbg___wbindgen_in_50072d4d6e45c193: () => __wbg___wbindgen_in_50072d4d6e45c193,
-  __wbg___wbindgen_is_bigint_60fc0336cb14f5d7: () => __wbg___wbindgen_is_bigint_60fc0336cb14f5d7,
-  __wbg___wbindgen_is_function_fcda5e3902d732fe: () => __wbg___wbindgen_is_function_fcda5e3902d732fe,
-  __wbg___wbindgen_is_null_5160b3e381865372: () => __wbg___wbindgen_is_null_5160b3e381865372,
-  __wbg___wbindgen_is_object_edb6b15aa3afe12e: () => __wbg___wbindgen_is_object_edb6b15aa3afe12e,
-  __wbg___wbindgen_is_string_c4f7cb494a2a21f1: () => __wbg___wbindgen_is_string_c4f7cb494a2a21f1,
-  __wbg___wbindgen_is_undefined_8c687d0b90d5b524: () => __wbg___wbindgen_is_undefined_8c687d0b90d5b524,
-  __wbg___wbindgen_jsval_eq_9fdcd3c0a860dd3b: () => __wbg___wbindgen_jsval_eq_9fdcd3c0a860dd3b,
-  __wbg___wbindgen_jsval_loose_eq_3c30021c243b64cd: () => __wbg___wbindgen_jsval_loose_eq_3c30021c243b64cd,
-  __wbg___wbindgen_number_get_1dc732b810cb937c: () => __wbg___wbindgen_number_get_1dc732b810cb937c,
-  __wbg___wbindgen_string_get_92ab86bb19cbc12f: () => __wbg___wbindgen_string_get_92ab86bb19cbc12f,
-  __wbg___wbindgen_throw_5d9e815e6fdf150f: () => __wbg___wbindgen_throw_5d9e815e6fdf150f,
-  __wbg__wbg_cb_unref_997e73d32238e655: () => __wbg__wbg_cb_unref_997e73d32238e655,
-  __wbg_abort_f692a110ee403014: () => __wbg_abort_f692a110ee403014,
-  __wbg_add_410a1a7101375ac7: () => __wbg_add_410a1a7101375ac7,
-  __wbg_add_8a5c57dd2c815678: () => __wbg_add_8a5c57dd2c815678,
-  __wbg_at_157886d40f709ae7: () => __wbg_at_157886d40f709ae7,
+  __wbg_Window_07fa34a29239c63c: () => __wbg_Window_07fa34a29239c63c,
+  __wbg_WorkerGlobalScope_90e4165658dde35e: () => __wbg_WorkerGlobalScope_90e4165658dde35e,
+  __wbg___wbindgen_bigint_get_as_i64_11da4b52cd0aedef: () => __wbg___wbindgen_bigint_get_as_i64_11da4b52cd0aedef,
+  __wbg___wbindgen_boolean_get_4f1baf9a00be3c74: () => __wbg___wbindgen_boolean_get_4f1baf9a00be3c74,
+  __wbg___wbindgen_debug_string_f249a2a76caa9a55: () => __wbg___wbindgen_debug_string_f249a2a76caa9a55,
+  __wbg___wbindgen_in_3f58a9d3b3a7eed2: () => __wbg___wbindgen_in_3f58a9d3b3a7eed2,
+  __wbg___wbindgen_is_bigint_5fa10641e039d3ef: () => __wbg___wbindgen_is_bigint_5fa10641e039d3ef,
+  __wbg___wbindgen_is_function_741ff2bb612836f5: () => __wbg___wbindgen_is_function_741ff2bb612836f5,
+  __wbg___wbindgen_is_null_c22311b1cc228e3a: () => __wbg___wbindgen_is_null_c22311b1cc228e3a,
+  __wbg___wbindgen_is_object_8b968c3ab8e96595: () => __wbg___wbindgen_is_object_8b968c3ab8e96595,
+  __wbg___wbindgen_is_string_fc456fee5d3317de: () => __wbg___wbindgen_is_string_fc456fee5d3317de,
+  __wbg___wbindgen_is_undefined_be5b34249ff1fc15: () => __wbg___wbindgen_is_undefined_be5b34249ff1fc15,
+  __wbg___wbindgen_jsval_eq_38d7bfbe4cc84039: () => __wbg___wbindgen_jsval_eq_38d7bfbe4cc84039,
+  __wbg___wbindgen_jsval_loose_eq_b2f214e2e4b30e36: () => __wbg___wbindgen_jsval_loose_eq_b2f214e2e4b30e36,
+  __wbg___wbindgen_number_get_934b640d0889af78: () => __wbg___wbindgen_number_get_934b640d0889af78,
+  __wbg___wbindgen_string_get_7ce8eee7fd327545: () => __wbg___wbindgen_string_get_7ce8eee7fd327545,
+  __wbg___wbindgen_throw_4c88d8bf264fd984: () => __wbg___wbindgen_throw_4c88d8bf264fd984,
+  __wbg__wbg_cb_unref_09736879a3f67559: () => __wbg__wbg_cb_unref_09736879a3f67559,
+  __wbg_abort_75a93bc755ef5425: () => __wbg_abort_75a93bc755ef5425,
+  __wbg_add_7e9bd3b787a1cfb0: () => __wbg_add_7e9bd3b787a1cfb0,
+  __wbg_add_c133d31369f0ece2: () => __wbg_add_c133d31369f0ece2,
+  __wbg_at_3e5065dbded96e2e: () => __wbg_at_3e5065dbded96e2e,
   __wbg_backupkeys_new: () => __wbg_backupkeys_new,
-  __wbg_bound_b651b81f2b3f6e0d: () => __wbg_bound_b651b81f2b3f6e0d,
-  __wbg_call_269c5566fbede3eb: () => __wbg_call_269c5566fbede3eb,
-  __wbg_call_6bcf8d3e20937e46: () => __wbg_call_6bcf8d3e20937e46,
-  __wbg_call_7bbd9cceba9949ad: () => __wbg_call_7bbd9cceba9949ad,
-  __wbg_call_c1ad1cb1b78e8130: () => __wbg_call_c1ad1cb1b78e8130,
-  __wbg_clearTimeout_3629d6209dfcc46e: () => __wbg_clearTimeout_3629d6209dfcc46e,
-  __wbg_clear_dec40bfb446d8509: () => __wbg_clear_dec40bfb446d8509,
-  __wbg_close_39a0adee471336e2: () => __wbg_close_39a0adee471336e2,
-  __wbg_code_0589939084228780: () => __wbg_code_0589939084228780,
-  __wbg_commit_ebd6d9676954e0d2: () => __wbg_commit_ebd6d9676954e0d2,
-  __wbg_continue_b8815fef7aa0b75d: () => __wbg_continue_b8815fef7aa0b75d,
-  __wbg_count_5d61922deb1f5d47: () => __wbg_count_5d61922deb1f5d47,
-  __wbg_count_8638a559df36f5af: () => __wbg_count_8638a559df36f5af,
-  __wbg_createIndex_9f1f61554a67494f: () => __wbg_createIndex_9f1f61554a67494f,
-  __wbg_createIndex_a953caa8cbe1f450: () => __wbg_createIndex_a953caa8cbe1f450,
-  __wbg_createObjectStore_615d9f80ee29af47: () => __wbg_createObjectStore_615d9f80ee29af47,
+  __wbg_bound_342c3f3a09345adb: () => __wbg_bound_342c3f3a09345adb,
+  __wbg_call_275b78b3b6520b92: () => __wbg_call_275b78b3b6520b92,
+  __wbg_call_40b008ba32f73991: () => __wbg_call_40b008ba32f73991,
+  __wbg_call_a410eb4b59ed5965: () => __wbg_call_a410eb4b59ed5965,
+  __wbg_call_fc92fee6137d452d: () => __wbg_call_fc92fee6137d452d,
+  __wbg_clearTimeout_122249a6036df0eb: () => __wbg_clearTimeout_122249a6036df0eb,
+  __wbg_clear_507b74bbfa06114d: () => __wbg_clear_507b74bbfa06114d,
+  __wbg_close_70d38255291ae4c8: () => __wbg_close_70d38255291ae4c8,
+  __wbg_code_5e0bc002c38697e5: () => __wbg_code_5e0bc002c38697e5,
+  __wbg_commit_ab1840683155284a: () => __wbg_commit_ab1840683155284a,
+  __wbg_continue_f3fd6e38b5fffdad: () => __wbg_continue_f3fd6e38b5fffdad,
+  __wbg_count_055123cf8c14abbd: () => __wbg_count_055123cf8c14abbd,
+  __wbg_count_e2319028fdda4bd5: () => __wbg_count_e2319028fdda4bd5,
+  __wbg_createIndex_40dc5bd2e5a23975: () => __wbg_createIndex_40dc5bd2e5a23975,
+  __wbg_createIndex_b013acc42b756c6b: () => __wbg_createIndex_b013acc42b756c6b,
+  __wbg_createObjectStore_f7cf854ebb8a2b7f: () => __wbg_createObjectStore_f7cf854ebb8a2b7f,
   __wbg_crosssigningbootstraprequests_new: () => __wbg_crosssigningbootstraprequests_new,
   __wbg_crosssigningkeyexport_new: () => __wbg_crosssigningkeyexport_new,
   __wbg_crosssigningstatus_new: () => __wbg_crosssigningstatus_new,
-  __wbg_crypto_38df2bab126b63dc: () => __wbg_crypto_38df2bab126b63dc,
-  __wbg_debug_2c140c53c812db8c: () => __wbg_debug_2c140c53c812db8c,
-  __wbg_debug_eb092a10b3338acb: () => __wbg_debug_eb092a10b3338acb,
+  __wbg_crypto_23f565a907d30078: () => __wbg_crypto_23f565a907d30078,
+  __wbg_debug_29e5044b8c3730bb: () => __wbg_debug_29e5044b8c3730bb,
+  __wbg_debug_6f5ad93c631d0a6f: () => __wbg_debug_6f5ad93c631d0a6f,
   __wbg_decryptedroomevent_new: () => __wbg_decryptedroomevent_new,
   __wbg_decryptedtodeviceevent_new: () => __wbg_decryptedtodeviceevent_new,
   __wbg_dehydrateddevice_new: () => __wbg_dehydrateddevice_new,
   __wbg_dehydrateddevicekey_new: () => __wbg_dehydrateddevicekey_new,
-  __wbg_deleteObjectStore_b2ab76420e1c3a1f: () => __wbg_deleteObjectStore_b2ab76420e1c3a1f,
-  __wbg_delete_8f4a65ee3c10958c: () => __wbg_delete_8f4a65ee3c10958c,
-  __wbg_delete_c66e14397c562c32: () => __wbg_delete_c66e14397c562c32,
+  __wbg_deleteObjectStore_e6e047655c2a2021: () => __wbg_deleteObjectStore_e6e047655c2a2021,
+  __wbg_delete_6fb8a5a31e020bfb: () => __wbg_delete_6fb8a5a31e020bfb,
+  __wbg_delete_a1677b105dc0626e: () => __wbg_delete_a1677b105dc0626e,
   __wbg_device_new: () => __wbg_device_new,
   __wbg_deviceid_new: () => __wbg_deviceid_new,
   __wbg_devicekey_new: () => __wbg_devicekey_new,
   __wbg_devicekeyid_new: () => __wbg_devicekeyid_new,
-  __wbg_done_cffed884d87aa22e: () => __wbg_done_cffed884d87aa22e,
+  __wbg_done_57e08d0be6e30c02: () => __wbg_done_57e08d0be6e30c02,
   __wbg_emoji_new: () => __wbg_emoji_new,
   __wbg_encryptedattachment_new: () => __wbg_encryptedattachment_new,
   __wbg_encryptioninfo_new: () => __wbg_encryptioninfo_new,
-  __wbg_entries_20b9608d57d8ddd6: () => __wbg_entries_20b9608d57d8ddd6,
-  __wbg_entries_972a87586902cf87: () => __wbg_entries_972a87586902cf87,
-  __wbg_error_64279b5bdc7324ac: () => __wbg_error_64279b5bdc7324ac,
-  __wbg_error_756c5934221e6fee: () => __wbg_error_756c5934221e6fee,
+  __wbg_entries_54196278ac45dd71: () => __wbg_entries_54196278ac45dd71,
+  __wbg_entries_7bb1459bd9b5c2b9: () => __wbg_entries_7bb1459bd9b5c2b9,
+  __wbg_error_029b9735617abe23: () => __wbg_error_029b9735617abe23,
+  __wbg_error_1f54ffe579e04748: () => __wbg_error_1f54ffe579e04748,
   __wbg_error_757e9472f8410341: () => __wbg_error_757e9472f8410341,
-  __wbg_error_f3117e880388aeb3: () => __wbg_error_f3117e880388aeb3,
-  __wbg_from_a39669ce566077da: () => __wbg_from_a39669ce566077da,
-  __wbg_getAllKeys_6ab0d073434d8877: () => __wbg_getAllKeys_6ab0d073434d8877,
-  __wbg_getAllKeys_7447eb3144e0ab86: () => __wbg_getAllKeys_7447eb3144e0ab86,
-  __wbg_getAll_2437333369ac1277: () => __wbg_getAll_2437333369ac1277,
-  __wbg_getAll_58414036eab7517d: () => __wbg_getAll_58414036eab7517d,
-  __wbg_getAll_81779f44fd1012a2: () => __wbg_getAll_81779f44fd1012a2,
-  __wbg_getAll_ce8eae0b0dc1a13d: () => __wbg_getAll_ce8eae0b0dc1a13d,
-  __wbg_getRandomValues_436a51d0629d84e1: () => __wbg_getRandomValues_436a51d0629d84e1,
-  __wbg_getRandomValues_a678b7300e8ed57f: () => __wbg_getRandomValues_a678b7300e8ed57f,
-  __wbg_getRandomValues_c44a50d8cfdaebeb: () => __wbg_getRandomValues_c44a50d8cfdaebeb,
-  __wbg_getTime_65922ba0b59d55a7: () => __wbg_getTime_65922ba0b59d55a7,
-  __wbg_get_0f0414f3a633bc89: () => __wbg_get_0f0414f3a633bc89,
-  __wbg_get_6cf5a4d4d8ad3c5a: () => __wbg_get_6cf5a4d4d8ad3c5a,
-  __wbg_get_989d0a1309644f2b: () => __wbg_get_989d0a1309644f2b,
-  __wbg_get_a1a386ee18563120: () => __wbg_get_a1a386ee18563120,
-  __wbg_get_b1f0ab13c737f856: () => __wbg_get_b1f0ab13c737f856,
-  __wbg_get_unchecked_363572bdd397d473: () => __wbg_get_unchecked_363572bdd397d473,
-  __wbg_get_with_ref_key_6412cf3094599694: () => __wbg_get_with_ref_key_6412cf3094599694,
-  __wbg_global_94a489d2e6a0c5fd: () => __wbg_global_94a489d2e6a0c5fd,
+  __wbg_error_d1fc0193610e0e39: () => __wbg_error_d1fc0193610e0e39,
+  __wbg_from_eac91875c8a5ffa4: () => __wbg_from_eac91875c8a5ffa4,
+  __wbg_getAllKeys_60c555bbca75b952: () => __wbg_getAllKeys_60c555bbca75b952,
+  __wbg_getAllKeys_f22cbedeec86b411: () => __wbg_getAllKeys_f22cbedeec86b411,
+  __wbg_getAll_7c588d26e2a82148: () => __wbg_getAll_7c588d26e2a82148,
+  __wbg_getAll_a796ae61defb3c7f: () => __wbg_getAll_a796ae61defb3c7f,
+  __wbg_getAll_c05b5d2b3a6c4683: () => __wbg_getAll_c05b5d2b3a6c4683,
+  __wbg_getAll_fd2f81391609135a: () => __wbg_getAll_fd2f81391609135a,
+  __wbg_getRandomValues_01076ebaa66264dc: () => __wbg_getRandomValues_01076ebaa66264dc,
+  __wbg_getRandomValues_2dd18d196cda08aa: () => __wbg_getRandomValues_2dd18d196cda08aa,
+  __wbg_getRandomValues_d2908e0b99612b91: () => __wbg_getRandomValues_d2908e0b99612b91,
+  __wbg_getTime_edc91481cbc4cd78: () => __wbg_getTime_edc91481cbc4cd78,
+  __wbg_get_2080c49015e35254: () => __wbg_get_2080c49015e35254,
+  __wbg_get_3e7d0feae205d645: () => __wbg_get_3e7d0feae205d645,
+  __wbg_get_4fb2239603ad3127: () => __wbg_get_4fb2239603ad3127,
+  __wbg_get_635eea311fa1a291: () => __wbg_get_635eea311fa1a291,
+  __wbg_get_d7176cfb76d71114: () => __wbg_get_d7176cfb76d71114,
+  __wbg_get_unchecked_e6325ad374eff861: () => __wbg_get_unchecked_e6325ad374eff861,
+  __wbg_get_with_ref_key_fc601247060b7204: () => __wbg_get_with_ref_key_fc601247060b7204,
+  __wbg_global_8aaedc2216e5560c: () => __wbg_global_8aaedc2216e5560c,
   __wbg_inboundgroupsession_new: () => __wbg_inboundgroupsession_new,
-  __wbg_index_1194cffffe28f207: () => __wbg_index_1194cffffe28f207,
-  __wbg_indexedDB_2d959d90beb14c29: () => __wbg_indexedDB_2d959d90beb14c29,
-  __wbg_indexedDB_47c354eb27472a00: () => __wbg_indexedDB_47c354eb27472a00,
-  __wbg_indexedDB_803e27668e681433: () => __wbg_indexedDB_803e27668e681433,
-  __wbg_info_a02f699f5146f019: () => __wbg_info_a02f699f5146f019,
-  __wbg_info_f25c01bee103395d: () => __wbg_info_f25c01bee103395d,
-  __wbg_instanceof_ArrayBuffer_d4ff01f8247925ae: () => __wbg_instanceof_ArrayBuffer_d4ff01f8247925ae,
-  __wbg_instanceof_CursorSys_383984afc1fa1bbc: () => __wbg_instanceof_CursorSys_383984afc1fa1bbc,
-  __wbg_instanceof_DomException_ef94c1e709e3e062: () => __wbg_instanceof_DomException_ef94c1e709e3e062,
-  __wbg_instanceof_Error_fe6fa771c78ee4cf: () => __wbg_instanceof_Error_fe6fa771c78ee4cf,
-  __wbg_instanceof_IdbCursor_29bd78c892b0cd1b: () => __wbg_instanceof_IdbCursor_29bd78c892b0cd1b,
-  __wbg_instanceof_IdbDatabase_ae33ffa3aa7692d2: () => __wbg_instanceof_IdbDatabase_ae33ffa3aa7692d2,
-  __wbg_instanceof_IdbOpenDbRequest_02e2ab03818fe24d: () => __wbg_instanceof_IdbOpenDbRequest_02e2ab03818fe24d,
-  __wbg_instanceof_IdbRequest_a43e52936679d71f: () => __wbg_instanceof_IdbRequest_a43e52936679d71f,
-  __wbg_instanceof_Map_1ff6a2b54c899f0d: () => __wbg_instanceof_Map_1ff6a2b54c899f0d,
-  __wbg_instanceof_Promise_f6320f682f582ddf: () => __wbg_instanceof_Promise_f6320f682f582ddf,
-  __wbg_instanceof_Uint8Array_598adc0fef426aa8: () => __wbg_instanceof_Uint8Array_598adc0fef426aa8,
+  __wbg_index_2e86e1bb441793d5: () => __wbg_index_2e86e1bb441793d5,
+  __wbg_indexedDB_1b567955abab7bb0: () => __wbg_indexedDB_1b567955abab7bb0,
+  __wbg_indexedDB_26307da63b55488b: () => __wbg_indexedDB_26307da63b55488b,
+  __wbg_indexedDB_63767c680dadc9a7: () => __wbg_indexedDB_63767c680dadc9a7,
+  __wbg_info_055d37e491ed44c6: () => __wbg_info_055d37e491ed44c6,
+  __wbg_info_ef9e889444913d2f: () => __wbg_info_ef9e889444913d2f,
+  __wbg_instanceof_ArrayBuffer_12cdaa4161423e6b: () => __wbg_instanceof_ArrayBuffer_12cdaa4161423e6b,
+  __wbg_instanceof_CursorSys_c7c8e78d3fc80edb: () => __wbg_instanceof_CursorSys_c7c8e78d3fc80edb,
+  __wbg_instanceof_DomException_b0152473e22fa2bf: () => __wbg_instanceof_DomException_b0152473e22fa2bf,
+  __wbg_instanceof_Error_74e3cca0c4a69161: () => __wbg_instanceof_Error_74e3cca0c4a69161,
+  __wbg_instanceof_IdbCursor_3ce1d10ae0ff0d98: () => __wbg_instanceof_IdbCursor_3ce1d10ae0ff0d98,
+  __wbg_instanceof_IdbDatabase_3fd78b576d374c8e: () => __wbg_instanceof_IdbDatabase_3fd78b576d374c8e,
+  __wbg_instanceof_IdbOpenDbRequest_302eb3a40ed4cc32: () => __wbg_instanceof_IdbOpenDbRequest_302eb3a40ed4cc32,
+  __wbg_instanceof_IdbRequest_b569d50ff3c32e39: () => __wbg_instanceof_IdbRequest_b569d50ff3c32e39,
+  __wbg_instanceof_Map_0b4fc8b62e73f163: () => __wbg_instanceof_Map_0b4fc8b62e73f163,
+  __wbg_instanceof_Promise_59148c6049d0e3a0: () => __wbg_instanceof_Promise_59148c6049d0e3a0,
+  __wbg_instanceof_Uint8Array_d7aeb0dcb3108fea: () => __wbg_instanceof_Uint8Array_d7aeb0dcb3108fea,
   __wbg_invalidtodeviceevent_new: () => __wbg_invalidtodeviceevent_new,
-  __wbg_isArray_5674713bb7b79043: () => __wbg_isArray_5674713bb7b79043,
-  __wbg_isArray_ce01375355c1ee4b: () => __wbg_isArray_ce01375355c1ee4b,
-  __wbg_isSafeInteger_8f51c743827d1ec5: () => __wbg_isSafeInteger_8f51c743827d1ec5,
-  __wbg_item_6897d8c7b5343cb5: () => __wbg_item_6897d8c7b5343cb5,
-  __wbg_iterator_22ddeb808cf55a6f: () => __wbg_iterator_22ddeb808cf55a6f,
-  __wbg_key_cbf07e72de8fe203: () => __wbg_key_cbf07e72de8fe203,
+  __wbg_isArray_181eee9e42397260: () => __wbg_isArray_181eee9e42397260,
+  __wbg_isArray_bcf1376d0d732d08: () => __wbg_isArray_bcf1376d0d732d08,
+  __wbg_isSafeInteger_1a35ba4d31e71d38: () => __wbg_isSafeInteger_1a35ba4d31e71d38,
+  __wbg_item_36ddcb6117fb7532: () => __wbg_item_36ddcb6117fb7532,
+  __wbg_iterator_e4c5e8f68ada7b58: () => __wbg_iterator_e4c5e8f68ada7b58,
+  __wbg_key_6e6cd11010a229d7: () => __wbg_key_6e6cd11010a229d7,
   __wbg_keysbackuprequest_new: () => __wbg_keysbackuprequest_new,
   __wbg_keysclaimrequest_new: () => __wbg_keysclaimrequest_new,
   __wbg_keysqueryrequest_new: () => __wbg_keysqueryrequest_new,
   __wbg_keysuploadrequest_new: () => __wbg_keysuploadrequest_new,
-  __wbg_length_31bdaf014f5fbde2: () => __wbg_length_31bdaf014f5fbde2,
-  __wbg_length_4e1adc0d42e23620: () => __wbg_length_4e1adc0d42e23620,
-  __wbg_length_ff98c95d19109ba4: () => __wbg_length_ff98c95d19109ba4,
-  __wbg_lowerBound_9c881ff10d3043b1: () => __wbg_lowerBound_9c881ff10d3043b1,
+  __wbg_length_186163212ffe79c3: () => __wbg_length_186163212ffe79c3,
+  __wbg_length_1e6e6766bd656de2: () => __wbg_length_1e6e6766bd656de2,
+  __wbg_length_b03a0fabb109b1e9: () => __wbg_length_b03a0fabb109b1e9,
+  __wbg_lowerBound_1d3efa163ac6dcce: () => __wbg_lowerBound_1d3efa163ac6dcce,
   __wbg_maybesignature_new: () => __wbg_maybesignature_new,
   __wbg_megolmdecryptionerror_new: () => __wbg_megolmdecryptionerror_new,
-  __wbg_message_1cbc5bc03dcf1dee: () => __wbg_message_1cbc5bc03dcf1dee,
-  __wbg_message_d6ab3d8a5aedce1c: () => __wbg_message_d6ab3d8a5aedce1c,
-  __wbg_msCrypto_bd5a034af96bcba6: () => __wbg_msCrypto_bd5a034af96bcba6,
-  __wbg_name_7c7adff93f0cf4a3: () => __wbg_name_7c7adff93f0cf4a3,
-  __wbg_new_180f1022bb6ee517: () => __wbg_new_180f1022bb6ee517,
-  __wbg_new_1da3429bc3c4541c: () => __wbg_new_1da3429bc3c4541c,
-  __wbg_new_227d7c05414eb861: () => __wbg_new_227d7c05414eb861,
-  __wbg_new_5d3e59ef841aa96f: () => __wbg_new_5d3e59ef841aa96f,
-  __wbg_new_8d36e20aa758e411: () => __wbg_new_8d36e20aa758e411,
-  __wbg_new_8f72ed7c652bf5a2: () => __wbg_new_8f72ed7c652bf5a2,
-  __wbg_new_a32a1ab6c6655abe: () => __wbg_new_a32a1ab6c6655abe,
-  __wbg_new_bebc3f4757acf305: () => __wbg_new_bebc3f4757acf305,
-  __wbg_new_ffa92086ea89f79c: () => __wbg_new_ffa92086ea89f79c,
-  __wbg_new_from_slice_4ee02165f9de919e: () => __wbg_new_from_slice_4ee02165f9de919e,
-  __wbg_new_typed_6f8b0d724fe26c07: () => __wbg_new_typed_6f8b0d724fe26c07,
-  __wbg_new_with_length_5ffeddb9d9fbb96f: () => __wbg_new_with_length_5ffeddb9d9fbb96f,
-  __wbg_new_with_length_ac9c609232fb2d1d: () => __wbg_new_with_length_ac9c609232fb2d1d,
-  __wbg_next_95053e306b1c3aed: () => __wbg_next_95053e306b1c3aed,
-  __wbg_next_f31ecb8646d2c605: () => __wbg_next_f31ecb8646d2c605,
-  __wbg_node_84ea875411254db1: () => __wbg_node_84ea875411254db1,
-  __wbg_now_d1fb6650485d7f3e: () => __wbg_now_d1fb6650485d7f3e,
+  __wbg_message_43d8c8f1d543a349: () => __wbg_message_43d8c8f1d543a349,
+  __wbg_message_fc58bc095885b5e5: () => __wbg_message_fc58bc095885b5e5,
+  __wbg_msCrypto_d5f06fad6bf1409b: () => __wbg_msCrypto_d5f06fad6bf1409b,
+  __wbg_name_5ecb2c32e31d2668: () => __wbg_name_5ecb2c32e31d2668,
+  __wbg_name_7d5a865f2ff82e44: () => __wbg_name_7d5a865f2ff82e44,
+  __wbg_new_13de428334042d26: () => __wbg_new_13de428334042d26,
+  __wbg_new_37eb45aaf5eeb820: () => __wbg_new_37eb45aaf5eeb820,
+  __wbg_new_3e95cd7386bb9a6c: () => __wbg_new_3e95cd7386bb9a6c,
+  __wbg_new_605dcf5f05f590ff: () => __wbg_new_605dcf5f05f590ff,
+  __wbg_new_7075786089b89c5e: () => __wbg_new_7075786089b89c5e,
+  __wbg_new_787b9fb330d55d78: () => __wbg_new_787b9fb330d55d78,
+  __wbg_new_ba40181b3f24ac80: () => __wbg_new_ba40181b3f24ac80,
+  __wbg_new_bb74001155cb8ca8: () => __wbg_new_bb74001155cb8ca8,
+  __wbg_new_cd4348290afae586: () => __wbg_new_cd4348290afae586,
+  __wbg_new_from_slice_b8daf545a41c6aa0: () => __wbg_new_from_slice_b8daf545a41c6aa0,
+  __wbg_new_typed_e09da9dae6ee5935: () => __wbg_new_typed_e09da9dae6ee5935,
+  __wbg_new_with_length_01b143a7e5dd5a3e: () => __wbg_new_with_length_01b143a7e5dd5a3e,
+  __wbg_new_with_length_24161050e5bc0bf4: () => __wbg_new_with_length_24161050e5bc0bf4,
+  __wbg_next_178c1651c11432b3: () => __wbg_next_178c1651c11432b3,
+  __wbg_next_af5ac6a08bb0a717: () => __wbg_next_af5ac6a08bb0a717,
+  __wbg_node_86166ff8ce1f2002: () => __wbg_node_86166ff8ce1f2002,
+  __wbg_now_463ac581d2fc7ea3: () => __wbg_now_463ac581d2fc7ea3,
   __wbg_now_e7c6795a7f81e10f: () => __wbg_now_e7c6795a7f81e10f,
-  __wbg_objectStoreNames_0d5b2223ea497c57: () => __wbg_objectStoreNames_0d5b2223ea497c57,
-  __wbg_objectStore_54d81e3f83434edc: () => __wbg_objectStore_54d81e3f83434edc,
-  __wbg_oldVersion_bb3dbfcb7fa0f143: () => __wbg_oldVersion_bb3dbfcb7fa0f143,
+  __wbg_objectStoreNames_2b913d9b7111553d: () => __wbg_objectStoreNames_2b913d9b7111553d,
+  __wbg_objectStore_a2b5ae038954c7ba: () => __wbg_objectStore_a2b5ae038954c7ba,
+  __wbg_oldVersion_c9664e93ad7fc373: () => __wbg_oldVersion_c9664e93ad7fc373,
   __wbg_olmmachine_new: () => __wbg_olmmachine_new,
-  __wbg_openCursor_0dd2dcacbef4f54c: () => __wbg_openCursor_0dd2dcacbef4f54c,
-  __wbg_openCursor_5da5b1efa49865f1: () => __wbg_openCursor_5da5b1efa49865f1,
-  __wbg_openCursor_7c6d6688eed62e99: () => __wbg_openCursor_7c6d6688eed62e99,
-  __wbg_open_56eb9bc2b4228b89: () => __wbg_open_56eb9bc2b4228b89,
-  __wbg_open_bdaea92fb1357c10: () => __wbg_open_bdaea92fb1357c10,
+  __wbg_openCursor_38116078b165e7e2: () => __wbg_openCursor_38116078b165e7e2,
+  __wbg_openCursor_51d29a845db79e58: () => __wbg_openCursor_51d29a845db79e58,
+  __wbg_openCursor_e4d631a4d47979df: () => __wbg_openCursor_e4d631a4d47979df,
+  __wbg_open_0b7832f51fde5a5f: () => __wbg_open_0b7832f51fde5a5f,
+  __wbg_open_76c6f562f13bdcfd: () => __wbg_open_76c6f562f13bdcfd,
   __wbg_otheruseridentity_new: () => __wbg_otheruseridentity_new,
   __wbg_ownuseridentity_new: () => __wbg_ownuseridentity_new,
-  __wbg_parse_6937a9050adfb0e1: () => __wbg_parse_6937a9050adfb0e1,
-  __wbg_performance_3fcf6e32a7e1ed0a: () => __wbg_performance_3fcf6e32a7e1ed0a,
+  __wbg_parse_c3f72b5a24f83c01: () => __wbg_parse_c3f72b5a24f83c01,
+  __wbg_performance_7e4e4494fdc9d07a: () => __wbg_performance_7e4e4494fdc9d07a,
   __wbg_pickledinboundgroupsession_unwrap: () => __wbg_pickledinboundgroupsession_unwrap,
   __wbg_pickledsession_unwrap: () => __wbg_pickledsession_unwrap,
   __wbg_plaintexttodeviceevent_new: () => __wbg_plaintexttodeviceevent_new,
-  __wbg_process_44c7a14e11e9f69e: () => __wbg_process_44c7a14e11e9f69e,
-  __wbg_prototypesetcall_a5476dff29f70ae5: () => __wbg_prototypesetcall_a5476dff29f70ae5,
-  __wbg_prototypesetcall_ae9f5e7459250748: () => __wbg_prototypesetcall_ae9f5e7459250748,
-  __wbg_push_bfdf956ba476f65b: () => __wbg_push_bfdf956ba476f65b,
-  __wbg_put_7d52c69d9da5ab22: () => __wbg_put_7d52c69d9da5ab22,
+  __wbg_process_91f425a63f58e399: () => __wbg_process_91f425a63f58e399,
+  __wbg_prototypesetcall_13162965d1fe7aa3: () => __wbg_prototypesetcall_13162965d1fe7aa3,
+  __wbg_prototypesetcall_e760fe902661189e: () => __wbg_prototypesetcall_e760fe902661189e,
+  __wbg_push_c9f4893fc209f768: () => __wbg_push_c9f4893fc209f768,
+  __wbg_put_45e63ad2e48de8d7: () => __wbg_put_45e63ad2e48de8d7,
   __wbg_putdehydrateddevicerequest_new: () => __wbg_putdehydrateddevicerequest_new,
   __wbg_qr_new: () => __wbg_qr_new,
-  __wbg_queueMicrotask_85c90f6987555d65: () => __wbg_queueMicrotask_85c90f6987555d65,
-  __wbg_queueMicrotask_f6a1fa10b81d1fc0: () => __wbg_queueMicrotask_f6a1fa10b81d1fc0,
-  __wbg_randomFillSync_6c25eac9869eb53c: () => __wbg_randomFillSync_6c25eac9869eb53c,
-  __wbg_readyState_4f74e29bb400e81e: () => __wbg_readyState_4f74e29bb400e81e,
+  __wbg_queueMicrotask_1e8503a8a690f0a3: () => __wbg_queueMicrotask_1e8503a8a690f0a3,
+  __wbg_queueMicrotask_4a1a4d8dd332373b: () => __wbg_queueMicrotask_4a1a4d8dd332373b,
+  __wbg_randomFillSync_34b023059e3363de: () => __wbg_randomFillSync_34b023059e3363de,
+  __wbg_readyState_b4dcdb879aa432f4: () => __wbg_readyState_b4dcdb879aa432f4,
   __wbg_rehydrateddevice_new: () => __wbg_rehydrateddevice_new,
-  __wbg_request_64abeba15a72c084: () => __wbg_request_64abeba15a72c084,
-  __wbg_request_72a78988f2edecad: () => __wbg_request_72a78988f2edecad,
-  __wbg_require_b4edbdcf3e2a1ef0: () => __wbg_require_b4edbdcf3e2a1ef0,
-  __wbg_resolve_35ec7e0c6af4c82c: () => __wbg_resolve_35ec7e0c6af4c82c,
-  __wbg_result_1ee542654b519ece: () => __wbg_result_1ee542654b519ece,
+  __wbg_request_381b2b1ec16a3abd: () => __wbg_request_381b2b1ec16a3abd,
+  __wbg_request_85a1c5877f6db719: () => __wbg_request_85a1c5877f6db719,
+  __wbg_require_9a7d8cc2e1d275c0: () => __wbg_require_9a7d8cc2e1d275c0,
+  __wbg_resolve_dbf78ab4942478b0: () => __wbg_resolve_dbf78ab4942478b0,
+  __wbg_result_11a492b710594c52: () => __wbg_result_11a492b710594c52,
   __wbg_roomid_unwrap: () => __wbg_roomid_unwrap,
   __wbg_roomkeycounts_new: () => __wbg_roomkeycounts_new,
   __wbg_roomkeyimportresult_new: () => __wbg_roomkeyimportresult_new,
@@ -41479,54 +41710,58 @@ __export(matrix_sdk_crypto_wasm_bg_exports, {
   __wbg_roomsettings_new: () => __wbg_roomsettings_new,
   __wbg_sas_new: () => __wbg_sas_new,
   __wbg_secretsbundle_new: () => __wbg_secretsbundle_new,
-  __wbg_setTimeout_56bcdccbad22fd44: () => __wbg_setTimeout_56bcdccbad22fd44,
-  __wbg_set_0488601468e80715: () => __wbg_set_0488601468e80715,
-  __wbg_set_13d25b81ab403f5e: () => __wbg_set_13d25b81ab403f5e,
-  __wbg_set_6be42768c690e380: () => __wbg_set_6be42768c690e380,
-  __wbg_set_bf6dde4923b9b059: () => __wbg_set_bf6dde4923b9b059,
-  __wbg_set_onabort_1d0052c8998c83c3: () => __wbg_set_onabort_1d0052c8998c83c3,
-  __wbg_set_oncomplete_18b4816241642ed1: () => __wbg_set_oncomplete_18b4816241642ed1,
-  __wbg_set_onerror_1938848fb2ee8cc8: () => __wbg_set_onerror_1938848fb2ee8cc8,
-  __wbg_set_onerror_eddf5d542c5b47d7: () => __wbg_set_onerror_eddf5d542c5b47d7,
-  __wbg_set_onsuccess_4e8073573d1f2b4e: () => __wbg_set_onsuccess_4e8073573d1f2b4e,
-  __wbg_set_onupgradeneeded_49d6dd635034b91f: () => __wbg_set_onupgradeneeded_49d6dd635034b91f,
-  __wbg_set_unique_2cc42f748668f41d: () => __wbg_set_unique_2cc42f748668f41d,
+  __wbg_setTimeout_98d9e1ec0fa68b48: () => __wbg_setTimeout_98d9e1ec0fa68b48,
+  __wbg_set_2793479888329cb6: () => __wbg_set_2793479888329cb6,
+  __wbg_set_73c19cb1874a7da4: () => __wbg_set_73c19cb1874a7da4,
+  __wbg_set_8282f7e0d2d01336: () => __wbg_set_8282f7e0d2d01336,
+  __wbg_set_d2d33b52458e984a: () => __wbg_set_d2d33b52458e984a,
+  __wbg_set_e4b9a833d288759a: () => __wbg_set_e4b9a833d288759a,
+  __wbg_set_onabort_7ebb01d240653002: () => __wbg_set_onabort_7ebb01d240653002,
+  __wbg_set_oncomplete_0d4e18f44844f3be: () => __wbg_set_oncomplete_0d4e18f44844f3be,
+  __wbg_set_onerror_01c46f9c43941951: () => __wbg_set_onerror_01c46f9c43941951,
+  __wbg_set_onerror_d0d22f3fd04b6cdf: () => __wbg_set_onerror_d0d22f3fd04b6cdf,
+  __wbg_set_onsuccess_8fa3ed2b93e36cae: () => __wbg_set_onsuccess_8fa3ed2b93e36cae,
+  __wbg_set_onupgradeneeded_e977e06888863122: () => __wbg_set_onupgradeneeded_e977e06888863122,
+  __wbg_set_onversionchange_c2fa20847e387f80: () => __wbg_set_onversionchange_c2fa20847e387f80,
+  __wbg_set_unique_159bd0de51da86c3: () => __wbg_set_unique_159bd0de51da86c3,
   __wbg_set_wasm: () => __wbg_set_wasm,
   __wbg_signatures_new: () => __wbg_signatures_new,
   __wbg_signatureuploadrequest_new: () => __wbg_signatureuploadrequest_new,
   __wbg_signatureverification_new: () => __wbg_signatureverification_new,
-  __wbg_stack_3b0d974bbf31e44f: () => __wbg_stack_3b0d974bbf31e44f,
-  __wbg_static_accessor_GLOBAL_8eb4cd83130a11a0: () => __wbg_static_accessor_GLOBAL_8eb4cd83130a11a0,
-  __wbg_static_accessor_GLOBAL_THIS_1e7044f654e934db: () => __wbg_static_accessor_GLOBAL_THIS_1e7044f654e934db,
-  __wbg_static_accessor_SELF_d8b50611246a6d92: () => __wbg_static_accessor_SELF_d8b50611246a6d92,
-  __wbg_static_accessor_WINDOW_fd0bc376bf0f8b42: () => __wbg_static_accessor_WINDOW_fd0bc376bf0f8b42,
+  __wbg_stack_575c4e0918581b9c: () => __wbg_stack_575c4e0918581b9c,
+  __wbg_static_accessor_GLOBAL_THIS_003ee833af9699fc: () => __wbg_static_accessor_GLOBAL_THIS_003ee833af9699fc,
+  __wbg_static_accessor_GLOBAL_e4293fb22cbe77da: () => __wbg_static_accessor_GLOBAL_e4293fb22cbe77da,
+  __wbg_static_accessor_SELF_53bb20457401453d: () => __wbg_static_accessor_SELF_53bb20457401453d,
+  __wbg_static_accessor_WINDOW_b5e0810bfecb7feb: () => __wbg_static_accessor_WINDOW_b5e0810bfecb7feb,
   __wbg_storedroomkeybundledata_new: () => __wbg_storedroomkeybundledata_new,
   __wbg_storehandle_new: () => __wbg_storehandle_new,
-  __wbg_stringify_54b3d9b61602aee6: () => __wbg_stringify_54b3d9b61602aee6,
-  __wbg_subarray_1daff70dde20c145: () => __wbg_subarray_1daff70dde20c145,
-  __wbg_target_3e80dc66a5936e87: () => __wbg_target_3e80dc66a5936e87,
-  __wbg_then_7a850dae4493f353: () => __wbg_then_7a850dae4493f353,
-  __wbg_then_b830475380919203: () => __wbg_then_b830475380919203,
-  __wbg_toString_794a30e85c994f2a: () => __wbg_toString_794a30e85c994f2a,
+  __wbg_stringify_0a0fbf2ef722380a: () => __wbg_stringify_0a0fbf2ef722380a,
+  __wbg_subarray_58f388a9247ac0bb: () => __wbg_subarray_58f388a9247ac0bb,
+  __wbg_target_e5cd9c7aa87dd8df: () => __wbg_target_e5cd9c7aa87dd8df,
+  __wbg_then_656f253a5dd7d8ea: () => __wbg_then_656f253a5dd7d8ea,
+  __wbg_then_e3f7f2d365708be8: () => __wbg_then_e3f7f2d365708be8,
+  __wbg_toString_55ffdf586349746b: () => __wbg_toString_55ffdf586349746b,
   __wbg_todevicerequest_new: () => __wbg_todevicerequest_new,
-  __wbg_transaction_3019f53fe122f6c8: () => __wbg_transaction_3019f53fe122f6c8,
-  __wbg_transaction_7cc4506d6cff2b51: () => __wbg_transaction_7cc4506d6cff2b51,
-  __wbg_transaction_83426eb500ee2f91: () => __wbg_transaction_83426eb500ee2f91,
-  __wbg_transaction_a42a399637cea7ea: () => __wbg_transaction_a42a399637cea7ea,
-  __wbg_update_400214dbaa3d90bb: () => __wbg_update_400214dbaa3d90bb,
-  __wbg_upperBound_33e5eb97e0acea4d: () => __wbg_upperBound_33e5eb97e0acea4d,
+  __wbg_transaction_180c2f2e05ca3d39: () => __wbg_transaction_180c2f2e05ca3d39,
+  __wbg_transaction_a26f26d9d5badcda: () => __wbg_transaction_a26f26d9d5badcda,
+  __wbg_transaction_b9b7fcc593e3473a: () => __wbg_transaction_b9b7fcc593e3473a,
+  __wbg_transaction_f9e5d72d1bce352d: () => __wbg_transaction_f9e5d72d1bce352d,
+  __wbg_transaction_fb5a16687a15ecec: () => __wbg_transaction_fb5a16687a15ecec,
+  __wbg_uncommittedcrosssigningreset_new: () => __wbg_uncommittedcrosssigningreset_new,
+  __wbg_update_ac07597f57f87fcf: () => __wbg_update_ac07597f57f87fcf,
+  __wbg_upperBound_6d2c4c5ea226343c: () => __wbg_upperBound_6d2c4c5ea226343c,
   __wbg_userdevices_new: () => __wbg_userdevices_new,
   __wbg_userid_new: () => __wbg_userid_new,
   __wbg_userid_unwrap: () => __wbg_userid_unwrap,
   __wbg_utdtodeviceevent_new: () => __wbg_utdtodeviceevent_new,
-  __wbg_value_481b5a1bd4c573bd: () => __wbg_value_481b5a1bd4c573bd,
-  __wbg_value_c227f843d21da141: () => __wbg_value_c227f843d21da141,
-  __wbg_values_356ab3872fe9da3c: () => __wbg_values_356ab3872fe9da3c,
+  __wbg_value_e0f328965e184931: () => __wbg_value_e0f328965e184931,
+  __wbg_value_fee1bb7efea77e71: () => __wbg_value_fee1bb7efea77e71,
+  __wbg_values_77c8584c0b5a33f5: () => __wbg_values_77c8584c0b5a33f5,
   __wbg_verificationrequest_new: () => __wbg_verificationrequest_new,
-  __wbg_version_b9d21acf19fbf402: () => __wbg_version_b9d21acf19fbf402,
-  __wbg_versions_276b2795b1c6a219: () => __wbg_versions_276b2795b1c6a219,
-  __wbg_warn_3418d951bf7618d2: () => __wbg_warn_3418d951bf7618d2,
-  __wbg_warn_d3544c7814fab534: () => __wbg_warn_d3544c7814fab534,
+  __wbg_version_81e41cb5f0fb67a4: () => __wbg_version_81e41cb5f0fb67a4,
+  __wbg_versions_6e128a981b0df859: () => __wbg_versions_6e128a981b0df859,
+  __wbg_warn_228ff2257384d295: () => __wbg_warn_228ff2257384d295,
+  __wbg_warn_a8643791ba6d7c73: () => __wbg_warn_a8643791ba6d7c73,
   __wbindgen_generic_0000000000000001: () => __wbindgen_generic_0000000000000001,
   __wbindgen_generic_0000000000000002: () => __wbindgen_generic_0000000000000002,
   __wbindgen_generic_0000000000000003: () => __wbindgen_generic_0000000000000003,
@@ -41539,7 +41774,8 @@ __export(matrix_sdk_crypto_wasm_bg_exports, {
   __wbindgen_generic_000000000000000a: () => __wbindgen_generic_000000000000000a,
   __wbindgen_init_externref_table: () => __wbindgen_init_externref_table,
   getVersions: () => getVersions,
-  start: () => start
+  start: () => start,
+  x509CertMatchesUserId: () => x509CertMatchesUserId
 });
 function getVersions() {
   const ret = wasm.getVersions();
@@ -41548,11 +41784,18 @@ function getVersions() {
 function start() {
   wasm.start();
 }
-function __wbg_Error_67e7344beaa85059(arg0, arg1) {
+function x509CertMatchesUserId(user_id, certificate_pem) {
+  _assertClass(user_id, UserId);
+  const ptr0 = passStringToWasm0(certificate_pem, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+  const len0 = WASM_VECTOR_LEN;
+  const ret = wasm.x509CertMatchesUserId(user_id.__wbg_ptr, ptr0, len0);
+  return ret !== 0;
+}
+function __wbg_Error_208446807d0d1e30(arg0, arg1) {
   const ret = Error(getStringFromWasm0(arg0, arg1));
   return ret;
 }
-function __wbg_Number_c54e7112a3fa7e3e(arg0) {
+function __wbg_Number_ff192a72a0dcdf6d(arg0) {
   const ret = Number(arg0);
   return ret;
 }
@@ -41560,108 +41803,108 @@ function __wbg_String_8564e559799eccda(arg0, arg1) {
   const ret = String(arg1);
   const ptr1 = passStringToWasm0(ret, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
   const len1 = WASM_VECTOR_LEN;
-  getDataViewMemory0().setInt32(arg0 + 4 * 1, len1, true);
-  getDataViewMemory0().setInt32(arg0 + 4 * 0, ptr1, true);
+  getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 1, len1, true);
+  getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 0, ptr1, true);
 }
-function __wbg_Window_241244be8c9776c1(arg0) {
+function __wbg_Window_07fa34a29239c63c(arg0) {
   const ret = arg0.Window;
   return ret;
 }
-function __wbg_WorkerGlobalScope_8623a7c9030fbce2(arg0) {
+function __wbg_WorkerGlobalScope_90e4165658dde35e(arg0) {
   const ret = arg0.WorkerGlobalScope;
   return ret;
 }
-function __wbg___wbindgen_bigint_get_as_i64_b482365c149396c8(arg0, arg1) {
+function __wbg___wbindgen_bigint_get_as_i64_11da4b52cd0aedef(arg0, arg1) {
   const v = arg1;
   const ret = typeof v === "bigint" ? v : void 0;
-  getDataViewMemory0().setBigInt64(arg0 + 8 * 1, isLikeNone(ret) ? BigInt(0) : ret, true);
-  getDataViewMemory0().setInt32(arg0 + 4 * 0, !isLikeNone(ret), true);
+  getDataViewMemory0().setBigInt64((arg0 >>> 0) + 8 * 1, isLikeNone(ret) ? BigInt(0) : ret, true);
+  getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 0, !isLikeNone(ret), true);
 }
-function __wbg___wbindgen_boolean_get_7a12af2b3f899c5a(arg0) {
+function __wbg___wbindgen_boolean_get_4f1baf9a00be3c74(arg0) {
   const v = arg0;
   const ret = typeof v === "boolean" ? v : void 0;
   return isLikeNone(ret) ? 16777215 : ret ? 1 : 0;
 }
-function __wbg___wbindgen_debug_string_0e68cf47c9cbd9b0(arg0, arg1) {
+function __wbg___wbindgen_debug_string_f249a2a76caa9a55(arg0, arg1) {
   const ret = debugString(arg1);
   const ptr1 = passStringToWasm0(ret, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
   const len1 = WASM_VECTOR_LEN;
-  getDataViewMemory0().setInt32(arg0 + 4 * 1, len1, true);
-  getDataViewMemory0().setInt32(arg0 + 4 * 0, ptr1, true);
+  getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 1, len1, true);
+  getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 0, ptr1, true);
 }
-function __wbg___wbindgen_in_50072d4d6e45c193(arg0, arg1) {
+function __wbg___wbindgen_in_3f58a9d3b3a7eed2(arg0, arg1) {
   const ret = arg0 in arg1;
   return ret;
 }
-function __wbg___wbindgen_is_bigint_60fc0336cb14f5d7(arg0) {
+function __wbg___wbindgen_is_bigint_5fa10641e039d3ef(arg0) {
   const ret = typeof arg0 === "bigint";
   return ret;
 }
-function __wbg___wbindgen_is_function_fcda5e3902d732fe(arg0) {
+function __wbg___wbindgen_is_function_741ff2bb612836f5(arg0) {
   const ret = typeof arg0 === "function";
   return ret;
 }
-function __wbg___wbindgen_is_null_5160b3e381865372(arg0) {
+function __wbg___wbindgen_is_null_c22311b1cc228e3a(arg0) {
   const ret = arg0 === null;
   return ret;
 }
-function __wbg___wbindgen_is_object_edb6b15aa3afe12e(arg0) {
+function __wbg___wbindgen_is_object_8b968c3ab8e96595(arg0) {
   const val = arg0;
   const ret = typeof val === "object" && val !== null;
   return ret;
 }
-function __wbg___wbindgen_is_string_c4f7cb494a2a21f1(arg0) {
+function __wbg___wbindgen_is_string_fc456fee5d3317de(arg0) {
   const ret = typeof arg0 === "string";
   return ret;
 }
-function __wbg___wbindgen_is_undefined_8c687d0b90d5b524(arg0) {
+function __wbg___wbindgen_is_undefined_be5b34249ff1fc15(arg0) {
   const ret = arg0 === void 0;
   return ret;
 }
-function __wbg___wbindgen_jsval_eq_9fdcd3c0a860dd3b(arg0, arg1) {
+function __wbg___wbindgen_jsval_eq_38d7bfbe4cc84039(arg0, arg1) {
   const ret = arg0 === arg1;
   return ret;
 }
-function __wbg___wbindgen_jsval_loose_eq_3c30021c243b64cd(arg0, arg1) {
+function __wbg___wbindgen_jsval_loose_eq_b2f214e2e4b30e36(arg0, arg1) {
   const ret = arg0 == arg1;
   return ret;
 }
-function __wbg___wbindgen_number_get_1dc732b810cb937c(arg0, arg1) {
+function __wbg___wbindgen_number_get_934b640d0889af78(arg0, arg1) {
   const obj = arg1;
   const ret = typeof obj === "number" ? obj : void 0;
-  getDataViewMemory0().setFloat64(arg0 + 8 * 1, isLikeNone(ret) ? 0 : ret, true);
-  getDataViewMemory0().setInt32(arg0 + 4 * 0, !isLikeNone(ret), true);
+  getDataViewMemory0().setFloat64((arg0 >>> 0) + 8 * 1, isLikeNone(ret) ? 0 : ret, true);
+  getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 0, !isLikeNone(ret), true);
 }
-function __wbg___wbindgen_string_get_92ab86bb19cbc12f(arg0, arg1) {
+function __wbg___wbindgen_string_get_7ce8eee7fd327545(arg0, arg1) {
   const obj = arg1;
   const ret = typeof obj === "string" ? obj : void 0;
   var ptr1 = isLikeNone(ret) ? 0 : passStringToWasm0(ret, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
   var len1 = WASM_VECTOR_LEN;
-  getDataViewMemory0().setInt32(arg0 + 4 * 1, len1, true);
-  getDataViewMemory0().setInt32(arg0 + 4 * 0, ptr1, true);
+  getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 1, len1, true);
+  getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 0, ptr1, true);
 }
-function __wbg___wbindgen_throw_5d9e815e6fdf150f(arg0, arg1) {
+function __wbg___wbindgen_throw_4c88d8bf264fd984(arg0, arg1) {
   throw new Error(getStringFromWasm0(arg0, arg1));
 }
-function __wbg__wbg_cb_unref_997e73d32238e655(arg0) {
+function __wbg__wbg_cb_unref_09736879a3f67559(arg0) {
   arg0._wbg_cb_unref();
 }
-function __wbg_abort_f692a110ee403014() {
+function __wbg_abort_75a93bc755ef5425() {
   return handleError(function(arg0) {
     arg0.abort();
   }, arguments);
 }
-function __wbg_add_410a1a7101375ac7() {
+function __wbg_add_7e9bd3b787a1cfb0(arg0, arg1) {
+  const ret = arg0.add(arg1);
+  return ret;
+}
+function __wbg_add_c133d31369f0ece2() {
   return handleError(function(arg0, arg1, arg2) {
     const ret = arg0.add(arg1, arg2);
     return ret;
   }, arguments);
 }
-function __wbg_add_8a5c57dd2c815678(arg0, arg1) {
-  const ret = arg0.add(arg1);
-  return ret;
-}
-function __wbg_at_157886d40f709ae7(arg0, arg1) {
+function __wbg_at_3e5065dbded96e2e(arg0, arg1) {
   const ret = arg0.at(arg1);
   return ret;
 }
@@ -41669,88 +41912,88 @@ function __wbg_backupkeys_new(arg0) {
   const ret = BackupKeys.__wrap(arg0);
   return ret;
 }
-function __wbg_bound_b651b81f2b3f6e0d() {
+function __wbg_bound_342c3f3a09345adb() {
   return handleError(function(arg0, arg1, arg2, arg3) {
     const ret = IDBKeyRange.bound(arg0, arg1, arg2 !== 0, arg3 !== 0);
     return ret;
   }, arguments);
 }
-function __wbg_call_269c5566fbede3eb() {
-  return handleError(function(arg0, arg1) {
-    const ret = arg0.call(arg1);
-    return ret;
-  }, arguments);
-}
-function __wbg_call_6bcf8d3e20937e46() {
-  return handleError(function(arg0, arg1, arg2) {
-    const ret = arg0.call(arg1, arg2);
-    return ret;
-  }, arguments);
-}
-function __wbg_call_7bbd9cceba9949ad() {
-  return handleError(function(arg0, arg1, arg2, arg3) {
-    const ret = arg0.call(arg1, arg2, arg3);
-    return ret;
-  }, arguments);
-}
-function __wbg_call_c1ad1cb1b78e8130() {
+function __wbg_call_275b78b3b6520b92() {
   return handleError(function(arg0, arg1, arg2, arg3, arg4) {
     const ret = arg0.call(arg1, arg2, arg3, arg4);
     return ret;
   }, arguments);
 }
-function __wbg_clearTimeout_3629d6209dfcc46e(arg0) {
+function __wbg_call_40b008ba32f73991() {
+  return handleError(function(arg0, arg1) {
+    const ret = arg0.call(arg1);
+    return ret;
+  }, arguments);
+}
+function __wbg_call_a410eb4b59ed5965() {
+  return handleError(function(arg0, arg1, arg2) {
+    const ret = arg0.call(arg1, arg2);
+    return ret;
+  }, arguments);
+}
+function __wbg_call_fc92fee6137d452d() {
+  return handleError(function(arg0, arg1, arg2, arg3) {
+    const ret = arg0.call(arg1, arg2, arg3);
+    return ret;
+  }, arguments);
+}
+function __wbg_clearTimeout_122249a6036df0eb(arg0) {
   const ret = clearTimeout(arg0);
   return ret;
 }
-function __wbg_clear_dec40bfb446d8509() {
+function __wbg_clear_507b74bbfa06114d() {
   return handleError(function(arg0) {
     const ret = arg0.clear();
     return ret;
   }, arguments);
 }
-function __wbg_close_39a0adee471336e2(arg0) {
+function __wbg_close_70d38255291ae4c8(arg0) {
   arg0.close();
 }
-function __wbg_code_0589939084228780(arg0) {
+function __wbg_code_5e0bc002c38697e5(arg0) {
   const ret = arg0.code;
   return ret;
 }
-function __wbg_commit_ebd6d9676954e0d2() {
+function __wbg_commit_ab1840683155284a() {
   return handleError(function(arg0) {
     arg0.commit();
   }, arguments);
 }
-function __wbg_continue_b8815fef7aa0b75d() {
+function __wbg_continue_f3fd6e38b5fffdad() {
   return handleError(function(arg0) {
     arg0.continue();
   }, arguments);
 }
-function __wbg_count_5d61922deb1f5d47() {
+function __wbg_count_055123cf8c14abbd() {
   return handleError(function(arg0) {
     const ret = arg0.count();
     return ret;
   }, arguments);
 }
-function __wbg_count_8638a559df36f5af() {
+function __wbg_count_e2319028fdda4bd5() {
   return handleError(function(arg0) {
     const ret = arg0.count();
     return ret;
   }, arguments);
 }
-function __wbg_createIndex_9f1f61554a67494f() {
-  return handleError(function(arg0, arg1, arg2, arg3) {
-    const ret = arg0.createIndex(getStringFromWasm0(arg1, arg2), arg3);
-    return ret;
-  }, arguments);
-}
-function __wbg_createIndex_a953caa8cbe1f450() {
+function __wbg_createIndex_40dc5bd2e5a23975() {
   return handleError(function(arg0, arg1, arg2, arg3, arg4) {
     const ret = arg0.createIndex(getStringFromWasm0(arg1, arg2), arg3, arg4);
     return ret;
   }, arguments);
 }
-function __wbg_createObjectStore_615d9f80ee29af47() {
+function __wbg_createIndex_b013acc42b756c6b() {
+  return handleError(function(arg0, arg1, arg2, arg3) {
+    const ret = arg0.createIndex(getStringFromWasm0(arg1, arg2), arg3);
+    return ret;
+  }, arguments);
+}
+function __wbg_createObjectStore_f7cf854ebb8a2b7f() {
   return handleError(function(arg0, arg1, arg2) {
     const ret = arg0.createObjectStore(getStringFromWasm0(arg1, arg2));
     return ret;
@@ -41768,15 +42011,15 @@ function __wbg_crosssigningstatus_new(arg0) {
   const ret = CrossSigningStatus.__wrap(arg0);
   return ret;
 }
-function __wbg_crypto_38df2bab126b63dc(arg0) {
+function __wbg_crypto_23f565a907d30078(arg0) {
   const ret = arg0.crypto;
   return ret;
 }
-function __wbg_debug_2c140c53c812db8c(arg0, arg1) {
-  arg0.debug(arg1);
-}
-function __wbg_debug_eb092a10b3338acb(arg0) {
+function __wbg_debug_29e5044b8c3730bb(arg0) {
   console.debug(arg0);
+}
+function __wbg_debug_6f5ad93c631d0a6f(arg0, arg1) {
+  arg0.debug(arg1);
 }
 function __wbg_decryptedroomevent_new(arg0) {
   const ret = DecryptedRoomEvent.__wrap(arg0);
@@ -41794,18 +42037,18 @@ function __wbg_dehydrateddevicekey_new(arg0) {
   const ret = DehydratedDeviceKey.__wrap(arg0);
   return ret;
 }
-function __wbg_deleteObjectStore_b2ab76420e1c3a1f() {
+function __wbg_deleteObjectStore_e6e047655c2a2021() {
   return handleError(function(arg0, arg1, arg2) {
     arg0.deleteObjectStore(getStringFromWasm0(arg1, arg2));
   }, arguments);
 }
-function __wbg_delete_8f4a65ee3c10958c() {
+function __wbg_delete_6fb8a5a31e020bfb() {
   return handleError(function(arg0) {
     const ret = arg0.delete();
     return ret;
   }, arguments);
 }
-function __wbg_delete_c66e14397c562c32() {
+function __wbg_delete_a1677b105dc0626e() {
   return handleError(function(arg0, arg1) {
     const ret = arg0.delete(arg1);
     return ret;
@@ -41827,7 +42070,7 @@ function __wbg_devicekeyid_new(arg0) {
   const ret = DeviceKeyId.__wrap(arg0);
   return ret;
 }
-function __wbg_done_cffed884d87aa22e(arg0) {
+function __wbg_done_57e08d0be6e30c02(arg0) {
   const ret = arg0.done;
   return ret;
 }
@@ -41843,22 +42086,22 @@ function __wbg_encryptioninfo_new(arg0) {
   const ret = EncryptionInfo.__wrap(arg0);
   return ret;
 }
-function __wbg_entries_20b9608d57d8ddd6(arg0) {
+function __wbg_entries_54196278ac45dd71(arg0) {
   const ret = arg0.entries();
   return ret;
 }
-function __wbg_entries_972a87586902cf87(arg0) {
+function __wbg_entries_7bb1459bd9b5c2b9(arg0) {
   const ret = Object.entries(arg0);
   return ret;
 }
-function __wbg_error_64279b5bdc7324ac() {
+function __wbg_error_029b9735617abe23() {
   return handleError(function(arg0) {
     const ret = arg0.error;
     return isLikeNone(ret) ? 0 : addToExternrefTable0(ret);
   }, arguments);
 }
-function __wbg_error_756c5934221e6fee(arg0) {
-  console.error(arg0);
+function __wbg_error_1f54ffe579e04748(arg0, arg1) {
+  arg0.error(arg1);
 }
 function __wbg_error_757e9472f8410341(arg0, arg1) {
   let deferred0_0;
@@ -41871,105 +42114,105 @@ function __wbg_error_757e9472f8410341(arg0, arg1) {
     wasm.__wbindgen_free(deferred0_0, deferred0_1, 1);
   }
 }
-function __wbg_error_f3117e880388aeb3(arg0, arg1) {
-  arg0.error(arg1);
+function __wbg_error_d1fc0193610e0e39(arg0) {
+  console.error(arg0);
 }
-function __wbg_from_a39669ce566077da(arg0) {
+function __wbg_from_eac91875c8a5ffa4(arg0) {
   const ret = Array.from(arg0);
   return ret;
 }
-function __wbg_getAllKeys_6ab0d073434d8877() {
+function __wbg_getAllKeys_60c555bbca75b952() {
   return handleError(function(arg0, arg1) {
     const ret = arg0.getAllKeys(arg1);
     return ret;
   }, arguments);
 }
-function __wbg_getAllKeys_7447eb3144e0ab86() {
+function __wbg_getAllKeys_f22cbedeec86b411() {
   return handleError(function(arg0) {
     const ret = arg0.getAllKeys();
     return ret;
   }, arguments);
 }
-function __wbg_getAll_2437333369ac1277() {
-  return handleError(function(arg0, arg1, arg2) {
-    const ret = arg0.getAll(arg1, arg2 >>> 0);
-    return ret;
-  }, arguments);
-}
-function __wbg_getAll_58414036eab7517d() {
+function __wbg_getAll_7c588d26e2a82148() {
   return handleError(function(arg0, arg1) {
     const ret = arg0.getAll(arg1);
     return ret;
   }, arguments);
 }
-function __wbg_getAll_81779f44fd1012a2() {
+function __wbg_getAll_a796ae61defb3c7f() {
   return handleError(function(arg0) {
     const ret = arg0.getAll();
     return ret;
   }, arguments);
 }
-function __wbg_getAll_ce8eae0b0dc1a13d() {
+function __wbg_getAll_c05b5d2b3a6c4683() {
+  return handleError(function(arg0, arg1, arg2) {
+    const ret = arg0.getAll(arg1, arg2 >>> 0);
+    return ret;
+  }, arguments);
+}
+function __wbg_getAll_fd2f81391609135a() {
   return handleError(function(arg0) {
     const ret = arg0.getAll();
     return ret;
   }, arguments);
 }
-function __wbg_getRandomValues_436a51d0629d84e1() {
+function __wbg_getRandomValues_01076ebaa66264dc() {
   return handleError(function(arg0, arg1) {
     globalThis.crypto.getRandomValues(getArrayU8FromWasm0(arg0, arg1));
   }, arguments);
 }
-function __wbg_getRandomValues_a678b7300e8ed57f() {
+function __wbg_getRandomValues_2dd18d196cda08aa() {
   return handleError(function(arg0, arg1) {
     globalThis.crypto.getRandomValues(getArrayU8FromWasm0(arg0, arg1));
   }, arguments);
 }
-function __wbg_getRandomValues_c44a50d8cfdaebeb() {
+function __wbg_getRandomValues_d2908e0b99612b91() {
   return handleError(function(arg0, arg1) {
     arg0.getRandomValues(arg1);
   }, arguments);
 }
-function __wbg_getTime_65922ba0b59d55a7(arg0) {
+function __wbg_getTime_edc91481cbc4cd78(arg0) {
   const ret = arg0.getTime();
   return ret;
 }
-function __wbg_get_0f0414f3a633bc89() {
-  return handleError(function(arg0, arg1) {
-    const ret = arg0.get(arg1);
-    return ret;
-  }, arguments);
-}
-function __wbg_get_6cf5a4d4d8ad3c5a() {
+function __wbg_get_2080c49015e35254() {
   return handleError(function(arg0, arg1) {
     const ret = Reflect.get(arg0, arg1);
     return ret;
   }, arguments);
 }
-function __wbg_get_989d0a1309644f2b() {
-  return handleError(function(arg0, arg1) {
-    const ret = Reflect.get(arg0, arg1);
-    return ret;
-  }, arguments);
-}
-function __wbg_get_a1a386ee18563120() {
+function __wbg_get_3e7d0feae205d645() {
   return handleError(function(arg0, arg1) {
     const ret = arg0.get(arg1);
     return ret;
   }, arguments);
 }
-function __wbg_get_b1f0ab13c737f856(arg0, arg1) {
+function __wbg_get_4fb2239603ad3127() {
+  return handleError(function(arg0, arg1) {
+    const ret = arg0.get(arg1);
+    return ret;
+  }, arguments);
+}
+function __wbg_get_635eea311fa1a291() {
+  return handleError(function(arg0, arg1) {
+    const ret = Reflect.get(arg0, arg1);
+    return ret;
+  }, arguments);
+}
+function __wbg_get_d7176cfb76d71114(arg0, arg1) {
   const ret = arg0[arg1 >>> 0];
   return ret;
 }
-function __wbg_get_unchecked_363572bdd397d473(arg0, arg1) {
+function __wbg_get_unchecked_e6325ad374eff861(arg0, arg1) {
   const ret = arg0[arg1 >>> 0];
   return ret;
 }
-function __wbg_get_with_ref_key_6412cf3094599694(arg0, arg1) {
+function __wbg_get_with_ref_key_fc601247060b7204(arg0, arg1) {
   const ret = arg0[arg1];
   return ret;
 }
-function __wbg_global_94a489d2e6a0c5fd(arg0) {
+function __wbg_global_8aaedc2216e5560c(arg0) {
   const ret = arg0.global;
   return ret;
 }
@@ -41977,37 +42220,37 @@ function __wbg_inboundgroupsession_new(arg0) {
   const ret = InboundGroupSession.__wrap(arg0);
   return ret;
 }
-function __wbg_index_1194cffffe28f207() {
+function __wbg_index_2e86e1bb441793d5() {
   return handleError(function(arg0, arg1, arg2) {
     const ret = arg0.index(getStringFromWasm0(arg1, arg2));
     return ret;
   }, arguments);
 }
-function __wbg_indexedDB_2d959d90beb14c29() {
+function __wbg_indexedDB_1b567955abab7bb0() {
   return handleError(function(arg0) {
     const ret = arg0.indexedDB;
     return isLikeNone(ret) ? 0 : addToExternrefTable0(ret);
   }, arguments);
 }
-function __wbg_indexedDB_47c354eb27472a00() {
+function __wbg_indexedDB_26307da63b55488b() {
   return handleError(function(arg0) {
     const ret = arg0.indexedDB;
     return isLikeNone(ret) ? 0 : addToExternrefTable0(ret);
   }, arguments);
 }
-function __wbg_indexedDB_803e27668e681433() {
+function __wbg_indexedDB_63767c680dadc9a7() {
   return handleError(function(arg0) {
     const ret = arg0.indexedDB;
     return isLikeNone(ret) ? 0 : addToExternrefTable0(ret);
   }, arguments);
 }
-function __wbg_info_a02f699f5146f019(arg0, arg1) {
+function __wbg_info_055d37e491ed44c6(arg0, arg1) {
   arg0.info(arg1);
 }
-function __wbg_info_f25c01bee103395d(arg0) {
+function __wbg_info_ef9e889444913d2f(arg0) {
   console.info(arg0);
 }
-function __wbg_instanceof_ArrayBuffer_d4ff01f8247925ae(arg0) {
+function __wbg_instanceof_ArrayBuffer_12cdaa4161423e6b(arg0) {
   let result;
   try {
     result = arg0 instanceof ArrayBuffer;
@@ -42017,7 +42260,7 @@ function __wbg_instanceof_ArrayBuffer_d4ff01f8247925ae(arg0) {
   const ret = result;
   return ret;
 }
-function __wbg_instanceof_CursorSys_383984afc1fa1bbc(arg0) {
+function __wbg_instanceof_CursorSys_c7c8e78d3fc80edb(arg0) {
   let result;
   try {
     result = arg0 instanceof IDBCursorWithValue;
@@ -42027,7 +42270,7 @@ function __wbg_instanceof_CursorSys_383984afc1fa1bbc(arg0) {
   const ret = result;
   return ret;
 }
-function __wbg_instanceof_DomException_ef94c1e709e3e062(arg0) {
+function __wbg_instanceof_DomException_b0152473e22fa2bf(arg0) {
   let result;
   try {
     result = arg0 instanceof DOMException;
@@ -42037,7 +42280,7 @@ function __wbg_instanceof_DomException_ef94c1e709e3e062(arg0) {
   const ret = result;
   return ret;
 }
-function __wbg_instanceof_Error_fe6fa771c78ee4cf(arg0) {
+function __wbg_instanceof_Error_74e3cca0c4a69161(arg0) {
   let result;
   try {
     result = arg0 instanceof Error;
@@ -42047,7 +42290,7 @@ function __wbg_instanceof_Error_fe6fa771c78ee4cf(arg0) {
   const ret = result;
   return ret;
 }
-function __wbg_instanceof_IdbCursor_29bd78c892b0cd1b(arg0) {
+function __wbg_instanceof_IdbCursor_3ce1d10ae0ff0d98(arg0) {
   let result;
   try {
     result = arg0 instanceof IDBCursor;
@@ -42057,7 +42300,7 @@ function __wbg_instanceof_IdbCursor_29bd78c892b0cd1b(arg0) {
   const ret = result;
   return ret;
 }
-function __wbg_instanceof_IdbDatabase_ae33ffa3aa7692d2(arg0) {
+function __wbg_instanceof_IdbDatabase_3fd78b576d374c8e(arg0) {
   let result;
   try {
     result = arg0 instanceof IDBDatabase;
@@ -42067,7 +42310,7 @@ function __wbg_instanceof_IdbDatabase_ae33ffa3aa7692d2(arg0) {
   const ret = result;
   return ret;
 }
-function __wbg_instanceof_IdbOpenDbRequest_02e2ab03818fe24d(arg0) {
+function __wbg_instanceof_IdbOpenDbRequest_302eb3a40ed4cc32(arg0) {
   let result;
   try {
     result = arg0 instanceof IDBOpenDBRequest;
@@ -42077,7 +42320,7 @@ function __wbg_instanceof_IdbOpenDbRequest_02e2ab03818fe24d(arg0) {
   const ret = result;
   return ret;
 }
-function __wbg_instanceof_IdbRequest_a43e52936679d71f(arg0) {
+function __wbg_instanceof_IdbRequest_b569d50ff3c32e39(arg0) {
   let result;
   try {
     result = arg0 instanceof IDBRequest;
@@ -42087,7 +42330,7 @@ function __wbg_instanceof_IdbRequest_a43e52936679d71f(arg0) {
   const ret = result;
   return ret;
 }
-function __wbg_instanceof_Map_1ff6a2b54c899f0d(arg0) {
+function __wbg_instanceof_Map_0b4fc8b62e73f163(arg0) {
   let result;
   try {
     result = arg0 instanceof Map;
@@ -42097,7 +42340,7 @@ function __wbg_instanceof_Map_1ff6a2b54c899f0d(arg0) {
   const ret = result;
   return ret;
 }
-function __wbg_instanceof_Promise_f6320f682f582ddf(arg0) {
+function __wbg_instanceof_Promise_59148c6049d0e3a0(arg0) {
   let result;
   try {
     result = arg0 instanceof Promise;
@@ -42107,7 +42350,7 @@ function __wbg_instanceof_Promise_f6320f682f582ddf(arg0) {
   const ret = result;
   return ret;
 }
-function __wbg_instanceof_Uint8Array_598adc0fef426aa8(arg0) {
+function __wbg_instanceof_Uint8Array_d7aeb0dcb3108fea(arg0) {
   let result;
   try {
     result = arg0 instanceof Uint8Array;
@@ -42121,30 +42364,30 @@ function __wbg_invalidtodeviceevent_new(arg0) {
   const ret = InvalidToDeviceEvent.__wrap(arg0);
   return ret;
 }
-function __wbg_isArray_5674713bb7b79043(arg0) {
+function __wbg_isArray_181eee9e42397260(arg0) {
   const ret = Array.isArray(arg0);
   return ret;
 }
-function __wbg_isArray_ce01375355c1ee4b(arg0) {
+function __wbg_isArray_bcf1376d0d732d08(arg0) {
   const ret = Array.isArray(arg0);
   return ret;
 }
-function __wbg_isSafeInteger_8f51c743827d1ec5(arg0) {
+function __wbg_isSafeInteger_1a35ba4d31e71d38(arg0) {
   const ret = Number.isSafeInteger(arg0);
   return ret;
 }
-function __wbg_item_6897d8c7b5343cb5(arg0, arg1, arg2) {
+function __wbg_item_36ddcb6117fb7532(arg0, arg1, arg2) {
   const ret = arg1.item(arg2 >>> 0);
   var ptr1 = isLikeNone(ret) ? 0 : passStringToWasm0(ret, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
   var len1 = WASM_VECTOR_LEN;
-  getDataViewMemory0().setInt32(arg0 + 4 * 1, len1, true);
-  getDataViewMemory0().setInt32(arg0 + 4 * 0, ptr1, true);
+  getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 1, len1, true);
+  getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 0, ptr1, true);
 }
-function __wbg_iterator_22ddeb808cf55a6f() {
+function __wbg_iterator_e4c5e8f68ada7b58() {
   const ret = Symbol.iterator;
   return ret;
 }
-function __wbg_key_cbf07e72de8fe203() {
+function __wbg_key_6e6cd11010a229d7() {
   return handleError(function(arg0) {
     const ret = arg0.key;
     return ret;
@@ -42166,19 +42409,19 @@ function __wbg_keysuploadrequest_new(arg0) {
   const ret = KeysUploadRequest.__wrap(arg0);
   return ret;
 }
-function __wbg_length_31bdaf014f5fbde2(arg0) {
+function __wbg_length_186163212ffe79c3(arg0) {
   const ret = arg0.length;
   return ret;
 }
-function __wbg_length_4e1adc0d42e23620(arg0) {
+function __wbg_length_1e6e6766bd656de2(arg0) {
   const ret = arg0.length;
   return ret;
 }
-function __wbg_length_ff98c95d19109ba4(arg0) {
+function __wbg_length_b03a0fabb109b1e9(arg0) {
   const ret = arg0.length;
   return ret;
 }
-function __wbg_lowerBound_9c881ff10d3043b1() {
+function __wbg_lowerBound_1d3efa163ac6dcce() {
   return handleError(function(arg0, arg1) {
     const ret = IDBKeyRange.lowerBound(arg0, arg1 !== 0);
     return ret;
@@ -42192,90 +42435,67 @@ function __wbg_megolmdecryptionerror_new(arg0) {
   const ret = MegolmDecryptionError.__wrap(arg0);
   return ret;
 }
-function __wbg_message_1cbc5bc03dcf1dee(arg0) {
+function __wbg_message_43d8c8f1d543a349(arg0) {
   const ret = arg0.message;
   return ret;
 }
-function __wbg_message_d6ab3d8a5aedce1c(arg0, arg1) {
+function __wbg_message_fc58bc095885b5e5(arg0, arg1) {
   const ret = arg1.message;
   const ptr1 = passStringToWasm0(ret, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
   const len1 = WASM_VECTOR_LEN;
-  getDataViewMemory0().setInt32(arg0 + 4 * 1, len1, true);
-  getDataViewMemory0().setInt32(arg0 + 4 * 0, ptr1, true);
+  getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 1, len1, true);
+  getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 0, ptr1, true);
 }
-function __wbg_msCrypto_bd5a034af96bcba6(arg0) {
+function __wbg_msCrypto_d5f06fad6bf1409b(arg0) {
   const ret = arg0.msCrypto;
   return ret;
 }
-function __wbg_name_7c7adff93f0cf4a3(arg0, arg1) {
+function __wbg_name_5ecb2c32e31d2668(arg0, arg1) {
   const ret = arg1.name;
   const ptr1 = passStringToWasm0(ret, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
   const len1 = WASM_VECTOR_LEN;
-  getDataViewMemory0().setInt32(arg0 + 4 * 1, len1, true);
-  getDataViewMemory0().setInt32(arg0 + 4 * 0, ptr1, true);
+  getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 1, len1, true);
+  getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 0, ptr1, true);
 }
-function __wbg_new_180f1022bb6ee517(arg0) {
-  const ret = new Date(arg0);
-  return ret;
+function __wbg_name_7d5a865f2ff82e44(arg0, arg1) {
+  const ret = arg1.name;
+  const ptr1 = passStringToWasm0(ret, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+  const len1 = WASM_VECTOR_LEN;
+  getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 1, len1, true);
+  getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 0, ptr1, true);
 }
-function __wbg_new_1da3429bc3c4541c(arg0) {
+function __wbg_new_13de428334042d26(arg0) {
   const ret = new Uint8Array(arg0);
   return ret;
 }
-function __wbg_new_227d7c05414eb861() {
-  const ret = new Error();
-  return ret;
-}
-function __wbg_new_5d3e59ef841aa96f(arg0) {
-  const ret = new Set(arg0);
-  return ret;
-}
-function __wbg_new_8d36e20aa758e411() {
-  const ret = /* @__PURE__ */ new Map();
-  return ret;
-}
-function __wbg_new_8f72ed7c652bf5a2(arg0, arg1) {
-  try {
-    var state0 = { a: arg0, b: arg1 };
-    var cb0 = (arg02, arg12) => {
-      const a = state0.a;
-      state0.a = 0;
-      try {
-        return wasm_bindgen_fb1aa0a5565d126b___convert__closures_____invoke___js_sys_55227c9ee44d5ef3___Function_fn_wasm_bindgen_fb1aa0a5565d126b___JsValue_____wasm_bindgen_fb1aa0a5565d126b___sys__Undefined___js_sys_55227c9ee44d5ef3___Function_fn_wasm_bindgen_fb1aa0a5565d126b___JsValue_____wasm_bindgen_fb1aa0a5565d126b___sys__Undefined_______true_(a, state0.b, arg02, arg12);
-      } finally {
-        state0.a = a;
-      }
-    };
-    const ret = new Promise(cb0);
-    return ret;
-  } finally {
-    state0.a = 0;
-  }
-}
-function __wbg_new_a32a1ab6c6655abe(arg0, arg1) {
-  const ret = new Error(getStringFromWasm0(arg0, arg1));
-  return ret;
-}
-function __wbg_new_bebc3f4757acf305() {
-  const ret = new Object();
-  return ret;
-}
-function __wbg_new_ffa92086ea89f79c() {
+function __wbg_new_37eb45aaf5eeb820() {
   const ret = new Array();
   return ret;
 }
-function __wbg_new_from_slice_4ee02165f9de919e(arg0, arg1) {
-  const ret = new Uint8Array(getArrayU8FromWasm0(arg0, arg1));
+function __wbg_new_3e95cd7386bb9a6c(arg0) {
+  const ret = new Date(arg0);
   return ret;
 }
-function __wbg_new_typed_6f8b0d724fe26c07(arg0, arg1) {
+function __wbg_new_605dcf5f05f590ff(arg0) {
+  const ret = new Set(arg0);
+  return ret;
+}
+function __wbg_new_7075786089b89c5e() {
+  const ret = /* @__PURE__ */ new Map();
+  return ret;
+}
+function __wbg_new_787b9fb330d55d78(arg0, arg1) {
+  const ret = new Error(getStringFromWasm0(arg0, arg1));
+  return ret;
+}
+function __wbg_new_ba40181b3f24ac80(arg0, arg1) {
   try {
     var state0 = { a: arg0, b: arg1 };
     var cb0 = (arg02, arg12) => {
       const a = state0.a;
       state0.a = 0;
       try {
-        return wasm_bindgen_fb1aa0a5565d126b___convert__closures_____invoke___js_sys_55227c9ee44d5ef3___Function_fn_wasm_bindgen_fb1aa0a5565d126b___JsValue_____wasm_bindgen_fb1aa0a5565d126b___sys__Undefined___js_sys_55227c9ee44d5ef3___Function_fn_wasm_bindgen_fb1aa0a5565d126b___JsValue_____wasm_bindgen_fb1aa0a5565d126b___sys__Undefined_______true_(a, state0.b, arg02, arg12);
+        return wasm_bindgen_ea8fbf7b51a71c2d___convert__closures_____invoke___js_sys_61f5f2b43f81d4b7___Function_fn_wasm_bindgen_ea8fbf7b51a71c2d___JsValue_____wasm_bindgen_ea8fbf7b51a71c2d___sys__Undefined___js_sys_61f5f2b43f81d4b7___Function_fn_wasm_bindgen_ea8fbf7b51a71c2d___JsValue_____wasm_bindgen_ea8fbf7b51a71c2d___sys__Undefined_______true_(a, state0.b, arg02, arg12);
       } finally {
         state0.a = a;
       }
@@ -42286,29 +42506,59 @@ function __wbg_new_typed_6f8b0d724fe26c07(arg0, arg1) {
     state0.a = 0;
   }
 }
-function __wbg_new_with_length_5ffeddb9d9fbb96f(arg0) {
+function __wbg_new_bb74001155cb8ca8() {
+  const ret = new Error();
+  return ret;
+}
+function __wbg_new_cd4348290afae586() {
+  const ret = new Object();
+  return ret;
+}
+function __wbg_new_from_slice_b8daf545a41c6aa0(arg0, arg1) {
+  const ret = new Uint8Array(getArrayU8FromWasm0(arg0, arg1));
+  return ret;
+}
+function __wbg_new_typed_e09da9dae6ee5935(arg0, arg1) {
+  try {
+    var state0 = { a: arg0, b: arg1 };
+    var cb0 = (arg02, arg12) => {
+      const a = state0.a;
+      state0.a = 0;
+      try {
+        return wasm_bindgen_ea8fbf7b51a71c2d___convert__closures_____invoke___js_sys_61f5f2b43f81d4b7___Function_fn_wasm_bindgen_ea8fbf7b51a71c2d___JsValue_____wasm_bindgen_ea8fbf7b51a71c2d___sys__Undefined___js_sys_61f5f2b43f81d4b7___Function_fn_wasm_bindgen_ea8fbf7b51a71c2d___JsValue_____wasm_bindgen_ea8fbf7b51a71c2d___sys__Undefined_______true_(a, state0.b, arg02, arg12);
+      } finally {
+        state0.a = a;
+      }
+    };
+    const ret = new Promise(cb0);
+    return ret;
+  } finally {
+    state0.a = 0;
+  }
+}
+function __wbg_new_with_length_01b143a7e5dd5a3e(arg0) {
   const ret = new Uint8Array(arg0 >>> 0);
   return ret;
 }
-function __wbg_new_with_length_ac9c609232fb2d1d(arg0) {
+function __wbg_new_with_length_24161050e5bc0bf4(arg0) {
   const ret = new Uint8ClampedArray(arg0 >>> 0);
   return ret;
 }
-function __wbg_next_95053e306b1c3aed(arg0) {
+function __wbg_next_178c1651c11432b3(arg0) {
   const ret = arg0.next;
   return ret;
 }
-function __wbg_next_f31ecb8646d2c605() {
+function __wbg_next_af5ac6a08bb0a717() {
   return handleError(function(arg0) {
     const ret = arg0.next();
     return ret;
   }, arguments);
 }
-function __wbg_node_84ea875411254db1(arg0) {
+function __wbg_node_86166ff8ce1f2002(arg0) {
   const ret = arg0.node;
   return ret;
 }
-function __wbg_now_d1fb6650485d7f3e() {
+function __wbg_now_463ac581d2fc7ea3() {
   const ret = Date.now();
   return ret;
 }
@@ -42316,17 +42566,17 @@ function __wbg_now_e7c6795a7f81e10f(arg0) {
   const ret = arg0.now();
   return ret;
 }
-function __wbg_objectStoreNames_0d5b2223ea497c57(arg0) {
+function __wbg_objectStoreNames_2b913d9b7111553d(arg0) {
   const ret = arg0.objectStoreNames;
   return ret;
 }
-function __wbg_objectStore_54d81e3f83434edc() {
+function __wbg_objectStore_a2b5ae038954c7ba() {
   return handleError(function(arg0, arg1, arg2) {
     const ret = arg0.objectStore(getStringFromWasm0(arg1, arg2));
     return ret;
   }, arguments);
 }
-function __wbg_oldVersion_bb3dbfcb7fa0f143(arg0) {
+function __wbg_oldVersion_c9664e93ad7fc373(arg0) {
   const ret = arg0.oldVersion;
   return ret;
 }
@@ -42334,31 +42584,31 @@ function __wbg_olmmachine_new(arg0) {
   const ret = OlmMachine.__wrap(arg0);
   return ret;
 }
-function __wbg_openCursor_0dd2dcacbef4f54c() {
+function __wbg_openCursor_38116078b165e7e2() {
   return handleError(function(arg0) {
     const ret = arg0.openCursor();
     return ret;
   }, arguments);
 }
-function __wbg_openCursor_5da5b1efa49865f1() {
-  return handleError(function(arg0) {
-    const ret = arg0.openCursor();
-    return ret;
-  }, arguments);
-}
-function __wbg_openCursor_7c6d6688eed62e99() {
+function __wbg_openCursor_51d29a845db79e58() {
   return handleError(function(arg0, arg1) {
     const ret = arg0.openCursor(arg1);
     return ret;
   }, arguments);
 }
-function __wbg_open_56eb9bc2b4228b89() {
+function __wbg_openCursor_e4d631a4d47979df() {
+  return handleError(function(arg0) {
+    const ret = arg0.openCursor();
+    return ret;
+  }, arguments);
+}
+function __wbg_open_0b7832f51fde5a5f() {
   return handleError(function(arg0, arg1, arg2, arg3) {
     const ret = arg0.open(getStringFromWasm0(arg1, arg2), arg3 >>> 0);
     return ret;
   }, arguments);
 }
-function __wbg_open_bdaea92fb1357c10() {
+function __wbg_open_76c6f562f13bdcfd() {
   return handleError(function(arg0, arg1, arg2) {
     const ret = arg0.open(getStringFromWasm0(arg1, arg2));
     return ret;
@@ -42372,13 +42622,13 @@ function __wbg_ownuseridentity_new(arg0) {
   const ret = OwnUserIdentity.__wrap(arg0);
   return ret;
 }
-function __wbg_parse_6937a9050adfb0e1() {
+function __wbg_parse_c3f72b5a24f83c01() {
   return handleError(function(arg0, arg1) {
     const ret = JSON.parse(getStringFromWasm0(arg0, arg1));
     return ret;
   }, arguments);
 }
-function __wbg_performance_3fcf6e32a7e1ed0a(arg0) {
+function __wbg_performance_7e4e4494fdc9d07a(arg0) {
   const ret = arg0.performance;
   return ret;
 }
@@ -42394,21 +42644,21 @@ function __wbg_plaintexttodeviceevent_new(arg0) {
   const ret = PlainTextToDeviceEvent.__wrap(arg0);
   return ret;
 }
-function __wbg_process_44c7a14e11e9f69e(arg0) {
+function __wbg_process_91f425a63f58e399(arg0) {
   const ret = arg0.process;
   return ret;
 }
-function __wbg_prototypesetcall_a5476dff29f70ae5(arg0, arg1, arg2) {
-  Uint8ClampedArray.prototype.set.call(getArrayU8FromWasm0(arg0, arg1), arg2);
-}
-function __wbg_prototypesetcall_ae9f5e7459250748(arg0, arg1, arg2) {
+function __wbg_prototypesetcall_13162965d1fe7aa3(arg0, arg1, arg2) {
   Uint8Array.prototype.set.call(getArrayU8FromWasm0(arg0, arg1), arg2);
 }
-function __wbg_push_bfdf956ba476f65b(arg0, arg1) {
+function __wbg_prototypesetcall_e760fe902661189e(arg0, arg1, arg2) {
+  Uint8ClampedArray.prototype.set.call(getArrayU8FromWasm0(arg0, arg1), arg2);
+}
+function __wbg_push_c9f4893fc209f768(arg0, arg1) {
   const ret = arg0.push(arg1);
   return ret;
 }
-function __wbg_put_7d52c69d9da5ab22() {
+function __wbg_put_45e63ad2e48de8d7() {
   return handleError(function(arg0, arg1, arg2) {
     const ret = arg0.put(arg1, arg2);
     return ret;
@@ -42422,19 +42672,19 @@ function __wbg_qr_new(arg0) {
   const ret = Qr.__wrap(arg0);
   return ret;
 }
-function __wbg_queueMicrotask_85c90f6987555d65(arg0) {
+function __wbg_queueMicrotask_1e8503a8a690f0a3(arg0) {
   const ret = arg0.queueMicrotask;
   return ret;
 }
-function __wbg_queueMicrotask_f6a1fa10b81d1fc0(arg0) {
+function __wbg_queueMicrotask_4a1a4d8dd332373b(arg0) {
   queueMicrotask(arg0);
 }
-function __wbg_randomFillSync_6c25eac9869eb53c() {
+function __wbg_randomFillSync_34b023059e3363de() {
   return handleError(function(arg0, arg1) {
     arg0.randomFillSync(arg1);
   }, arguments);
 }
-function __wbg_readyState_4f74e29bb400e81e(arg0) {
+function __wbg_readyState_b4dcdb879aa432f4(arg0) {
   const ret = arg0.readyState;
   return (__wbindgen_enum_IdbRequestReadyState.indexOf(ret) + 1 || 3) - 1;
 }
@@ -42442,25 +42692,25 @@ function __wbg_rehydrateddevice_new(arg0) {
   const ret = RehydratedDevice.__wrap(arg0);
   return ret;
 }
-function __wbg_request_64abeba15a72c084(arg0) {
+function __wbg_request_381b2b1ec16a3abd(arg0) {
   const ret = arg0.request;
   return ret;
 }
-function __wbg_request_72a78988f2edecad(arg0) {
+function __wbg_request_85a1c5877f6db719(arg0) {
   const ret = arg0.request;
   return ret;
 }
-function __wbg_require_b4edbdcf3e2a1ef0() {
+function __wbg_require_9a7d8cc2e1d275c0() {
   return handleError(function() {
     const ret = module.require;
     return ret;
   }, arguments);
 }
-function __wbg_resolve_35ec7e0c6af4c82c(arg0) {
+function __wbg_resolve_dbf78ab4942478b0(arg0) {
   const ret = Promise.resolve(arg0);
   return ret;
 }
-function __wbg_result_1ee542654b519ece() {
+function __wbg_result_11a492b710594c52() {
   return handleError(function(arg0) {
     const ret = arg0.result;
     return ret;
@@ -42506,44 +42756,53 @@ function __wbg_secretsbundle_new(arg0) {
   const ret = SecretsBundle.__wrap(arg0);
   return ret;
 }
-function __wbg_setTimeout_56bcdccbad22fd44() {
+function __wbg_setTimeout_98d9e1ec0fa68b48() {
   return handleError(function(arg0, arg1) {
     const ret = setTimeout(arg0, arg1);
     return ret;
   }, arguments);
 }
-function __wbg_set_0488601468e80715(arg0, arg1, arg2) {
+function __wbg_set_2793479888329cb6() {
+  return handleError(function(arg0, arg1, arg2) {
+    const ret = Reflect.set(arg0, arg1, arg2);
+    return ret;
+  }, arguments);
+}
+function __wbg_set_73c19cb1874a7da4(arg0, arg1, arg2) {
   arg0.set(getArrayU8FromWasm0(arg1, arg2));
 }
-function __wbg_set_13d25b81ab403f5e(arg0, arg1, arg2) {
-  arg0[arg1 >>> 0] = arg2;
-}
-function __wbg_set_6be42768c690e380(arg0, arg1, arg2) {
-  arg0[arg1] = arg2;
-}
-function __wbg_set_bf6dde4923b9b059(arg0, arg1, arg2) {
+function __wbg_set_8282f7e0d2d01336(arg0, arg1, arg2) {
   const ret = arg0.set(arg1, arg2);
   return ret;
 }
-function __wbg_set_onabort_1d0052c8998c83c3(arg0, arg1) {
+function __wbg_set_d2d33b52458e984a(arg0, arg1, arg2) {
+  arg0[arg1 >>> 0] = arg2;
+}
+function __wbg_set_e4b9a833d288759a(arg0, arg1, arg2) {
+  arg0[arg1] = arg2;
+}
+function __wbg_set_onabort_7ebb01d240653002(arg0, arg1) {
   arg0.onabort = arg1;
 }
-function __wbg_set_oncomplete_18b4816241642ed1(arg0, arg1) {
+function __wbg_set_oncomplete_0d4e18f44844f3be(arg0, arg1) {
   arg0.oncomplete = arg1;
 }
-function __wbg_set_onerror_1938848fb2ee8cc8(arg0, arg1) {
+function __wbg_set_onerror_01c46f9c43941951(arg0, arg1) {
   arg0.onerror = arg1;
 }
-function __wbg_set_onerror_eddf5d542c5b47d7(arg0, arg1) {
+function __wbg_set_onerror_d0d22f3fd04b6cdf(arg0, arg1) {
   arg0.onerror = arg1;
 }
-function __wbg_set_onsuccess_4e8073573d1f2b4e(arg0, arg1) {
+function __wbg_set_onsuccess_8fa3ed2b93e36cae(arg0, arg1) {
   arg0.onsuccess = arg1;
 }
-function __wbg_set_onupgradeneeded_49d6dd635034b91f(arg0, arg1) {
+function __wbg_set_onupgradeneeded_e977e06888863122(arg0, arg1) {
   arg0.onupgradeneeded = arg1;
 }
-function __wbg_set_unique_2cc42f748668f41d(arg0, arg1) {
+function __wbg_set_onversionchange_c2fa20847e387f80(arg0, arg1) {
+  arg0.onversionchange = arg1;
+}
+function __wbg_set_unique_159bd0de51da86c3(arg0, arg1) {
   arg0.unique = arg1 !== 0;
 }
 function __wbg_signatures_new(arg0) {
@@ -42558,27 +42817,27 @@ function __wbg_signatureverification_new(arg0) {
   const ret = SignatureVerification.__wrap(arg0);
   return ret;
 }
-function __wbg_stack_3b0d974bbf31e44f(arg0, arg1) {
+function __wbg_stack_575c4e0918581b9c(arg0, arg1) {
   const ret = arg1.stack;
   const ptr1 = passStringToWasm0(ret, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
   const len1 = WASM_VECTOR_LEN;
-  getDataViewMemory0().setInt32(arg0 + 4 * 1, len1, true);
-  getDataViewMemory0().setInt32(arg0 + 4 * 0, ptr1, true);
+  getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 1, len1, true);
+  getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 0, ptr1, true);
 }
-function __wbg_static_accessor_GLOBAL_8eb4cd83130a11a0() {
-  const ret = typeof global === "undefined" ? null : global;
+function __wbg_static_accessor_GLOBAL_THIS_003ee833af9699fc() {
+  const ret = typeof globalThis === "undefined" ? void 0 : globalThis;
   return isLikeNone(ret) ? 0 : addToExternrefTable0(ret);
 }
-function __wbg_static_accessor_GLOBAL_THIS_1e7044f654e934db() {
-  const ret = typeof globalThis === "undefined" ? null : globalThis;
+function __wbg_static_accessor_GLOBAL_e4293fb22cbe77da() {
+  const ret = typeof global === "undefined" ? void 0 : global;
   return isLikeNone(ret) ? 0 : addToExternrefTable0(ret);
 }
-function __wbg_static_accessor_SELF_d8b50611246a6d92() {
-  const ret = typeof self === "undefined" ? null : self;
+function __wbg_static_accessor_SELF_53bb20457401453d() {
+  const ret = typeof self === "undefined" ? void 0 : self;
   return isLikeNone(ret) ? 0 : addToExternrefTable0(ret);
 }
-function __wbg_static_accessor_WINDOW_fd0bc376bf0f8b42() {
-  const ret = typeof window === "undefined" ? null : window;
+function __wbg_static_accessor_WINDOW_b5e0810bfecb7feb() {
+  const ret = typeof window === "undefined" ? void 0 : window;
   return isLikeNone(ret) ? 0 : addToExternrefTable0(ret);
 }
 function __wbg_storedroomkeybundledata_new(arg0) {
@@ -42589,29 +42848,29 @@ function __wbg_storehandle_new(arg0) {
   const ret = StoreHandle.__wrap(arg0);
   return ret;
 }
-function __wbg_stringify_54b3d9b61602aee6() {
+function __wbg_stringify_0a0fbf2ef722380a() {
   return handleError(function(arg0) {
     const ret = JSON.stringify(arg0);
     return ret;
   }, arguments);
 }
-function __wbg_subarray_1daff70dde20c145(arg0, arg1, arg2) {
+function __wbg_subarray_58f388a9247ac0bb(arg0, arg1, arg2) {
   const ret = arg0.subarray(arg1 >>> 0, arg2 >>> 0);
   return ret;
 }
-function __wbg_target_3e80dc66a5936e87(arg0) {
+function __wbg_target_e5cd9c7aa87dd8df(arg0) {
   const ret = arg0.target;
   return isLikeNone(ret) ? 0 : addToExternrefTable0(ret);
 }
-function __wbg_then_7a850dae4493f353(arg0, arg1, arg2) {
+function __wbg_then_656f253a5dd7d8ea(arg0, arg1, arg2) {
   const ret = arg0.then(arg1, arg2);
   return ret;
 }
-function __wbg_then_b830475380919203(arg0, arg1) {
+function __wbg_then_e3f7f2d365708be8(arg0, arg1) {
   const ret = arg0.then(arg1);
   return ret;
 }
-function __wbg_toString_794a30e85c994f2a(arg0) {
+function __wbg_toString_55ffdf586349746b(arg0) {
   const ret = arg0.toString();
   return ret;
 }
@@ -42619,33 +42878,43 @@ function __wbg_todevicerequest_new(arg0) {
   const ret = ToDeviceRequest.__wrap(arg0);
   return ret;
 }
-function __wbg_transaction_3019f53fe122f6c8() {
-  return handleError(function(arg0, arg1, arg2) {
-    const ret = arg0.transaction(arg1, __wbindgen_enum_IdbTransactionMode[arg2]);
+function __wbg_transaction_180c2f2e05ca3d39() {
+  return handleError(function(arg0, arg1, arg2, arg3, arg4) {
+    const ret = arg0.transaction(getStringFromWasm0(arg1, arg2), __wbindgen_enum_IdbTransactionMode[arg3], arg4);
     return ret;
   }, arguments);
 }
-function __wbg_transaction_7cc4506d6cff2b51(arg0) {
+function __wbg_transaction_a26f26d9d5badcda(arg0) {
   const ret = arg0.transaction;
   return isLikeNone(ret) ? 0 : addToExternrefTable0(ret);
 }
-function __wbg_transaction_83426eb500ee2f91(arg0) {
-  const ret = arg0.transaction;
-  return ret;
+function __wbg_transaction_b9b7fcc593e3473a() {
+  return handleError(function(arg0, arg1, arg2, arg3) {
+    const ret = arg0.transaction(arg1, __wbindgen_enum_IdbTransactionMode[arg2], arg3);
+    return ret;
+  }, arguments);
 }
-function __wbg_transaction_a42a399637cea7ea() {
+function __wbg_transaction_f9e5d72d1bce352d() {
   return handleError(function(arg0, arg1, arg2, arg3) {
     const ret = arg0.transaction(getStringFromWasm0(arg1, arg2), __wbindgen_enum_IdbTransactionMode[arg3]);
     return ret;
   }, arguments);
 }
-function __wbg_update_400214dbaa3d90bb() {
+function __wbg_transaction_fb5a16687a15ecec(arg0) {
+  const ret = arg0.transaction;
+  return ret;
+}
+function __wbg_uncommittedcrosssigningreset_new(arg0) {
+  const ret = UncommittedCrossSigningReset.__wrap(arg0);
+  return ret;
+}
+function __wbg_update_ac07597f57f87fcf() {
   return handleError(function(arg0, arg1) {
     const ret = arg0.update(arg1);
     return ret;
   }, arguments);
 }
-function __wbg_upperBound_33e5eb97e0acea4d() {
+function __wbg_upperBound_6d2c4c5ea226343c() {
   return handleError(function(arg0, arg1) {
     const ret = IDBKeyRange.upperBound(arg0, arg1 !== 0);
     return ret;
@@ -42667,17 +42936,17 @@ function __wbg_utdtodeviceevent_new(arg0) {
   const ret = UTDToDeviceEvent.__wrap(arg0);
   return ret;
 }
-function __wbg_value_481b5a1bd4c573bd() {
+function __wbg_value_e0f328965e184931(arg0) {
+  const ret = arg0.value;
+  return ret;
+}
+function __wbg_value_fee1bb7efea77e71() {
   return handleError(function(arg0) {
     const ret = arg0.value;
     return ret;
   }, arguments);
 }
-function __wbg_value_c227f843d21da141(arg0) {
-  const ret = arg0.value;
-  return ret;
-}
-function __wbg_values_356ab3872fe9da3c(arg0) {
+function __wbg_values_77c8584c0b5a33f5(arg0) {
   const ret = arg0.values();
   return ret;
 }
@@ -42685,34 +42954,34 @@ function __wbg_verificationrequest_new(arg0) {
   const ret = VerificationRequest.__wrap(arg0);
   return ret;
 }
-function __wbg_version_b9d21acf19fbf402(arg0) {
+function __wbg_version_81e41cb5f0fb67a4(arg0) {
   const ret = arg0.version;
   return ret;
 }
-function __wbg_versions_276b2795b1c6a219(arg0) {
+function __wbg_versions_6e128a981b0df859(arg0) {
   const ret = arg0.versions;
   return ret;
 }
-function __wbg_warn_3418d951bf7618d2(arg0, arg1) {
-  arg0.warn(arg1);
-}
-function __wbg_warn_d3544c7814fab534(arg0) {
+function __wbg_warn_228ff2257384d295(arg0) {
   console.warn(arg0);
 }
+function __wbg_warn_a8643791ba6d7c73(arg0, arg1) {
+  arg0.warn(arg1);
+}
 function __wbindgen_generic_0000000000000001(arg0, arg1) {
-  const ret = makeMutClosure(arg0, arg1, wasm_bindgen_fb1aa0a5565d126b___convert__closures_____invoke___wasm_bindgen_fb1aa0a5565d126b___JsValue__core_37ee0ce0c4cd57d5___result__Result_____wasm_bindgen_fb1aa0a5565d126b___JsError___true_);
+  const ret = makeMutClosure(arg0, arg1, wasm_bindgen_ea8fbf7b51a71c2d___convert__closures_____invoke___wasm_bindgen_ea8fbf7b51a71c2d___JsValue__core_6a51abefd5362b2___result__Result_____wasm_bindgen_ea8fbf7b51a71c2d___JsError___true_);
   return ret;
 }
 function __wbindgen_generic_0000000000000002(arg0, arg1) {
-  const ret = makeMutClosure(arg0, arg1, wasm_bindgen_fb1aa0a5565d126b___convert__closures_____invoke___web_sys_bdc2d48dd993c2a1___features__gen_Event__Event______true_);
+  const ret = makeMutClosure(arg0, arg1, wasm_bindgen_ea8fbf7b51a71c2d___convert__closures_____invoke___web_sys_6eac2fc0ba4852e4___features__gen_Event__Event______true_);
   return ret;
 }
 function __wbindgen_generic_0000000000000003(arg0, arg1) {
-  const ret = makeMutClosure(arg0, arg1, wasm_bindgen_fb1aa0a5565d126b___convert__closures_____invoke___wasm_bindgen_fb1aa0a5565d126b___JsValue__core_37ee0ce0c4cd57d5___result__Result_____wasm_bindgen_fb1aa0a5565d126b___JsError___true__590);
+  const ret = makeMutClosure(arg0, arg1, wasm_bindgen_ea8fbf7b51a71c2d___convert__closures_____invoke___web_sys_6eac2fc0ba4852e4___features__gen_IdbVersionChangeEvent__IdbVersionChangeEvent__core_6a51abefd5362b2___result__Result_____wasm_bindgen_ea8fbf7b51a71c2d___JsValue___true_);
   return ret;
 }
 function __wbindgen_generic_0000000000000004(arg0, arg1) {
-  const ret = makeMutClosure(arg0, arg1, wasm_bindgen_fb1aa0a5565d126b___convert__closures_____invoke_______true_);
+  const ret = makeMutClosure(arg0, arg1, wasm_bindgen_ea8fbf7b51a71c2d___convert__closures_____invoke_______true_);
   return ret;
 }
 function __wbindgen_generic_0000000000000005(arg0) {
@@ -42743,33 +43012,32 @@ function __wbindgen_generic_000000000000000a(arg0, arg1) {
 }
 function __wbindgen_init_externref_table() {
   const table = wasm.__wbindgen_externrefs;
-  const offset = table.grow(4);
   table.set(0, void 0);
-  table.set(offset + 0, void 0);
-  table.set(offset + 1, null);
-  table.set(offset + 2, true);
-  table.set(offset + 3, false);
+  table.set(1024, void 0);
+  table.set(1025, null);
+  table.set(1026, true);
+  table.set(1027, false);
 }
-function wasm_bindgen_fb1aa0a5565d126b___convert__closures_____invoke_______true_(arg0, arg1) {
-  wasm.wasm_bindgen_fb1aa0a5565d126b___convert__closures_____invoke_______true_(arg0, arg1);
+function wasm_bindgen_ea8fbf7b51a71c2d___convert__closures_____invoke_______true_(arg0, arg1) {
+  wasm.wasm_bindgen_ea8fbf7b51a71c2d___convert__closures_____invoke_______true_(arg0, arg1);
 }
-function wasm_bindgen_fb1aa0a5565d126b___convert__closures_____invoke___web_sys_bdc2d48dd993c2a1___features__gen_Event__Event______true_(arg0, arg1, arg2) {
-  wasm.wasm_bindgen_fb1aa0a5565d126b___convert__closures_____invoke___web_sys_bdc2d48dd993c2a1___features__gen_Event__Event______true_(arg0, arg1, arg2);
+function wasm_bindgen_ea8fbf7b51a71c2d___convert__closures_____invoke___web_sys_6eac2fc0ba4852e4___features__gen_Event__Event______true_(arg0, arg1, arg2) {
+  wasm.wasm_bindgen_ea8fbf7b51a71c2d___convert__closures_____invoke___web_sys_6eac2fc0ba4852e4___features__gen_Event__Event______true_(arg0, arg1, arg2);
 }
-function wasm_bindgen_fb1aa0a5565d126b___convert__closures_____invoke___wasm_bindgen_fb1aa0a5565d126b___JsValue__core_37ee0ce0c4cd57d5___result__Result_____wasm_bindgen_fb1aa0a5565d126b___JsError___true_(arg0, arg1, arg2) {
-  const ret = wasm.wasm_bindgen_fb1aa0a5565d126b___convert__closures_____invoke___wasm_bindgen_fb1aa0a5565d126b___JsValue__core_37ee0ce0c4cd57d5___result__Result_____wasm_bindgen_fb1aa0a5565d126b___JsError___true_(arg0, arg1, arg2);
+function wasm_bindgen_ea8fbf7b51a71c2d___convert__closures_____invoke___wasm_bindgen_ea8fbf7b51a71c2d___JsValue__core_6a51abefd5362b2___result__Result_____wasm_bindgen_ea8fbf7b51a71c2d___JsError___true_(arg0, arg1, arg2) {
+  const ret = wasm.wasm_bindgen_ea8fbf7b51a71c2d___convert__closures_____invoke___wasm_bindgen_ea8fbf7b51a71c2d___JsValue__core_6a51abefd5362b2___result__Result_____wasm_bindgen_ea8fbf7b51a71c2d___JsError___true_(arg0, arg1, arg2);
   if (ret[1]) {
     throw takeFromExternrefTable0(ret[0]);
   }
 }
-function wasm_bindgen_fb1aa0a5565d126b___convert__closures_____invoke___wasm_bindgen_fb1aa0a5565d126b___JsValue__core_37ee0ce0c4cd57d5___result__Result_____wasm_bindgen_fb1aa0a5565d126b___JsError___true__590(arg0, arg1, arg2) {
-  const ret = wasm.wasm_bindgen_fb1aa0a5565d126b___convert__closures_____invoke___wasm_bindgen_fb1aa0a5565d126b___JsValue__core_37ee0ce0c4cd57d5___result__Result_____wasm_bindgen_fb1aa0a5565d126b___JsError___true__590(arg0, arg1, arg2);
+function wasm_bindgen_ea8fbf7b51a71c2d___convert__closures_____invoke___web_sys_6eac2fc0ba4852e4___features__gen_IdbVersionChangeEvent__IdbVersionChangeEvent__core_6a51abefd5362b2___result__Result_____wasm_bindgen_ea8fbf7b51a71c2d___JsValue___true_(arg0, arg1, arg2) {
+  const ret = wasm.wasm_bindgen_ea8fbf7b51a71c2d___convert__closures_____invoke___web_sys_6eac2fc0ba4852e4___features__gen_IdbVersionChangeEvent__IdbVersionChangeEvent__core_6a51abefd5362b2___result__Result_____wasm_bindgen_ea8fbf7b51a71c2d___JsValue___true_(arg0, arg1, arg2);
   if (ret[1]) {
     throw takeFromExternrefTable0(ret[0]);
   }
 }
-function wasm_bindgen_fb1aa0a5565d126b___convert__closures_____invoke___js_sys_55227c9ee44d5ef3___Function_fn_wasm_bindgen_fb1aa0a5565d126b___JsValue_____wasm_bindgen_fb1aa0a5565d126b___sys__Undefined___js_sys_55227c9ee44d5ef3___Function_fn_wasm_bindgen_fb1aa0a5565d126b___JsValue_____wasm_bindgen_fb1aa0a5565d126b___sys__Undefined_______true_(arg0, arg1, arg2, arg3) {
-  wasm.wasm_bindgen_fb1aa0a5565d126b___convert__closures_____invoke___js_sys_55227c9ee44d5ef3___Function_fn_wasm_bindgen_fb1aa0a5565d126b___JsValue_____wasm_bindgen_fb1aa0a5565d126b___sys__Undefined___js_sys_55227c9ee44d5ef3___Function_fn_wasm_bindgen_fb1aa0a5565d126b___JsValue_____wasm_bindgen_fb1aa0a5565d126b___sys__Undefined_______true_(arg0, arg1, arg2, arg3);
+function wasm_bindgen_ea8fbf7b51a71c2d___convert__closures_____invoke___js_sys_61f5f2b43f81d4b7___Function_fn_wasm_bindgen_ea8fbf7b51a71c2d___JsValue_____wasm_bindgen_ea8fbf7b51a71c2d___sys__Undefined___js_sys_61f5f2b43f81d4b7___Function_fn_wasm_bindgen_ea8fbf7b51a71c2d___JsValue_____wasm_bindgen_ea8fbf7b51a71c2d___sys__Undefined_______true_(arg0, arg1, arg2, arg3) {
+  wasm.wasm_bindgen_ea8fbf7b51a71c2d___convert__closures_____invoke___js_sys_61f5f2b43f81d4b7___Function_fn_wasm_bindgen_ea8fbf7b51a71c2d___JsValue_____wasm_bindgen_ea8fbf7b51a71c2d___sys__Undefined___js_sys_61f5f2b43f81d4b7___Function_fn_wasm_bindgen_ea8fbf7b51a71c2d___JsValue_____wasm_bindgen_ea8fbf7b51a71c2d___sys__Undefined_______true_(arg0, arg1, arg2, arg3);
 }
 function addToExternrefTable0(obj) {
   const idx = wasm.__externref_table_alloc();
@@ -42782,60 +43050,46 @@ function _assertClass(instance, klass) {
   }
 }
 function debugString(val) {
-  const type = typeof val;
-  if (type == "number" || type == "boolean" || val == null) {
-    return `${val}`;
-  }
-  if (type == "string") {
-    return `"${val}"`;
-  }
-  if (type == "symbol") {
-    const description = val.description;
-    if (description == null) {
-      return "Symbol";
-    } else {
-      return `Symbol(${description})`;
-    }
-  }
-  if (type == "function") {
-    const name = val.name;
-    if (typeof name == "string" && name.length > 0) {
-      return `Function(${name})`;
-    } else {
-      return "Function";
-    }
-  }
-  if (Array.isArray(val)) {
-    const length = val.length;
-    let debug = "[";
-    if (length > 0) {
-      debug += debugString(val[0]);
-    }
-    for (let i = 1; i < length; i++) {
-      debug += ", " + debugString(val[i]);
-    }
-    debug += "]";
-    return debug;
-  }
-  const builtInMatches = /\[object ([^\]]+)\]/.exec(toString.call(val));
-  let className;
-  if (builtInMatches && builtInMatches.length > 1) {
-    className = builtInMatches[1];
-  } else {
-    return toString.call(val);
-  }
-  if (className == "Object") {
-    try {
-      return "Object(" + JSON.stringify(val) + ")";
-    } catch (_) {
-      return "Object";
-    }
-  }
-  if (val instanceof Error) {
-    return `${val.name}: ${val.message}
+  switch (typeof val) {
+    // primitive types
+    case "number":
+    case "boolean":
+    case "undefined":
+      return `${val}`;
+    case "string":
+      return JSON.stringify(val);
+    case "bigint":
+      return `${val}n`;
+    case "symbol":
+      return val.description !== void 0 ? `Symbol(${val.description})` : "Symbol";
+    case "function":
+      return typeof val.name === "string" && val.name !== "" ? `Function(${val.name})` : "Function";
+    case "object": {
+      if (val === null) {
+        return "null";
+      }
+      if (Array.isArray(val)) {
+        return "[" + Array.from(val, debugString).join(", ") + "]";
+      }
+      if (val instanceof Error) {
+        return `${val.name}: ${val.message}
 ${val.stack}`;
+      }
+      const toStringOutput = toString.call(val);
+      const className = /\[object ([^\]]+)\]/.exec(toStringOutput)?.[1];
+      if (className === void 0) {
+        return toStringOutput;
+      }
+      if (className === "Object") {
+        try {
+          return "Object(" + JSON.stringify(val) + ")";
+        } catch (_) {
+          return "Object";
+        }
+      }
+      return className;
+    }
   }
-  return className;
 }
 function getArrayJsValueFromWasm0(ptr, len) {
   ptr = ptr >>> 0;
@@ -42862,7 +43116,8 @@ function getDataViewMemory0() {
   return cachedDataViewMemory0;
 }
 function getStringFromWasm0(ptr, len) {
-  return decodeText(ptr >>> 0, len);
+  ptr = ptr >>> 0;
+  return decodeText(getUint8ArrayMemory0().subarray(ptr, ptr + len));
 }
 function getUint16ArrayMemory0() {
   if (cachedUint16ArrayMemory0 === null || cachedUint16ArrayMemory0.byteLength === 0) {
@@ -42960,19 +43215,19 @@ function takeFromExternrefTable0(idx) {
   wasm.__externref_table_dealloc(idx);
   return value;
 }
-function decodeText(ptr, len) {
-  numBytesDecoded += len;
+function decodeText(bytes) {
+  numBytesDecoded += bytes.length;
   if (numBytesDecoded >= MAX_SAFARI_DECODE_BYTES) {
-    cachedTextDecoder = new TextDecoder("utf-8", { ignoreBOM: true, fatal: true });
+    cachedTextDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
     cachedTextDecoder.decode();
-    numBytesDecoded = len;
+    numBytesDecoded = bytes.length;
   }
-  return cachedTextDecoder.decode(getUint8ArrayMemory0().subarray(ptr, ptr + len));
+  return cachedTextDecoder.decode(bytes);
 }
 function __wbg_set_wasm(val) {
   wasm = val;
 }
-var Attachment, BackupDecryptionKey, BackupKeys, BackupSecretsBundle, Base64EncodedPkMessage, BaseMigrationData, CancelInfo, CheckCode, CollectStrategy, CrossSigningBootstrapRequests, CrossSigningKeyExport, CrossSigningStatus, Curve25519PublicKey, Curve25519SecretKey, DecryptedRoomEvent, DecryptedToDeviceEvent, DecryptionErrorCode, DecryptionSettings, DehydratedDevice, DehydratedDeviceKey, DehydratedDevices, Device, DeviceId, DeviceKey, DeviceKeyAlgorithm, DeviceKeyAlgorithmName, DeviceKeyId, DeviceKeyName, DeviceLists, Ecies, Ed25519PublicKey, Ed25519Signature, Emoji, EncryptedAttachment, EncryptionAlgorithm, EncryptionInfo, EncryptionSettings, EstablishedEcies, EventId, HistoryVisibility2, IdentityKeys, InboundCreationResult, InboundGroupSession, InvalidToDeviceEvent, KeysBackupRequest, KeysClaimRequest, KeysQueryRequest, KeysUploadRequest, LocalTrust, LoggerLevel, MaybeSignature, MegolmDecryptionError, MegolmV1BackupKey, Migration, Msc4108IntentData, Msc4388IntentData, OlmMachine, OtherUserIdentity, OutboundCreationResult, OwnUserIdentity, PickledInboundGroupSession, PickledSession, PkDecryption, PkEncryption, PkMessage, PlainTextToDeviceEvent, ProcessedToDeviceEventType, PutDehydratedDeviceRequest, Qr, QrCode, QrCodeData, QrCodeIntent, QrCodeIntentData, QrCodeScan, QrState, RehydratedDevice, RequestType, RoomId, RoomKeyCounts, RoomKeyImportResult, RoomKeyInfo, RoomKeyWithheldInfo, RoomMessageRequest, RoomPendingKeyBundleDetails, RoomSettings, Sas, SecretsBundle, ServerName, ShieldColor, ShieldState, ShieldStateCode, Signature, SignatureState, SignatureUploadRequest, SignatureVerification, Signatures, StoreHandle, StoredRoomKeyBundleData, ToDeviceEncryptionInfo, ToDeviceRequest, ToDeviceUnableToDecryptInfo, ToDeviceUnableToDecryptReason, Tracing, TrustRequirement, UTDToDeviceEvent, UploadSigningKeysRequest, UserDevices, UserId, VerificationMethod, VerificationRequest, VerificationRequestPhase, Versions, __wbindgen_enum_IdbRequestReadyState, __wbindgen_enum_IdbTransactionMode, AttachmentFinalization, BackupDecryptionKeyFinalization, BackupKeysFinalization, BackupSecretsBundleFinalization, Base64EncodedPkMessageFinalization, BaseMigrationDataFinalization, CancelInfoFinalization, CheckCodeFinalization, CollectStrategyFinalization, CrossSigningBootstrapRequestsFinalization, CrossSigningKeyExportFinalization, CrossSigningStatusFinalization, Curve25519PublicKeyFinalization, Curve25519SecretKeyFinalization, DecryptedRoomEventFinalization, DecryptedToDeviceEventFinalization, DecryptionSettingsFinalization, DehydratedDeviceFinalization, DehydratedDeviceKeyFinalization, DehydratedDevicesFinalization, DeviceFinalization, DeviceIdFinalization, DeviceKeyFinalization, DeviceKeyAlgorithmFinalization, DeviceKeyIdFinalization, DeviceListsFinalization, EciesFinalization, Ed25519PublicKeyFinalization, Ed25519SignatureFinalization, EmojiFinalization, EncryptedAttachmentFinalization, EncryptionInfoFinalization, EncryptionSettingsFinalization, EstablishedEciesFinalization, EventIdFinalization, IdentityKeysFinalization, InboundCreationResultFinalization, InboundGroupSessionFinalization, InvalidToDeviceEventFinalization, KeysBackupRequestFinalization, KeysClaimRequestFinalization, KeysQueryRequestFinalization, KeysUploadRequestFinalization, MaybeSignatureFinalization, MegolmDecryptionErrorFinalization, MegolmV1BackupKeyFinalization, MigrationFinalization, Msc4108IntentDataFinalization, Msc4388IntentDataFinalization, OlmMachineFinalization, OtherUserIdentityFinalization, OutboundCreationResultFinalization, OwnUserIdentityFinalization, PickledInboundGroupSessionFinalization, PickledSessionFinalization, PkDecryptionFinalization, PkEncryptionFinalization, PkMessageFinalization, PlainTextToDeviceEventFinalization, PutDehydratedDeviceRequestFinalization, QrFinalization, QrCodeFinalization, QrCodeDataFinalization, QrCodeIntentDataFinalization, QrCodeScanFinalization, RehydratedDeviceFinalization, RoomIdFinalization, RoomKeyCountsFinalization, RoomKeyImportResultFinalization, RoomKeyInfoFinalization, RoomKeyWithheldInfoFinalization, RoomMessageRequestFinalization, RoomPendingKeyBundleDetailsFinalization, RoomSettingsFinalization, SasFinalization, SecretsBundleFinalization, ServerNameFinalization, ShieldStateFinalization, SignatureFinalization, SignatureUploadRequestFinalization, SignatureVerificationFinalization, SignaturesFinalization, StoreHandleFinalization, StoredRoomKeyBundleDataFinalization, ToDeviceEncryptionInfoFinalization, ToDeviceRequestFinalization, ToDeviceUnableToDecryptInfoFinalization, TracingFinalization, UTDToDeviceEventFinalization, UploadSigningKeysRequestFinalization, UserDevicesFinalization, UserIdFinalization, VerificationRequestFinalization, VersionsFinalization, CLOSURE_DTORS, cachedDataViewMemory0, cachedUint16ArrayMemory0, cachedUint8ArrayMemory0, cachedTextDecoder, MAX_SAFARI_DECODE_BYTES, numBytesDecoded, cachedTextEncoder, WASM_VECTOR_LEN, wasm;
+var Attachment, BackupDecryptionKey, BackupKeys, BackupSecretsBundle, Base64EncodedPkMessage, BaseMigrationData, BidirectionalCreationResult, CancelInfo, CheckCode, CollectStrategy, CrossSigningBootstrapRequests, CrossSigningKeyExport, CrossSigningStatus, Curve25519PublicKey, Curve25519SecretKey, DecryptedRoomEvent, DecryptedToDeviceEvent, DecryptionErrorCode, DecryptionSettings, DehydratedDevice, DehydratedDeviceKey, DehydratedDevices, Device, DeviceId, DeviceKey, DeviceKeyAlgorithm, DeviceKeyAlgorithmName, DeviceKeyId, DeviceKeyName, DeviceLists, Ecies, Ed25519PublicKey, Ed25519Signature, Emoji, EncryptedAttachment, EncryptionAlgorithm, EncryptionInfo, EncryptionSettings, EstablishedEcies, EstablishedHpkeChannel, EventId, HistoryVisibility2, HpkeCheckCode, HpkeRecipientChannel, HpkeRecipientCreationResult, HpkeSenderChannel, HpkeSenderCreationResult, IdentityKeys, InboundCreationResult, InboundGroupSession, InvalidToDeviceEvent, KeysBackupRequest, KeysClaimRequest, KeysQueryRequest, KeysUploadRequest, LocalTrust, LoggerLevel, MaybeSignature, MegolmDecryptionError, MegolmV1BackupKey, Migration, Msc4108IntentData, Msc4388IntentData, OlmMachine, OtherUserIdentity, OutboundCreationResult, OwnUserIdentity, PickledInboundGroupSession, PickledSession, PkDecryption, PkEncryption, PkMessage, PlainTextToDeviceEvent, ProcessedToDeviceEventType, PutDehydratedDeviceRequest, Qr, QrCode, QrCodeData, QrCodeIntent, QrCodeIntentData, QrCodeScan, QrState, RehydratedDevice, RequestType, RoomId, RoomKeyCounts, RoomKeyImportResult, RoomKeyInfo, RoomKeyWithheldInfo, RoomMessageRequest, RoomPendingKeyBundleDetails, RoomSettings, Sas, SecretsBundle, ServerName, ShieldColor, ShieldState, ShieldStateCode, Signature, SignatureState, SignatureUploadRequest, SignatureVerification, Signatures, StoreHandle, StoredRoomKeyBundleData, ToDeviceEncryptionInfo, ToDeviceRequest, ToDeviceUnableToDecryptInfo, ToDeviceUnableToDecryptReason, Tracing, TrustRequirement, UTDToDeviceEvent, UncommittedCrossSigningReset, UnidirectionalRecipientChannel, UnidirectionalSenderChannel, UploadSigningKeysRequest, UserDevices, UserId, VerificationMethod, VerificationRequest, VerificationRequestPhase, Versions, __wbindgen_enum_IdbRequestReadyState, __wbindgen_enum_IdbTransactionMode, AttachmentFinalization, BackupDecryptionKeyFinalization, BackupKeysFinalization, BackupSecretsBundleFinalization, Base64EncodedPkMessageFinalization, BaseMigrationDataFinalization, BidirectionalCreationResultFinalization, CancelInfoFinalization, CheckCodeFinalization, CollectStrategyFinalization, CrossSigningBootstrapRequestsFinalization, CrossSigningKeyExportFinalization, CrossSigningStatusFinalization, Curve25519PublicKeyFinalization, Curve25519SecretKeyFinalization, DecryptedRoomEventFinalization, DecryptedToDeviceEventFinalization, DecryptionSettingsFinalization, DehydratedDeviceFinalization, DehydratedDeviceKeyFinalization, DehydratedDevicesFinalization, DeviceFinalization, DeviceIdFinalization, DeviceKeyFinalization, DeviceKeyAlgorithmFinalization, DeviceKeyIdFinalization, DeviceListsFinalization, EciesFinalization, Ed25519PublicKeyFinalization, Ed25519SignatureFinalization, EmojiFinalization, EncryptedAttachmentFinalization, EncryptionInfoFinalization, EncryptionSettingsFinalization, EstablishedEciesFinalization, EstablishedHpkeChannelFinalization, EventIdFinalization, HpkeCheckCodeFinalization, HpkeRecipientChannelFinalization, HpkeRecipientCreationResultFinalization, HpkeSenderChannelFinalization, HpkeSenderCreationResultFinalization, IdentityKeysFinalization, InboundCreationResultFinalization, InboundGroupSessionFinalization, InvalidToDeviceEventFinalization, KeysBackupRequestFinalization, KeysClaimRequestFinalization, KeysQueryRequestFinalization, KeysUploadRequestFinalization, MaybeSignatureFinalization, MegolmDecryptionErrorFinalization, MegolmV1BackupKeyFinalization, MigrationFinalization, Msc4108IntentDataFinalization, Msc4388IntentDataFinalization, OlmMachineFinalization, OtherUserIdentityFinalization, OutboundCreationResultFinalization, OwnUserIdentityFinalization, PickledInboundGroupSessionFinalization, PickledSessionFinalization, PkDecryptionFinalization, PkEncryptionFinalization, PkMessageFinalization, PlainTextToDeviceEventFinalization, PutDehydratedDeviceRequestFinalization, QrFinalization, QrCodeFinalization, QrCodeDataFinalization, QrCodeIntentDataFinalization, QrCodeScanFinalization, RehydratedDeviceFinalization, RoomIdFinalization, RoomKeyCountsFinalization, RoomKeyImportResultFinalization, RoomKeyInfoFinalization, RoomKeyWithheldInfoFinalization, RoomMessageRequestFinalization, RoomPendingKeyBundleDetailsFinalization, RoomSettingsFinalization, SasFinalization, SecretsBundleFinalization, ServerNameFinalization, ShieldStateFinalization, SignatureFinalization, SignatureUploadRequestFinalization, SignatureVerificationFinalization, SignaturesFinalization, StoreHandleFinalization, StoredRoomKeyBundleDataFinalization, ToDeviceEncryptionInfoFinalization, ToDeviceRequestFinalization, ToDeviceUnableToDecryptInfoFinalization, TracingFinalization, UTDToDeviceEventFinalization, UncommittedCrossSigningResetFinalization, UnidirectionalRecipientChannelFinalization, UnidirectionalSenderChannelFinalization, UploadSigningKeysRequestFinalization, UserDevicesFinalization, UserIdFinalization, VerificationRequestFinalization, VersionsFinalization, CLOSURE_DTORS, cachedDataViewMemory0, cachedUint16ArrayMemory0, cachedUint8ArrayMemory0, cachedTextDecoder, MAX_SAFARI_DECODE_BYTES, numBytesDecoded, cachedTextEncoder, WASM_VECTOR_LEN, wasm;
 var init_matrix_sdk_crypto_wasm_bg = __esm({
   "node_modules/@matrix-org/matrix-sdk-crypto-wasm/pkg/matrix_sdk_crypto_wasm_bg.js"() {
     Attachment = class {
@@ -43016,7 +43271,7 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
        * It produces an `EncryptedAttachment`, which can be used to
        * retrieve the media encryption information, or the encrypted
        * data.
-       * @param {Uint8Array} array
+       * @param {Uint8Array | number[]} array
        * @returns {EncryptedAttachment}
        */
       static encrypt(array) {
@@ -43067,12 +43322,26 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
         let deferred5_0;
         let deferred5_1;
         try {
-          const ptr0 = passStringToWasm0(ephemeral_key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-          const len0 = WASM_VECTOR_LEN;
-          const ptr1 = passStringToWasm0(mac, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-          const len1 = WASM_VECTOR_LEN;
-          const ptr2 = passStringToWasm0(ciphertext, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-          const len2 = WASM_VECTOR_LEN;
+          let ptr0, len0, ptr1, len1, ptr2, len2;
+          try {
+            ptr0 = passStringToWasm0(ephemeral_key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(mac, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+            ptr2 = passStringToWasm0(ciphertext, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len2 = WASM_VECTOR_LEN;
+          } catch (e) {
+            if (ptr2) {
+              wasm.__wbindgen_free(ptr2, len2 * 1, 1);
+            }
+            if (ptr1) {
+              wasm.__wbindgen_free(ptr1, len1 * 1, 1);
+            }
+            if (ptr0) {
+              wasm.__wbindgen_free(ptr0, len0 * 1, 1);
+            }
+            throw e;
+          }
           const ret = wasm.backupdecryptionkey_decryptV1(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2);
           var ptr4 = ret[0];
           var len4 = ret[1];
@@ -43284,12 +43553,26 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
        * @param {string} ephemeral_key
        */
       constructor(ciphertext, mac, ephemeral_key) {
-        const ptr0 = passStringToWasm0(ciphertext, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ptr1 = passStringToWasm0(mac, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len1 = WASM_VECTOR_LEN;
-        const ptr2 = passStringToWasm0(ephemeral_key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len2 = WASM_VECTOR_LEN;
+        let ptr0, len0, ptr1, len1, ptr2, len2;
+        try {
+          ptr0 = passStringToWasm0(ciphertext, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len0 = WASM_VECTOR_LEN;
+          ptr1 = passStringToWasm0(mac, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len1 = WASM_VECTOR_LEN;
+          ptr2 = passStringToWasm0(ephemeral_key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len2 = WASM_VECTOR_LEN;
+        } catch (e) {
+          if (ptr2) {
+            wasm.__wbindgen_free(ptr2, len2 * 1, 1);
+          }
+          if (ptr1) {
+            wasm.__wbindgen_free(ptr1, len1 * 1, 1);
+          }
+          if (ptr0) {
+            wasm.__wbindgen_free(ptr0, len0 * 1, 1);
+          }
+          throw e;
+        }
         const ret = wasm.base64encodedpkmessage_new(ptr0, len0, ptr1, len1, ptr2, len2);
         this.__wbg_ptr = ret;
         Base64EncodedPkMessageFinalization.register(this, this.__wbg_ptr, this);
@@ -43571,6 +43854,67 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
       }
     };
     if (Symbol.dispose) BaseMigrationData.prototype[Symbol.dispose] = BaseMigrationData.prototype.free;
+    BidirectionalCreationResult = class _BidirectionalCreationResult {
+      static __wrap(ptr) {
+        const obj = Object.create(_BidirectionalCreationResult.prototype);
+        obj.__wbg_ptr = ptr;
+        BidirectionalCreationResultFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+      }
+      __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        BidirectionalCreationResultFinalization.unregister(this);
+        return ptr;
+      }
+      free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_bidirectionalcreationresult_free(ptr, 0);
+      }
+      /**
+       * The fully established HPKE channel.
+       * @returns {EstablishedHpkeChannel}
+       */
+      get channel() {
+        const ret = wasm.__wbg_get_bidirectionalcreationresult_channel(this.__wbg_ptr);
+        return EstablishedHpkeChannel.__wrap(ret);
+      }
+      /**
+       * The initial response.
+       * @returns {string}
+       */
+      get initialResponse() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+          const ret = wasm.__wbg_get_bidirectionalcreationresult_initialResponse(this.__wbg_ptr);
+          deferred1_0 = ret[0];
+          deferred1_1 = ret[1];
+          return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+          wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+      }
+      /**
+       * The fully established HPKE channel.
+       * @param {EstablishedHpkeChannel} arg0
+       */
+      set channel(arg0) {
+        _assertClass(arg0, EstablishedHpkeChannel);
+        var ptr0 = arg0.__destroy_into_raw();
+        wasm.__wbg_set_bidirectionalcreationresult_channel(this.__wbg_ptr, ptr0);
+      }
+      /**
+       * The initial response.
+       * @param {string} arg0
+       */
+      set initialResponse(arg0) {
+        const ptr0 = passStringToWasm0(arg0, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_bidirectionalcreationresult_initialResponse(this.__wbg_ptr, ptr0, len0);
+      }
+    };
+    if (Symbol.dispose) BidirectionalCreationResult.prototype[Symbol.dispose] = BidirectionalCreationResult.prototype.free;
     CancelInfo = class _CancelInfo {
       static __wrap(ptr) {
         const obj = Object.create(_CancelInfo.prototype);
@@ -44024,7 +44368,7 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
       }
       /**
        * Creates a `Curve25519SecretKey` from a raw byte slice.
-       * @param {Uint8Array} slice
+       * @param {Uint8Array | number[]} slice
        * @returns {Curve25519SecretKey}
        */
       static fromUint8Array(slice) {
@@ -44564,12 +44908,20 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
        * @returns {Promise<string>}
        */
       encryptToDeviceEvent(event_type, content, share_strategy) {
-        const ptr0 = passStringToWasm0(event_type, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
-        let ptr1 = 0;
-        if (!isLikeNone(share_strategy)) {
-          _assertClass(share_strategy, CollectStrategy);
-          ptr1 = share_strategy.__destroy_into_raw();
+        let ptr0, len0, ptr1 = 0;
+        try {
+          ptr0 = passStringToWasm0(event_type, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len0 = WASM_VECTOR_LEN;
+          if (!isLikeNone(share_strategy)) {
+            _assertClass(share_strategy, CollectStrategy);
+            ptr1 = share_strategy.__destroy_into_raw();
+          }
+        } catch (e) {
+          if (ptr1) wasm.__wbg_collectstrategy_free(ptr1, 1);
+          if (ptr0) {
+            wasm.__wbindgen_free(ptr0, len0 * 1, 1);
+          }
+          throw e;
         }
         const ret = wasm.device_encryptToDeviceEvent(this.__wbg_ptr, ptr0, len0, content, ptr1);
         return ret;
@@ -44681,8 +45033,22 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
        * @returns {[VerificationRequest, ToDeviceRequest]}
        */
       requestVerification(methods) {
-        var ptr0 = isLikeNone(methods) ? 0 : passArrayJsValueToWasm0(methods, wasm.__wbindgen_malloc);
-        var len0 = WASM_VECTOR_LEN;
+        let ptr0 = 0, len0 = 0;
+        try {
+          if (!isLikeNone(methods)) {
+            len0 = methods.length;
+            ptr0 = wasm.__wbindgen_malloc(len0 * 8, 8) >>> 0;
+            const view0 = getDataViewMemory0();
+            for (let j0 = 0; j0 < len0; j0++) {
+              const e0 = methods[j0];
+              const p0 = ptr0 + j0 * 8;
+              view0.setFloat64(p0 + 0, e0, true);
+            }
+          }
+        } catch (e) {
+          if (ptr0) wasm.__wbindgen_free(ptr0, len0 * 8, 8);
+          throw e;
+        }
         const ret = wasm.device_requestVerification(this.__wbg_ptr, ptr0, len0);
         if (ret[2]) {
           throw takeFromExternrefTable0(ret[1]);
@@ -45050,10 +45416,23 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
        * @param {UserId[] | null} [left]
        */
       constructor(changed, left) {
-        var ptr0 = isLikeNone(changed) ? 0 : passArrayJsValueToWasm0(changed, wasm.__wbindgen_malloc);
-        var len0 = WASM_VECTOR_LEN;
-        var ptr1 = isLikeNone(left) ? 0 : passArrayJsValueToWasm0(left, wasm.__wbindgen_malloc);
-        var len1 = WASM_VECTOR_LEN;
+        let ptr0, len0, ptr1, len1;
+        try {
+          ptr0 = isLikeNone(changed) ? 0 : passArrayJsValueToWasm0(changed, wasm.__wbindgen_malloc);
+          len0 = WASM_VECTOR_LEN;
+          ptr1 = isLikeNone(left) ? 0 : passArrayJsValueToWasm0(left, wasm.__wbindgen_malloc);
+          len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+          if (ptr1) {
+            wasm.__externref_drop_slice(ptr1, len1);
+            wasm.__wbindgen_free(ptr1, len1 * 4, 4);
+          }
+          if (ptr0) {
+            wasm.__externref_drop_slice(ptr0, len0);
+            wasm.__wbindgen_free(ptr0, len0 * 4, 4);
+          }
+          throw e;
+        }
         const ret = wasm.devicelists_new(ptr0, len0, ptr1, len1);
         if (ret[2]) {
           throw takeFromExternrefTable0(ret[1]);
@@ -45338,14 +45717,25 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
        *
        * See [the specification to learn
        * more](https://spec.matrix.org/unstable/client-server-api/#extensions-to-mroommessage-msgtypes).
-       * @param {Uint8Array} encrypted_data
+       * @param {Uint8Array | number[]} encrypted_data
        * @param {string} media_encryption_info
        */
       constructor(encrypted_data, media_encryption_info) {
-        const ptr0 = passArray8ToWasm0(encrypted_data, wasm.__wbindgen_malloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ptr1 = passStringToWasm0(media_encryption_info, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len1 = WASM_VECTOR_LEN;
+        let ptr0, len0, ptr1, len1;
+        try {
+          ptr0 = passArray8ToWasm0(encrypted_data, wasm.__wbindgen_malloc);
+          len0 = WASM_VECTOR_LEN;
+          ptr1 = passStringToWasm0(media_encryption_info, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+          if (ptr1) {
+            wasm.__wbindgen_free(ptr1, len1 * 1, 1);
+          }
+          if (ptr0) {
+            wasm.__wbindgen_free(ptr0, len0 * 1, 1);
+          }
+          throw e;
+        }
         const ret = wasm.encryptedattachment_new(ptr0, len0, ptr1, len1);
         if (ret[2]) {
           throw takeFromExternrefTable0(ret[1]);
@@ -45769,6 +46159,121 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
       }
     };
     if (Symbol.dispose) EstablishedEcies.prototype[Symbol.dispose] = EstablishedEcies.prototype.free;
+    EstablishedHpkeChannel = class _EstablishedHpkeChannel {
+      static __wrap(ptr) {
+        const obj = Object.create(_EstablishedHpkeChannel.prototype);
+        obj.__wbg_ptr = ptr;
+        EstablishedHpkeChannelFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+      }
+      __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        EstablishedHpkeChannelFinalization.unregister(this);
+        return ptr;
+      }
+      free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_establishedhpkechannel_free(ptr, 0);
+      }
+      /**
+       * Get the `CheckCode` which uniquely identifies this { @link
+       * EstablishedHpkeChannel }.
+       *
+       * This check code can be used to verify and confirm that both sides of the
+       * session are indeed using the same shared secret.
+       * @returns {HpkeCheckCode}
+       */
+      get checkCode() {
+        const ret = wasm.establishedhpkechannel_checkCode(this.__wbg_ptr);
+        return HpkeCheckCode.__wrap(ret);
+      }
+      /**
+       * Decrypt the given message using this HPKE channel.
+       * @param {string} message
+       * @param {Uint8Array | number[]} aad
+       * @returns {string}
+       */
+      open(message, aad) {
+        let deferred4_0;
+        let deferred4_1;
+        try {
+          let ptr0, len0, ptr1, len1;
+          try {
+            ptr0 = passStringToWasm0(message, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passArray8ToWasm0(aad, wasm.__wbindgen_malloc);
+            len1 = WASM_VECTOR_LEN;
+          } catch (e) {
+            if (ptr1) {
+              wasm.__wbindgen_free(ptr1, len1 * 1, 1);
+            }
+            if (ptr0) {
+              wasm.__wbindgen_free(ptr0, len0 * 1, 1);
+            }
+            throw e;
+          }
+          const ret = wasm.establishedhpkechannel_open(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+          var ptr3 = ret[0];
+          var len3 = ret[1];
+          if (ret[3]) {
+            ptr3 = 0;
+            len3 = 0;
+            throw takeFromExternrefTable0(ret[2]);
+          }
+          deferred4_0 = ptr3;
+          deferred4_1 = len3;
+          return getStringFromWasm0(ptr3, len3);
+        } finally {
+          wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+        }
+      }
+      /**
+       * Get our `Curve25519PublicKey`.
+       *
+       * This public key needs to be sent to the other side so that it can
+       * complete the HPKE channel establishment.
+       * @returns {Curve25519PublicKey}
+       */
+      get publicKey() {
+        const ret = wasm.establishedhpkechannel_publicKey(this.__wbg_ptr);
+        return Curve25519PublicKey.__wrap(ret);
+      }
+      /**
+       * Encrypt the given plaintext using this HPKE channel.
+       * @param {string} message
+       * @param {Uint8Array | number[]} aad
+       * @returns {string}
+       */
+      seal(message, aad) {
+        let deferred3_0;
+        let deferred3_1;
+        try {
+          let ptr0, len0, ptr1, len1;
+          try {
+            ptr0 = passStringToWasm0(message, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passArray8ToWasm0(aad, wasm.__wbindgen_malloc);
+            len1 = WASM_VECTOR_LEN;
+          } catch (e) {
+            if (ptr1) {
+              wasm.__wbindgen_free(ptr1, len1 * 1, 1);
+            }
+            if (ptr0) {
+              wasm.__wbindgen_free(ptr0, len0 * 1, 1);
+            }
+            throw e;
+          }
+          const ret = wasm.establishedhpkechannel_seal(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+          deferred3_0 = ret[0];
+          deferred3_1 = ret[1];
+          return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+          wasm.__wbindgen_free(deferred3_0, deferred3_1, 1);
+        }
+      }
+    };
+    if (Symbol.dispose) EstablishedHpkeChannel.prototype[Symbol.dispose] = EstablishedHpkeChannel.prototype.free;
     EventId = class {
       __destroy_into_raw() {
         const ptr = this.__wbg_ptr;
@@ -45872,6 +46377,296 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
       WorldReadable: 3,
       "3": "WorldReadable"
     });
+    HpkeCheckCode = class _HpkeCheckCode {
+      static __wrap(ptr) {
+        const obj = Object.create(_HpkeCheckCode.prototype);
+        obj.__wbg_ptr = ptr;
+        HpkeCheckCodeFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+      }
+      __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        HpkeCheckCodeFinalization.unregister(this);
+        return ptr;
+      }
+      free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_hpkecheckcode_free(ptr, 0);
+      }
+      /**
+       * Convert the check code to an array of two bytes.
+       *
+       * The bytes can be converted to a more user-friendly representation. The
+       * {@ link CheckCode.to_digit} converts the bytes to a two-digit number.
+       * @returns {Uint8Array}
+       */
+      as_bytes() {
+        const ret = wasm.hpkecheckcode_as_bytes(this.__wbg_ptr);
+        var v1 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+        wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        return v1;
+      }
+      /**
+       * Convert the check code to two base-10 numbers.
+       *
+       * The number should be displayed with a leading 0 in case the first digit
+       * is a 0.
+       * @returns {number}
+       */
+      to_digit() {
+        const ret = wasm.hpkecheckcode_to_digit(this.__wbg_ptr);
+        return ret;
+      }
+    };
+    if (Symbol.dispose) HpkeCheckCode.prototype[Symbol.dispose] = HpkeCheckCode.prototype.free;
+    HpkeRecipientChannel = class {
+      __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        HpkeRecipientChannelFinalization.unregister(this);
+        return ptr;
+      }
+      free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_hpkerecipientchannel_free(ptr, 0);
+      }
+      /**
+       * Create a { @link UnidirectionalRecipientChannel } from an initial
+       * message encrypted by the other side.
+       * @param {string} initial_message
+       * @param {Uint8Array | number[]} aad
+       * @returns {HpkeRecipientCreationResult}
+       */
+      establishChannel(initial_message, aad) {
+        let ptr0, len0, ptr1, len1;
+        try {
+          ptr0 = passStringToWasm0(initial_message, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len0 = WASM_VECTOR_LEN;
+          ptr1 = passArray8ToWasm0(aad, wasm.__wbindgen_malloc);
+          len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+          if (ptr1) {
+            wasm.__wbindgen_free(ptr1, len1 * 1, 1);
+          }
+          if (ptr0) {
+            wasm.__wbindgen_free(ptr0, len0 * 1, 1);
+          }
+          throw e;
+        }
+        const ret = wasm.hpkerecipientchannel_establishChannel(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+        if (ret[2]) {
+          throw takeFromExternrefTable0(ret[1]);
+        }
+        return HpkeRecipientCreationResult.__wrap(ret[0]);
+      }
+      /**
+       * Create a new, random, unestablished HPKE session.
+       *
+       * This method will use the
+       * [`MATRIX_QR_CODE_LOGIN`](https://github.com/matrix-org/matrix-spec-proposals/pull/4108)
+       * info for domain separation when creating the session.
+       */
+      constructor() {
+        const ret = wasm.hpkerecipientchannel_new();
+        this.__wbg_ptr = ret;
+        HpkeRecipientChannelFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+      }
+      /**
+       * Get our { @link Curve25519PublicKey }.
+       *
+       * This public key needs to be sent to the other side to be able to
+       * establish an HPKE channel.
+       * @returns {Curve25519PublicKey}
+       */
+      get publicKey() {
+        const ret = wasm.hpkerecipientchannel_publicKey(this.__wbg_ptr);
+        return Curve25519PublicKey.__wrap(ret);
+      }
+    };
+    if (Symbol.dispose) HpkeRecipientChannel.prototype[Symbol.dispose] = HpkeRecipientChannel.prototype.free;
+    HpkeRecipientCreationResult = class _HpkeRecipientCreationResult {
+      static __wrap(ptr) {
+        const obj = Object.create(_HpkeRecipientCreationResult.prototype);
+        obj.__wbg_ptr = ptr;
+        HpkeRecipientCreationResultFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+      }
+      __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        HpkeRecipientCreationResultFinalization.unregister(this);
+        return ptr;
+      }
+      free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_hpkerecipientcreationresult_free(ptr, 0);
+      }
+      /**
+       * The established HPKE channel.
+       * @returns {UnidirectionalRecipientChannel}
+       */
+      get channel() {
+        const ret = wasm.__wbg_get_hpkerecipientcreationresult_channel(this.__wbg_ptr);
+        return UnidirectionalRecipientChannel.__wrap(ret);
+      }
+      /**
+       * The plaintext of the initial message.
+       * @returns {string}
+       */
+      get message() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+          const ret = wasm.__wbg_get_hpkerecipientcreationresult_message(this.__wbg_ptr);
+          deferred1_0 = ret[0];
+          deferred1_1 = ret[1];
+          return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+          wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+      }
+      /**
+       * The established HPKE channel.
+       * @param {UnidirectionalRecipientChannel} arg0
+       */
+      set channel(arg0) {
+        _assertClass(arg0, UnidirectionalRecipientChannel);
+        var ptr0 = arg0.__destroy_into_raw();
+        wasm.__wbg_set_hpkerecipientcreationresult_channel(this.__wbg_ptr, ptr0);
+      }
+      /**
+       * The plaintext of the initial message.
+       * @param {string} arg0
+       */
+      set message(arg0) {
+        const ptr0 = passStringToWasm0(arg0, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_hpkerecipientcreationresult_message(this.__wbg_ptr, ptr0, len0);
+      }
+    };
+    if (Symbol.dispose) HpkeRecipientCreationResult.prototype[Symbol.dispose] = HpkeRecipientCreationResult.prototype.free;
+    HpkeSenderChannel = class {
+      __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        HpkeSenderChannelFinalization.unregister(this);
+        return ptr;
+      }
+      free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_hpkesenderchannel_free(ptr, 0);
+      }
+      /**
+       * Create a { @link UnidirectionalRecipientChannel } from an initial
+       * message encrypted by the other side.
+       * @param {Curve25519PublicKey} their_public_key
+       * @param {string} initial_message
+       * @param {Uint8Array | number[]} aad
+       * @returns {HpkeSenderCreationResult}
+       */
+      establishChannel(their_public_key, initial_message, aad) {
+        let ptr0, ptr1, len1, ptr2, len2;
+        try {
+          _assertClass(their_public_key, Curve25519PublicKey);
+          ptr0 = their_public_key.__destroy_into_raw();
+          ptr1 = passStringToWasm0(initial_message, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len1 = WASM_VECTOR_LEN;
+          ptr2 = passArray8ToWasm0(aad, wasm.__wbindgen_malloc);
+          len2 = WASM_VECTOR_LEN;
+        } catch (e) {
+          if (ptr2) {
+            wasm.__wbindgen_free(ptr2, len2 * 1, 1);
+          }
+          if (ptr1) {
+            wasm.__wbindgen_free(ptr1, len1 * 1, 1);
+          }
+          if (ptr0) wasm.__wbg_curve25519publickey_free(ptr0, 1);
+          throw e;
+        }
+        const ret = wasm.hpkesenderchannel_establishChannel(this.__wbg_ptr, ptr0, ptr1, len1, ptr2, len2);
+        if (ret[2]) {
+          throw takeFromExternrefTable0(ret[1]);
+        }
+        return HpkeSenderCreationResult.__wrap(ret[0]);
+      }
+      /**
+       * Create a new, random, unestablished HPKE session.
+       *
+       * This method will use the
+       * [`MATRIX_QR_CODE_LOGIN`](https://github.com/matrix-org/matrix-spec-proposals/pull/4108)
+       * info for domain separation when creating the session.
+       */
+      constructor() {
+        const ret = wasm.hpkesenderchannel_new();
+        this.__wbg_ptr = ret;
+        HpkeSenderChannelFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+      }
+    };
+    if (Symbol.dispose) HpkeSenderChannel.prototype[Symbol.dispose] = HpkeSenderChannel.prototype.free;
+    HpkeSenderCreationResult = class _HpkeSenderCreationResult {
+      static __wrap(ptr) {
+        const obj = Object.create(_HpkeSenderCreationResult.prototype);
+        obj.__wbg_ptr = ptr;
+        HpkeSenderCreationResultFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+      }
+      __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        HpkeSenderCreationResultFinalization.unregister(this);
+        return ptr;
+      }
+      free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_hpkesendercreationresult_free(ptr, 0);
+      }
+      /**
+       * The established HPKE channel.
+       * @returns {UnidirectionalSenderChannel}
+       */
+      get channel() {
+        const ret = wasm.__wbg_get_hpkesendercreationresult_channel(this.__wbg_ptr);
+        return UnidirectionalSenderChannel.__wrap(ret);
+      }
+      /**
+       * The initial encrypted message.
+       * @returns {string}
+       */
+      get message() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+          const ret = wasm.__wbg_get_hpkesendercreationresult_message(this.__wbg_ptr);
+          deferred1_0 = ret[0];
+          deferred1_1 = ret[1];
+          return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+          wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+      }
+      /**
+       * The established HPKE channel.
+       * @param {UnidirectionalSenderChannel} arg0
+       */
+      set channel(arg0) {
+        _assertClass(arg0, UnidirectionalSenderChannel);
+        var ptr0 = arg0.__destroy_into_raw();
+        wasm.__wbg_set_hpkesendercreationresult_channel(this.__wbg_ptr, ptr0);
+      }
+      /**
+       * The initial encrypted message.
+       * @param {string} arg0
+       */
+      set message(arg0) {
+        const ptr0 = passStringToWasm0(arg0, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.__wbg_set_hpkesendercreationresult_message(this.__wbg_ptr, ptr0, len0);
+      }
+    };
+    if (Symbol.dispose) HpkeSenderCreationResult.prototype[Symbol.dispose] = HpkeSenderCreationResult.prototype.free;
     IdentityKeys = class _IdentityKeys {
       static __wrap(ptr) {
         const obj = Object.create(_IdentityKeys.prototype);
@@ -46623,9 +47418,9 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
        * @returns {Promise<void>}
        */
       static migrateMegolmSessions(sessions, pickle_key, store_handle, logger3) {
+        _assertClass(store_handle, StoreHandle);
         const ptr0 = passArrayJsValueToWasm0(sessions, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
-        _assertClass(store_handle, StoreHandle);
         const ret = wasm.migration_migrateMegolmSessions(ptr0, len0, pickle_key, store_handle.__wbg_ptr, isLikeNone(logger3) ? 0 : addToExternrefTable0(logger3));
         if (ret[2]) {
           throw takeFromExternrefTable0(ret[1]);
@@ -46660,9 +47455,9 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
        * @returns {Promise<void>}
        */
       static migrateOlmSessions(sessions, pickle_key, store_handle, logger3) {
+        _assertClass(store_handle, StoreHandle);
         const ptr0 = passArrayJsValueToWasm0(sessions, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
-        _assertClass(store_handle, StoreHandle);
         const ret = wasm.migration_migrateOlmSessions(ptr0, len0, pickle_key, store_handle.__wbg_ptr, isLikeNone(logger3) ? 0 : addToExternrefTable0(logger3));
         if (ret[2]) {
           throw takeFromExternrefTable0(ret[1]);
@@ -46949,10 +47744,21 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
         let deferred4_0;
         let deferred4_1;
         try {
-          const ptr0 = passStringToWasm0(encrypted_exported_room_keys, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-          const len0 = WASM_VECTOR_LEN;
-          const ptr1 = passStringToWasm0(passphrase, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-          const len1 = WASM_VECTOR_LEN;
+          let ptr0, len0, ptr1, len1;
+          try {
+            ptr0 = passStringToWasm0(encrypted_exported_room_keys, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(passphrase, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+          } catch (e) {
+            if (ptr1) {
+              wasm.__wbindgen_free(ptr1, len1 * 1, 1);
+            }
+            if (ptr0) {
+              wasm.__wbindgen_free(ptr0, len0 * 1, 1);
+            }
+            throw e;
+          }
           const ret = wasm.olmmachine_decryptExportedRoomKeys(ptr0, len0, ptr1, len1);
           var ptr3 = ret[0];
           var len3 = ret[1];
@@ -46986,10 +47792,10 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
        * @returns {Promise<DecryptedRoomEvent>}
        */
       decryptRoomEvent(event, room_id, decryption_settings) {
-        const ptr0 = passStringToWasm0(event, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
         _assertClass(room_id, RoomId);
         _assertClass(decryption_settings, DecryptionSettings);
+        const ptr0 = passStringToWasm0(event, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
         const ret = wasm.olmmachine_decryptRoomEvent(this.__wbg_ptr, ptr0, len0, room_id.__wbg_ptr, decryption_settings.__wbg_ptr);
         if (ret[2]) {
           throw takeFromExternrefTable0(ret[1]);
@@ -47080,10 +47886,21 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
        * @returns {Promise<void>}
        */
       enableBackupV1(public_key_base_64, version) {
-        const ptr0 = passStringToWasm0(public_key_base_64, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ptr1 = passStringToWasm0(version, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len1 = WASM_VECTOR_LEN;
+        let ptr0, len0, ptr1, len1;
+        try {
+          ptr0 = passStringToWasm0(public_key_base_64, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len0 = WASM_VECTOR_LEN;
+          ptr1 = passStringToWasm0(version, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+          if (ptr1) {
+            wasm.__wbindgen_free(ptr1, len1 * 1, 1);
+          }
+          if (ptr0) {
+            wasm.__wbindgen_free(ptr0, len0 * 1, 1);
+          }
+          throw e;
+        }
         const ret = wasm.olmmachine_enableBackupV1(this.__wbg_ptr, ptr0, len0, ptr1, len1);
         if (ret[2]) {
           throw takeFromExternrefTable0(ret[1]);
@@ -47107,26 +47924,38 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
        * @returns {string}
        */
       static encryptExportedRoomKeys(exported_room_keys, passphrase, rounds) {
-        let deferred4_0;
-        let deferred4_1;
+        let deferred5_0;
+        let deferred5_1;
         try {
-          const ptr0 = passStringToWasm0(exported_room_keys, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-          const len0 = WASM_VECTOR_LEN;
-          const ptr1 = passStringToWasm0(passphrase, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-          const len1 = WASM_VECTOR_LEN;
-          const ret = wasm.olmmachine_encryptExportedRoomKeys(ptr0, len0, ptr1, len1, rounds);
-          var ptr3 = ret[0];
-          var len3 = ret[1];
+          const val3 = +rounds;
+          let ptr0, len0, ptr1, len1;
+          try {
+            ptr0 = passStringToWasm0(exported_room_keys, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len0 = WASM_VECTOR_LEN;
+            ptr1 = passStringToWasm0(passphrase, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            len1 = WASM_VECTOR_LEN;
+          } catch (e) {
+            if (ptr1) {
+              wasm.__wbindgen_free(ptr1, len1 * 1, 1);
+            }
+            if (ptr0) {
+              wasm.__wbindgen_free(ptr0, len0 * 1, 1);
+            }
+            throw e;
+          }
+          const ret = wasm.olmmachine_encryptExportedRoomKeys(ptr0, len0, ptr1, len1, val3);
+          var ptr4 = ret[0];
+          var len4 = ret[1];
           if (ret[3]) {
-            ptr3 = 0;
-            len3 = 0;
+            ptr4 = 0;
+            len4 = 0;
             throw takeFromExternrefTable0(ret[2]);
           }
-          deferred4_0 = ptr3;
-          deferred4_1 = len3;
-          return getStringFromWasm0(ptr3, len3);
+          deferred5_0 = ptr4;
+          deferred5_1 = len4;
+          return getStringFromWasm0(ptr4, len4);
         } finally {
-          wasm.__wbindgen_free(deferred4_0, deferred4_1, 1);
+          wasm.__wbindgen_free(deferred5_0, deferred5_1, 1);
         }
       }
       /**
@@ -47172,10 +48001,21 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
        */
       encryptRoomEvent(room_id, event_type, content) {
         _assertClass(room_id, RoomId);
-        const ptr0 = passStringToWasm0(event_type, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ptr1 = passStringToWasm0(content, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len1 = WASM_VECTOR_LEN;
+        let ptr0, len0, ptr1, len1;
+        try {
+          ptr0 = passStringToWasm0(event_type, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len0 = WASM_VECTOR_LEN;
+          ptr1 = passStringToWasm0(content, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+          if (ptr1) {
+            wasm.__wbindgen_free(ptr1, len1 * 1, 1);
+          }
+          if (ptr0) {
+            wasm.__wbindgen_free(ptr0, len0 * 1, 1);
+          }
+          throw e;
+        }
         const ret = wasm.olmmachine_encryptRoomEvent(this.__wbg_ptr, room_id.__wbg_ptr, ptr0, len0, ptr1, len1);
         if (ret[2]) {
           throw takeFromExternrefTable0(ret[1]);
@@ -47218,12 +48058,26 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
        */
       encryptStateEvent(room_id, event_type, state_key, content) {
         _assertClass(room_id, RoomId);
-        const ptr0 = passStringToWasm0(event_type, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ptr1 = passStringToWasm0(state_key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len1 = WASM_VECTOR_LEN;
-        const ptr2 = passStringToWasm0(content, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len2 = WASM_VECTOR_LEN;
+        let ptr0, len0, ptr1, len1, ptr2, len2;
+        try {
+          ptr0 = passStringToWasm0(event_type, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len0 = WASM_VECTOR_LEN;
+          ptr1 = passStringToWasm0(state_key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len1 = WASM_VECTOR_LEN;
+          ptr2 = passStringToWasm0(content, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len2 = WASM_VECTOR_LEN;
+        } catch (e) {
+          if (ptr2) {
+            wasm.__wbindgen_free(ptr2, len2 * 1, 1);
+          }
+          if (ptr1) {
+            wasm.__wbindgen_free(ptr1, len1 * 1, 1);
+          }
+          if (ptr0) {
+            wasm.__wbindgen_free(ptr0, len0 * 1, 1);
+          }
+          throw e;
+        }
         const ret = wasm.olmmachine_encryptStateEvent(this.__wbg_ptr, room_id.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2);
         if (ret[2]) {
           throw takeFromExternrefTable0(ret[1]);
@@ -47449,9 +48303,9 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
        * @returns {Promise<EncryptionInfo>}
        */
       getRoomEventEncryptionInfo(event, room_id) {
+        _assertClass(room_id, RoomId);
         const ptr0 = passStringToWasm0(event, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
-        _assertClass(room_id, RoomId);
         const ret = wasm.olmmachine_getRoomEventEncryptionInfo(this.__wbg_ptr, ptr0, len0, room_id.__wbg_ptr);
         if (ret[2]) {
           throw takeFromExternrefTable0(ret[1]);
@@ -47640,12 +48494,26 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
        * @returns {Promise<CrossSigningStatus>}
        */
       importCrossSigningKeys(master_key, self_signing_key, user_signing_key) {
-        var ptr0 = isLikeNone(master_key) ? 0 : passStringToWasm0(master_key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        var len0 = WASM_VECTOR_LEN;
-        var ptr1 = isLikeNone(self_signing_key) ? 0 : passStringToWasm0(self_signing_key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        var len1 = WASM_VECTOR_LEN;
-        var ptr2 = isLikeNone(user_signing_key) ? 0 : passStringToWasm0(user_signing_key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        var len2 = WASM_VECTOR_LEN;
+        let ptr0, len0, ptr1, len1, ptr2, len2;
+        try {
+          ptr0 = isLikeNone(master_key) ? 0 : passStringToWasm0(master_key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len0 = WASM_VECTOR_LEN;
+          ptr1 = isLikeNone(self_signing_key) ? 0 : passStringToWasm0(self_signing_key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len1 = WASM_VECTOR_LEN;
+          ptr2 = isLikeNone(user_signing_key) ? 0 : passStringToWasm0(user_signing_key, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len2 = WASM_VECTOR_LEN;
+        } catch (e) {
+          if (ptr2) {
+            wasm.__wbindgen_free(ptr2, len2 * 1, 1);
+          }
+          if (ptr1) {
+            wasm.__wbindgen_free(ptr1, len1 * 1, 1);
+          }
+          if (ptr0) {
+            wasm.__wbindgen_free(ptr0, len0 * 1, 1);
+          }
+          throw e;
+        }
         const ret = wasm.olmmachine_importCrossSigningKeys(this.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2, len2);
         return ret;
       }
@@ -47762,8 +48630,8 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
        * @param {StoreHandle} store_handle
        * @param {JsLogger} [logger]
        * @param {String} [ca_certs_pem]
-       * @param {(item: Uint8Array) => Promise<{ signature_bytes: Uint8Array, certificate_chain: string }>} [raw_x509_signer]
-       * @param {() => number} [raw_x509_validity]
+       * @param {X509SignFn} [raw_x509_signer]
+       * @param {X509ValidityFn} [raw_x509_validity]
        * @returns {Promise<OlmMachine>}
        */
       static initFromStore(user_id, device_id, store_handle, logger3, ca_certs_pem, raw_x509_signer, raw_x509_validity) {
@@ -47823,19 +48691,33 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
        * @param {string} [store_passphrase]
        * @param {JsLogger} [logger]
        * @param {String} [ca_certs_pem]
-       * @param {(item: Uint8Array) => Promise<{ signature_bytes: Uint8Array, certificate_chain: string }>} [raw_x509_signer]
-       * @param {() => number} [raw_x509_validity]
+       * @param {X509SignFn} [raw_x509_signer]
+       * @param {X509ValidityFn} [raw_x509_validity]
        * @returns {Promise<OlmMachine>}
        */
       static initialize(user_id, device_id, store_name, store_passphrase, logger3, ca_certs_pem, raw_x509_signer, raw_x509_validity) {
         _assertClass(user_id, UserId);
         _assertClass(device_id, DeviceId);
-        var ptr0 = isLikeNone(store_name) ? 0 : passStringToWasm0(store_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        var len0 = WASM_VECTOR_LEN;
-        var ptr1 = isLikeNone(store_passphrase) ? 0 : passStringToWasm0(store_passphrase, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        var len1 = WASM_VECTOR_LEN;
-        var ptr2 = isLikeNone(ca_certs_pem) ? 0 : passStringToWasm0(ca_certs_pem, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        var len2 = WASM_VECTOR_LEN;
+        let ptr0, len0, ptr1, len1, ptr2, len2;
+        try {
+          ptr0 = isLikeNone(store_name) ? 0 : passStringToWasm0(store_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len0 = WASM_VECTOR_LEN;
+          ptr1 = isLikeNone(store_passphrase) ? 0 : passStringToWasm0(store_passphrase, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len1 = WASM_VECTOR_LEN;
+          ptr2 = isLikeNone(ca_certs_pem) ? 0 : passStringToWasm0(ca_certs_pem, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len2 = WASM_VECTOR_LEN;
+        } catch (e) {
+          if (ptr2) {
+            wasm.__wbindgen_free(ptr2, len2 * 1, 1);
+          }
+          if (ptr1) {
+            wasm.__wbindgen_free(ptr1, len1 * 1, 1);
+          }
+          if (ptr0) {
+            wasm.__wbindgen_free(ptr0, len0 * 1, 1);
+          }
+          throw e;
+        }
         const ret = wasm.olmmachine_initialize(user_id.__wbg_ptr, device_id.__wbg_ptr, ptr0, len0, ptr1, len1, isLikeNone(logger3) ? 0 : addToExternrefTable0(logger3), ptr2, len2, isLikeNone(raw_x509_signer) ? 0 : addToExternrefTable0(raw_x509_signer), isLikeNone(raw_x509_validity) ? 0 : addToExternrefTable0(raw_x509_validity));
         return ret;
       }
@@ -47895,11 +48777,23 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
        * @returns {Promise<true>}
        */
       markRequestAsSent(request_id, request_type, response) {
-        const ptr0 = passStringToWasm0(request_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ptr1 = passStringToWasm0(response, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len1 = WASM_VECTOR_LEN;
-        const ret = wasm.olmmachine_markRequestAsSent(this.__wbg_ptr, ptr0, len0, request_type, ptr1, len1);
+        const val3 = +request_type;
+        let ptr0, len0, ptr1, len1;
+        try {
+          ptr0 = passStringToWasm0(request_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len0 = WASM_VECTOR_LEN;
+          ptr1 = passStringToWasm0(response, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+          if (ptr1) {
+            wasm.__wbindgen_free(ptr1, len1 * 1, 1);
+          }
+          if (ptr0) {
+            wasm.__wbindgen_free(ptr0, len0 * 1, 1);
+          }
+          throw e;
+        }
+        const ret = wasm.olmmachine_markRequestAsSent(this.__wbg_ptr, ptr0, len0, val3, ptr1, len1);
         if (ret[2]) {
           throw takeFromExternrefTable0(ret[1]);
         }
@@ -47993,14 +48887,23 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
        *
        * @experimental
        * @param {StoredRoomKeyBundleData} bundle_data
-       * @param {Uint8Array} encrypted_bundle
+       * @param {Uint8Array | number[]} encrypted_bundle
        * @returns {Promise<undefined>}
        */
       receiveRoomKeyBundle(bundle_data, encrypted_bundle) {
-        _assertClass(bundle_data, StoredRoomKeyBundleData);
-        var ptr0 = bundle_data.__destroy_into_raw();
-        const ptr1 = passArray8ToWasm0(encrypted_bundle, wasm.__wbindgen_malloc);
-        const len1 = WASM_VECTOR_LEN;
+        let ptr0, ptr1, len1;
+        try {
+          _assertClass(bundle_data, StoredRoomKeyBundleData);
+          ptr0 = bundle_data.__destroy_into_raw();
+          ptr1 = passArray8ToWasm0(encrypted_bundle, wasm.__wbindgen_malloc);
+          len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+          if (ptr1) {
+            wasm.__wbindgen_free(ptr1, len1 * 1, 1);
+          }
+          if (ptr0) wasm.__wbg_storedroomkeybundledata_free(ptr0, 1);
+          throw e;
+        }
         const ret = wasm.olmmachine_receiveRoomKeyBundle(this.__wbg_ptr, ptr0, ptr1, len1);
         if (ret[2]) {
           throw takeFromExternrefTable0(ret[1]);
@@ -48053,13 +48956,21 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
        * @returns {Promise<ProcessedToDeviceEvent[]>}
        */
       receiveSyncChangesMsc4186(to_device_events, changed_devices, one_time_keys_counts, unused_fallback_keys, decryption_settings) {
-        const ptr0 = passStringToWasm0(to_device_events, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
         _assertClass(changed_devices, DeviceLists);
-        let ptr1 = 0;
-        if (!isLikeNone(decryption_settings)) {
-          _assertClass(decryption_settings, DecryptionSettings);
-          ptr1 = decryption_settings.__destroy_into_raw();
+        let ptr0, len0, ptr1 = 0;
+        try {
+          ptr0 = passStringToWasm0(to_device_events, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len0 = WASM_VECTOR_LEN;
+          if (!isLikeNone(decryption_settings)) {
+            _assertClass(decryption_settings, DecryptionSettings);
+            ptr1 = decryption_settings.__destroy_into_raw();
+          }
+        } catch (e) {
+          if (ptr1) wasm.__wbg_decryptionsettings_free(ptr1, 1);
+          if (ptr0) {
+            wasm.__wbindgen_free(ptr0, len0 * 1, 1);
+          }
+          throw e;
         }
         const ret = wasm.olmmachine_receiveSyncChangesMsc4186(this.__wbg_ptr, ptr0, len0, changed_devices.__wbg_ptr, one_time_keys_counts, isLikeNone(unused_fallback_keys) ? 0 : addToExternrefTable0(unused_fallback_keys), ptr1);
         if (ret[2]) {
@@ -48112,13 +49023,21 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
        * @returns {Promise<ProcessedToDeviceEvent[]>}
        */
       receiveSyncChanges(to_device_events, changed_devices, one_time_keys_counts, unused_fallback_keys, decryption_settings) {
-        const ptr0 = passStringToWasm0(to_device_events, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
         _assertClass(changed_devices, DeviceLists);
-        let ptr1 = 0;
-        if (!isLikeNone(decryption_settings)) {
-          _assertClass(decryption_settings, DecryptionSettings);
-          ptr1 = decryption_settings.__destroy_into_raw();
+        let ptr0, len0, ptr1 = 0;
+        try {
+          ptr0 = passStringToWasm0(to_device_events, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len0 = WASM_VECTOR_LEN;
+          if (!isLikeNone(decryption_settings)) {
+            _assertClass(decryption_settings, DecryptionSettings);
+            ptr1 = decryption_settings.__destroy_into_raw();
+          }
+        } catch (e) {
+          if (ptr1) wasm.__wbg_decryptionsettings_free(ptr1, 1);
+          if (ptr0) {
+            wasm.__wbindgen_free(ptr0, len0 * 1, 1);
+          }
+          throw e;
         }
         const ret = wasm.olmmachine_receiveSyncChanges(this.__wbg_ptr, ptr0, len0, changed_devices.__wbg_ptr, one_time_keys_counts, isLikeNone(unused_fallback_keys) ? 0 : addToExternrefTable0(unused_fallback_keys), ptr1);
         if (ret[2]) {
@@ -48136,9 +49055,9 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
        * @returns {Promise<void>}
        */
       receiveVerificationEvent(event, room_id) {
+        _assertClass(room_id, RoomId);
         const ptr0 = passStringToWasm0(event, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
         const len0 = WASM_VECTOR_LEN;
-        _assertClass(room_id, RoomId);
         const ret = wasm.olmmachine_receiveVerificationEvent(this.__wbg_ptr, ptr0, len0, room_id.__wbg_ptr);
         if (ret[2]) {
           throw takeFromExternrefTable0(ret[1]);
@@ -48238,6 +49157,25 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
        */
       requestMissingSecretsIfNeeded() {
         const ret = wasm.olmmachine_requestMissingSecretsIfNeeded(this.__wbg_ptr);
+        return ret;
+      }
+      /**
+       * Generate a new cross-signing identity without persisting it.
+       *
+       * Unlike {@link OlmMachine.bootstrapCrossSigning}, this does not touch
+       * the identity in the store. The new identity is only stored, replacing
+       * the old one, when {@link UncommittedCrossSigningReset.commit} is
+       * called, which should happen once the server has accepted the keys
+       * uploaded with
+       * {@link UncommittedCrossSigningReset.uploadSigningKeysRequest}.
+       * Abandoning the reset before committing leaves the old identity in
+       * effect.
+       *
+       * Returns a {@link UncommittedCrossSigningReset}.
+       * @returns {Promise<UncommittedCrossSigningReset>}
+       */
+      resetCrossSigning() {
+        const ret = wasm.olmmachine_resetCrossSigning(this.__wbg_ptr);
         return ret;
       }
       /**
@@ -48352,12 +49290,24 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
       shareRoomKeyBundleData(user, room, url, media_encryption_info, sharing_strategy) {
         _assertClass(user, UserId);
         _assertClass(room, RoomId);
-        const ptr0 = passStringToWasm0(url, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
-        var ptr1 = isLikeNone(media_encryption_info) ? 0 : passStringToWasm0(media_encryption_info, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        var len1 = WASM_VECTOR_LEN;
-        _assertClass(sharing_strategy, CollectStrategy);
-        var ptr2 = sharing_strategy.__destroy_into_raw();
+        let ptr0, len0, ptr1, len1, ptr2;
+        try {
+          ptr0 = passStringToWasm0(url, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len0 = WASM_VECTOR_LEN;
+          ptr1 = isLikeNone(media_encryption_info) ? 0 : passStringToWasm0(media_encryption_info, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len1 = WASM_VECTOR_LEN;
+          _assertClass(sharing_strategy, CollectStrategy);
+          ptr2 = sharing_strategy.__destroy_into_raw();
+        } catch (e) {
+          if (ptr2) wasm.__wbg_collectstrategy_free(ptr2, 1);
+          if (ptr1) {
+            wasm.__wbindgen_free(ptr1, len1 * 1, 1);
+          }
+          if (ptr0) {
+            wasm.__wbindgen_free(ptr0, len0 * 1, 1);
+          }
+          throw e;
+        }
         const ret = wasm.olmmachine_shareRoomKeyBundleData(this.__wbg_ptr, user.__wbg_ptr, room.__wbg_ptr, ptr0, len0, ptr1, len1, ptr2);
         if (ret[2]) {
           throw takeFromExternrefTable0(ret[1]);
@@ -48385,9 +49335,9 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
        */
       shareRoomKey(room_id, users, encryption_settings) {
         _assertClass(room_id, RoomId);
+        _assertClass(encryption_settings, EncryptionSettings);
         const ptr0 = passArrayJsValueToWasm0(users, wasm.__wbindgen_malloc);
         const len0 = WASM_VECTOR_LEN;
-        _assertClass(encryption_settings, EncryptionSettings);
         const ret = wasm.olmmachine_shareRoomKey(this.__wbg_ptr, room_id.__wbg_ptr, ptr0, len0, encryption_settings.__wbg_ptr);
         return ret;
       }
@@ -48606,8 +49556,22 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
       requestVerification(room_id, request_event_id, methods) {
         _assertClass(room_id, RoomId);
         _assertClass(request_event_id, EventId);
-        var ptr0 = isLikeNone(methods) ? 0 : passArrayJsValueToWasm0(methods, wasm.__wbindgen_malloc);
-        var len0 = WASM_VECTOR_LEN;
+        let ptr0 = 0, len0 = 0;
+        try {
+          if (!isLikeNone(methods)) {
+            len0 = methods.length;
+            ptr0 = wasm.__wbindgen_malloc(len0 * 8, 8) >>> 0;
+            const view0 = getDataViewMemory0();
+            for (let j0 = 0; j0 < len0; j0++) {
+              const e0 = methods[j0];
+              const p0 = ptr0 + j0 * 8;
+              view0.setFloat64(p0 + 0, e0, true);
+            }
+          }
+        } catch (e) {
+          if (ptr0) wasm.__wbindgen_free(ptr0, len0 * 8, 8);
+          throw e;
+        }
         const ret = wasm.otheruseridentity_requestVerification(this.__wbg_ptr, room_id.__wbg_ptr, request_event_id.__wbg_ptr, ptr0, len0);
         if (ret[2]) {
           throw takeFromExternrefTable0(ret[1]);
@@ -48652,8 +49616,22 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
         let deferred3_0;
         let deferred3_1;
         try {
-          var ptr0 = isLikeNone(methods) ? 0 : passArrayJsValueToWasm0(methods, wasm.__wbindgen_malloc);
-          var len0 = WASM_VECTOR_LEN;
+          let ptr0 = 0, len0 = 0;
+          try {
+            if (!isLikeNone(methods)) {
+              len0 = methods.length;
+              ptr0 = wasm.__wbindgen_malloc(len0 * 8, 8) >>> 0;
+              const view0 = getDataViewMemory0();
+              for (let j0 = 0; j0 < len0; j0++) {
+                const e0 = methods[j0];
+                const p0 = ptr0 + j0 * 8;
+                view0.setFloat64(p0 + 0, e0, true);
+              }
+            }
+          } catch (e) {
+            if (ptr0) wasm.__wbindgen_free(ptr0, len0 * 8, 8);
+            throw e;
+          }
           const ret = wasm.otheruseridentity_verificationRequestContent(this.__wbg_ptr, ptr0, len0);
           var ptr2 = ret[0];
           var len2 = ret[1];
@@ -48841,8 +49819,22 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
        * @returns {Promise<[VerificationRequest, OutgoingVerificationRequest]>}
        */
       requestVerification(methods) {
-        var ptr0 = isLikeNone(methods) ? 0 : passArrayJsValueToWasm0(methods, wasm.__wbindgen_malloc);
-        var len0 = WASM_VECTOR_LEN;
+        let ptr0 = 0, len0 = 0;
+        try {
+          if (!isLikeNone(methods)) {
+            len0 = methods.length;
+            ptr0 = wasm.__wbindgen_malloc(len0 * 8, 8) >>> 0;
+            const view0 = getDataViewMemory0();
+            for (let j0 = 0; j0 < len0; j0++) {
+              const e0 = methods[j0];
+              const p0 = ptr0 + j0 * 8;
+              view0.setFloat64(p0 + 0, e0, true);
+            }
+          }
+        } catch (e) {
+          if (ptr0) wasm.__wbindgen_free(ptr0, len0 * 8, 8);
+          throw e;
+        }
         const ret = wasm.ownuseridentity_requestVerification(this.__wbg_ptr, ptr0, len0);
         if (ret[2]) {
           throw takeFromExternrefTable0(ret[1]);
@@ -49386,7 +50378,7 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
       }
       /**
        * Encrypts a byte message and returns an encrypted {@link PkMessage}.
-       * @param {Uint8Array} message
+       * @param {Uint8Array | number[]} message
        * @returns {PkMessage}
        */
       encrypt(message) {
@@ -49461,17 +50453,28 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
       /**
        * Constructs a `PkMessage` from its parts: ciphertext, MAC, and ephemeral
        * key.
-       * @param {Uint8Array} ciphertext
-       * @param {Uint8Array} mac
+       * @param {Uint8Array | number[]} ciphertext
+       * @param {Uint8Array | number[]} mac
        * @param {Curve25519PublicKey} ephemeral_key
        * @returns {PkMessage}
        */
       static fromParts(ciphertext, mac, ephemeral_key) {
-        const ptr0 = passArray8ToWasm0(ciphertext, wasm.__wbindgen_malloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ptr1 = passArray8ToWasm0(mac, wasm.__wbindgen_malloc);
-        const len1 = WASM_VECTOR_LEN;
         _assertClass(ephemeral_key, Curve25519PublicKey);
+        let ptr0, len0, ptr1, len1;
+        try {
+          ptr0 = passArray8ToWasm0(ciphertext, wasm.__wbindgen_malloc);
+          len0 = WASM_VECTOR_LEN;
+          ptr1 = passArray8ToWasm0(mac, wasm.__wbindgen_malloc);
+          len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+          if (ptr1) {
+            wasm.__wbindgen_free(ptr1, len1 * 1, 1);
+          }
+          if (ptr0) {
+            wasm.__wbindgen_free(ptr0, len0 * 1, 1);
+          }
+          throw e;
+        }
         const ret = wasm.pkmessage_fromParts(ptr0, len0, ptr1, len1, ephemeral_key.__wbg_ptr);
         return _PkMessage.__wrap(ret);
       }
@@ -49919,7 +50922,7 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
        * Attempt to decode a slice of bytes into a {@link QrCodeData} object.
        *
        * The slice of bytes would generally be returned by a QR code decoder.
-       * @param {Uint8Array} bytes
+       * @param {Uint8Array | number[]} bytes
        * @returns {QrCodeData}
        */
       static fromBytes(bytes) {
@@ -49961,13 +50964,26 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
        * @returns {QrCodeData}
        */
       static newMsc4388(public_key, rendezvous_id, base_url, intent) {
-        _assertClass(public_key, Curve25519PublicKey);
-        var ptr0 = public_key.__destroy_into_raw();
-        const ptr1 = passStringToWasm0(rendezvous_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len1 = WASM_VECTOR_LEN;
-        const ptr2 = passStringToWasm0(base_url, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len2 = WASM_VECTOR_LEN;
-        const ret = wasm.qrcodedata_newMsc4388(ptr0, ptr1, len1, ptr2, len2, intent);
+        const val4 = +intent;
+        let ptr0, ptr1, len1, ptr2, len2;
+        try {
+          _assertClass(public_key, Curve25519PublicKey);
+          ptr0 = public_key.__destroy_into_raw();
+          ptr1 = passStringToWasm0(rendezvous_id, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len1 = WASM_VECTOR_LEN;
+          ptr2 = passStringToWasm0(base_url, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len2 = WASM_VECTOR_LEN;
+        } catch (e) {
+          if (ptr2) {
+            wasm.__wbindgen_free(ptr2, len2 * 1, 1);
+          }
+          if (ptr1) {
+            wasm.__wbindgen_free(ptr1, len1 * 1, 1);
+          }
+          if (ptr0) wasm.__wbg_curve25519publickey_free(ptr0, 1);
+          throw e;
+        }
+        const ret = wasm.qrcodedata_newMsc4388(ptr0, ptr1, len1, ptr2, len2, val4);
         if (ret[2]) {
           throw takeFromExternrefTable0(ret[1]);
         }
@@ -49989,12 +51005,24 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
        * @param {string | null} [server_name]
        */
       constructor(public_key, rendezvous_url, server_name) {
-        _assertClass(public_key, Curve25519PublicKey);
-        var ptr0 = public_key.__destroy_into_raw();
-        const ptr1 = passStringToWasm0(rendezvous_url, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len1 = WASM_VECTOR_LEN;
-        var ptr2 = isLikeNone(server_name) ? 0 : passStringToWasm0(server_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        var len2 = WASM_VECTOR_LEN;
+        let ptr0, ptr1, len1, ptr2, len2;
+        try {
+          _assertClass(public_key, Curve25519PublicKey);
+          ptr0 = public_key.__destroy_into_raw();
+          ptr1 = passStringToWasm0(rendezvous_url, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len1 = WASM_VECTOR_LEN;
+          ptr2 = isLikeNone(server_name) ? 0 : passStringToWasm0(server_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len2 = WASM_VECTOR_LEN;
+        } catch (e) {
+          if (ptr2) {
+            wasm.__wbindgen_free(ptr2, len2 * 1, 1);
+          }
+          if (ptr1) {
+            wasm.__wbindgen_free(ptr1, len1 * 1, 1);
+          }
+          if (ptr0) wasm.__wbg_curve25519publickey_free(ptr0, 1);
+          throw e;
+        }
         const ret = wasm.qrcodedata_new(ptr0, ptr1, len1, ptr2, len2);
         if (ret[2]) {
           throw takeFromExternrefTable0(ret[1]);
@@ -50285,12 +51313,20 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
        * @returns {Promise<RoomKeyInfo[]>}
        */
       receiveEvents(to_device_events, decryption_settings) {
-        const ptr0 = passStringToWasm0(to_device_events, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
-        let ptr1 = 0;
-        if (!isLikeNone(decryption_settings)) {
-          _assertClass(decryption_settings, DecryptionSettings);
-          ptr1 = decryption_settings.__destroy_into_raw();
+        let ptr0, len0, ptr1 = 0;
+        try {
+          ptr0 = passStringToWasm0(to_device_events, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len0 = WASM_VECTOR_LEN;
+          if (!isLikeNone(decryption_settings)) {
+            _assertClass(decryption_settings, DecryptionSettings);
+            ptr1 = decryption_settings.__destroy_into_raw();
+          }
+        } catch (e) {
+          if (ptr1) wasm.__wbg_decryptionsettings_free(ptr1, 1);
+          if (ptr0) {
+            wasm.__wbindgen_free(ptr0, len0 * 1, 1);
+          }
+          throw e;
         }
         const ret = wasm.rehydrateddevice_receiveEvents(this.__wbg_ptr, ptr0, len0, ptr1);
         return ret;
@@ -51757,15 +52793,26 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
        * * `logger` - An optional logger instance to use for writing log messages
        *   during the open operation. An instance of `JsLogger`.
        * @param {string} store_name
-       * @param {Uint8Array} store_key
+       * @param {Uint8Array | number[]} store_key
        * @param {JsLogger} [logger]
        * @returns {Promise<StoreHandle>}
        */
       static openWithKey(store_name, store_key, logger3) {
-        const ptr0 = passStringToWasm0(store_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        const len0 = WASM_VECTOR_LEN;
-        const ptr1 = passArray8ToWasm0(store_key, wasm.__wbindgen_malloc);
-        const len1 = WASM_VECTOR_LEN;
+        let ptr0, len0, ptr1, len1;
+        try {
+          ptr0 = passStringToWasm0(store_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len0 = WASM_VECTOR_LEN;
+          ptr1 = passArray8ToWasm0(store_key, wasm.__wbindgen_malloc);
+          len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+          if (ptr1) {
+            wasm.__wbindgen_free(ptr1, len1 * 1, 1);
+          }
+          if (ptr0) {
+            wasm.__wbindgen_free(ptr0, len0 * 1, 1);
+          }
+          throw e;
+        }
         const ret = wasm.storehandle_openWithKey(ptr0, len0, ptr1, len1, isLikeNone(logger3) ? 0 : addToExternrefTable0(logger3));
         return ret;
       }
@@ -51794,10 +52841,21 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
        * @returns {Promise<StoreHandle>}
        */
       static open(store_name, store_passphrase, logger3) {
-        var ptr0 = isLikeNone(store_name) ? 0 : passStringToWasm0(store_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        var len0 = WASM_VECTOR_LEN;
-        var ptr1 = isLikeNone(store_passphrase) ? 0 : passStringToWasm0(store_passphrase, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-        var len1 = WASM_VECTOR_LEN;
+        let ptr0, len0, ptr1, len1;
+        try {
+          ptr0 = isLikeNone(store_name) ? 0 : passStringToWasm0(store_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len0 = WASM_VECTOR_LEN;
+          ptr1 = isLikeNone(store_passphrase) ? 0 : passStringToWasm0(store_passphrase, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+          if (ptr1) {
+            wasm.__wbindgen_free(ptr1, len1 * 1, 1);
+          }
+          if (ptr0) {
+            wasm.__wbindgen_free(ptr0, len0 * 1, 1);
+          }
+          throw e;
+        }
         const ret = wasm.storehandle_open(ptr0, len0, ptr1, len1, isLikeNone(logger3) ? 0 : addToExternrefTable0(logger3));
         return ret;
       }
@@ -52249,6 +53307,158 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
       }
     };
     if (Symbol.dispose) UTDToDeviceEvent.prototype[Symbol.dispose] = UTDToDeviceEvent.prototype.free;
+    UncommittedCrossSigningReset = class _UncommittedCrossSigningReset {
+      static __wrap(ptr) {
+        const obj = Object.create(_UncommittedCrossSigningReset.prototype);
+        obj.__wbg_ptr = ptr;
+        UncommittedCrossSigningResetFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+      }
+      __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        UncommittedCrossSigningResetFinalization.unregister(this);
+        return ptr;
+      }
+      free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_uncommittedcrosssigningreset_free(ptr, 0);
+      }
+      /**
+       * Request to upload the new cross-signing keys.
+       *
+       * May require user interactive auth.
+       * @returns {UploadSigningKeysRequest}
+       */
+      get uploadSigningKeysRequest() {
+        const ret = wasm.__wbg_get_uncommittedcrosssigningreset_uploadSigningKeysRequest(this.__wbg_ptr);
+        return UploadSigningKeysRequest.__wrap(ret);
+      }
+      /**
+       * Store the new cross-signing identity, replacing the old one.
+       *
+       * Must only be called once the server has accepted the keys uploaded
+       * with {@link UncommittedCrossSigningReset.uploadSigningKeysRequest}.
+       *
+       * Returns a {@link SignatureUploadRequest} to upload the signatures
+       * made with the new keys, which should be sent out next.
+       *
+       * Throws if the reset has already been committed.
+       * @returns {Promise<SignatureUploadRequest>}
+       */
+      commit() {
+        const ret = wasm.uncommittedcrosssigningreset_commit(this.__wbg_ptr);
+        if (ret[2]) {
+          throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+      }
+    };
+    if (Symbol.dispose) UncommittedCrossSigningReset.prototype[Symbol.dispose] = UncommittedCrossSigningReset.prototype.free;
+    UnidirectionalRecipientChannel = class _UnidirectionalRecipientChannel {
+      static __wrap(ptr) {
+        const obj = Object.create(_UnidirectionalRecipientChannel.prototype);
+        obj.__wbg_ptr = ptr;
+        UnidirectionalRecipientChannelFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+      }
+      __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        UnidirectionalRecipientChannelFinalization.unregister(this);
+        return ptr;
+      }
+      free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_unidirectionalrecipientchannel_free(ptr, 0);
+      }
+      /**
+       * Seal the given plaintext using the associated data and this
+       * `UnidirectionalRecipientChannel`.
+       *
+       * This method will encrypt the given plaintext for the other side of this
+       * channel and fully establish the HPKE channel, enabling bidirectional
+       * communication.
+       * @param {string} initial_response
+       * @param {Uint8Array | number[]} aad
+       * @returns {BidirectionalCreationResult}
+       */
+      establishBidirectionalChannel(initial_response, aad) {
+        let ptr0, len0, ptr1, len1;
+        try {
+          ptr0 = passStringToWasm0(initial_response, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len0 = WASM_VECTOR_LEN;
+          ptr1 = passArray8ToWasm0(aad, wasm.__wbindgen_malloc);
+          len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+          if (ptr1) {
+            wasm.__wbindgen_free(ptr1, len1 * 1, 1);
+          }
+          if (ptr0) {
+            wasm.__wbindgen_free(ptr0, len0 * 1, 1);
+          }
+          throw e;
+        }
+        const ret = wasm.unidirectionalrecipientchannel_establishBidirectionalChannel(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+        if (ret[2]) {
+          throw takeFromExternrefTable0(ret[1]);
+        }
+        return BidirectionalCreationResult.__wrap(ret[0]);
+      }
+    };
+    if (Symbol.dispose) UnidirectionalRecipientChannel.prototype[Symbol.dispose] = UnidirectionalRecipientChannel.prototype.free;
+    UnidirectionalSenderChannel = class _UnidirectionalSenderChannel {
+      static __wrap(ptr) {
+        const obj = Object.create(_UnidirectionalSenderChannel.prototype);
+        obj.__wbg_ptr = ptr;
+        UnidirectionalSenderChannelFinalization.register(obj, obj.__wbg_ptr, obj);
+        return obj;
+      }
+      __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        UnidirectionalSenderChannelFinalization.unregister(this);
+        return ptr;
+      }
+      free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_unidirectionalsenderchannel_free(ptr, 0);
+      }
+      /**
+       * Open the initial response using the associated data and this
+       * `UnidirectionalSenderChannel`.
+       *
+       * This method will decrypt the given message coming from the other side of
+       * this channel and fully establish the HPKE channel, enabling
+       * bidirectional communication.
+       * @param {string} initial_response
+       * @param {Uint8Array | number[]} aad
+       * @returns {BidirectionalCreationResult}
+       */
+      establishBidirectionalChannel(initial_response, aad) {
+        let ptr0, len0, ptr1, len1;
+        try {
+          ptr0 = passStringToWasm0(initial_response, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+          len0 = WASM_VECTOR_LEN;
+          ptr1 = passArray8ToWasm0(aad, wasm.__wbindgen_malloc);
+          len1 = WASM_VECTOR_LEN;
+        } catch (e) {
+          if (ptr1) {
+            wasm.__wbindgen_free(ptr1, len1 * 1, 1);
+          }
+          if (ptr0) {
+            wasm.__wbindgen_free(ptr0, len0 * 1, 1);
+          }
+          throw e;
+        }
+        const ret = wasm.unidirectionalsenderchannel_establishBidirectionalChannel(this.__wbg_ptr, ptr0, len0, ptr1, len1);
+        if (ret[2]) {
+          throw takeFromExternrefTable0(ret[1]);
+        }
+        return BidirectionalCreationResult.__wrap(ret[0]);
+      }
+    };
+    if (Symbol.dispose) UnidirectionalSenderChannel.prototype[Symbol.dispose] = UnidirectionalSenderChannel.prototype.free;
     UploadSigningKeysRequest = class _UploadSigningKeysRequest {
       static __wrap(ptr) {
         const obj = Object.create(_UploadSigningKeysRequest.prototype);
@@ -52503,8 +53713,20 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
        * @returns {OutgoingVerificationRequest | undefined}
        */
       acceptWithMethods(methods) {
-        const ptr0 = passArrayJsValueToWasm0(methods, wasm.__wbindgen_malloc);
-        const len0 = WASM_VECTOR_LEN;
+        let len0, ptr0;
+        try {
+          len0 = methods.length;
+          ptr0 = wasm.__wbindgen_malloc(len0 * 8, 8) >>> 0;
+          const view0 = getDataViewMemory0();
+          for (let j0 = 0; j0 < len0; j0++) {
+            const e0 = methods[j0];
+            const p0 = ptr0 + j0 * 8;
+            view0.setFloat64(p0 + 0, e0, true);
+          }
+        } catch (e) {
+          if (ptr0) wasm.__wbindgen_free(ptr0, len0 * 8, 8);
+          throw e;
+        }
         const ret = wasm.verificationrequest_acceptWithMethods(this.__wbg_ptr, ptr0, len0);
         if (ret[2]) {
           throw takeFromExternrefTable0(ret[1]);
@@ -52672,8 +53894,14 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
         }
         let v1;
         if (ret[0] !== 0) {
-          v1 = getArrayJsValueFromWasm0(ret[0], ret[1]);
-          wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+          v1 = [];
+          let p1 = ret[0];
+          p1 = p1 >>> 0;
+          const view1 = getDataViewMemory0();
+          for (const end1 = p1 + ret[1] * 8; p1 < end1; p1 += 8) {
+            v1.push(view1.getFloat64(p1 + 0, true));
+          }
+          wasm.__wbindgen_free(ret[0], ret[1] * 8, 8);
         }
         return v1;
       }
@@ -52723,8 +53951,22 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
           _assertClass(own_user_id, UserId);
           _assertClass(own_device_id, DeviceId);
           _assertClass(other_user_id, UserId);
-          var ptr0 = isLikeNone(methods) ? 0 : passArrayJsValueToWasm0(methods, wasm.__wbindgen_malloc);
-          var len0 = WASM_VECTOR_LEN;
+          let ptr0 = 0, len0 = 0;
+          try {
+            if (!isLikeNone(methods)) {
+              len0 = methods.length;
+              ptr0 = wasm.__wbindgen_malloc(len0 * 8, 8) >>> 0;
+              const view0 = getDataViewMemory0();
+              for (let j0 = 0; j0 < len0; j0++) {
+                const e0 = methods[j0];
+                const p0 = ptr0 + j0 * 8;
+                view0.setFloat64(p0 + 0, e0, true);
+              }
+            }
+          } catch (e) {
+            if (ptr0) wasm.__wbindgen_free(ptr0, len0 * 8, 8);
+            throw e;
+          }
           const ret = wasm.verificationrequest_request(own_user_id.__wbg_ptr, own_device_id.__wbg_ptr, other_user_id.__wbg_ptr, ptr0, len0);
           var ptr2 = ret[0];
           var len2 = ret[1];
@@ -52789,8 +54031,14 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
         }
         let v1;
         if (ret[0] !== 0) {
-          v1 = getArrayJsValueFromWasm0(ret[0], ret[1]);
-          wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+          v1 = [];
+          let p1 = ret[0];
+          p1 = p1 >>> 0;
+          const view1 = getDataViewMemory0();
+          for (const end1 = p1 + ret[1] * 8; p1 < end1; p1 += 8) {
+            v1.push(view1.getFloat64(p1 + 0, true));
+          }
+          wasm.__wbindgen_free(ret[0], ret[1] * 8, 8);
         }
         return v1;
       }
@@ -52929,6 +54177,9 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
     BaseMigrationDataFinalization = typeof FinalizationRegistry === "undefined" ? { register: () => {
     }, unregister: () => {
     } } : new FinalizationRegistry((ptr) => wasm.__wbg_basemigrationdata_free(ptr, 1));
+    BidirectionalCreationResultFinalization = typeof FinalizationRegistry === "undefined" ? { register: () => {
+    }, unregister: () => {
+    } } : new FinalizationRegistry((ptr) => wasm.__wbg_bidirectionalcreationresult_free(ptr, 1));
     CancelInfoFinalization = typeof FinalizationRegistry === "undefined" ? { register: () => {
     }, unregister: () => {
     } } : new FinalizationRegistry((ptr) => wasm.__wbg_cancelinfo_free(ptr, 1));
@@ -53013,9 +54264,27 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
     EstablishedEciesFinalization = typeof FinalizationRegistry === "undefined" ? { register: () => {
     }, unregister: () => {
     } } : new FinalizationRegistry((ptr) => wasm.__wbg_establishedecies_free(ptr, 1));
+    EstablishedHpkeChannelFinalization = typeof FinalizationRegistry === "undefined" ? { register: () => {
+    }, unregister: () => {
+    } } : new FinalizationRegistry((ptr) => wasm.__wbg_establishedhpkechannel_free(ptr, 1));
     EventIdFinalization = typeof FinalizationRegistry === "undefined" ? { register: () => {
     }, unregister: () => {
     } } : new FinalizationRegistry((ptr) => wasm.__wbg_eventid_free(ptr, 1));
+    HpkeCheckCodeFinalization = typeof FinalizationRegistry === "undefined" ? { register: () => {
+    }, unregister: () => {
+    } } : new FinalizationRegistry((ptr) => wasm.__wbg_hpkecheckcode_free(ptr, 1));
+    HpkeRecipientChannelFinalization = typeof FinalizationRegistry === "undefined" ? { register: () => {
+    }, unregister: () => {
+    } } : new FinalizationRegistry((ptr) => wasm.__wbg_hpkerecipientchannel_free(ptr, 1));
+    HpkeRecipientCreationResultFinalization = typeof FinalizationRegistry === "undefined" ? { register: () => {
+    }, unregister: () => {
+    } } : new FinalizationRegistry((ptr) => wasm.__wbg_hpkerecipientcreationresult_free(ptr, 1));
+    HpkeSenderChannelFinalization = typeof FinalizationRegistry === "undefined" ? { register: () => {
+    }, unregister: () => {
+    } } : new FinalizationRegistry((ptr) => wasm.__wbg_hpkesenderchannel_free(ptr, 1));
+    HpkeSenderCreationResultFinalization = typeof FinalizationRegistry === "undefined" ? { register: () => {
+    }, unregister: () => {
+    } } : new FinalizationRegistry((ptr) => wasm.__wbg_hpkesendercreationresult_free(ptr, 1));
     IdentityKeysFinalization = typeof FinalizationRegistry === "undefined" ? { register: () => {
     }, unregister: () => {
     } } : new FinalizationRegistry((ptr) => wasm.__wbg_identitykeys_free(ptr, 1));
@@ -53178,6 +54447,15 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
     UTDToDeviceEventFinalization = typeof FinalizationRegistry === "undefined" ? { register: () => {
     }, unregister: () => {
     } } : new FinalizationRegistry((ptr) => wasm.__wbg_utdtodeviceevent_free(ptr, 1));
+    UncommittedCrossSigningResetFinalization = typeof FinalizationRegistry === "undefined" ? { register: () => {
+    }, unregister: () => {
+    } } : new FinalizationRegistry((ptr) => wasm.__wbg_uncommittedcrosssigningreset_free(ptr, 1));
+    UnidirectionalRecipientChannelFinalization = typeof FinalizationRegistry === "undefined" ? { register: () => {
+    }, unregister: () => {
+    } } : new FinalizationRegistry((ptr) => wasm.__wbg_unidirectionalrecipientchannel_free(ptr, 1));
+    UnidirectionalSenderChannelFinalization = typeof FinalizationRegistry === "undefined" ? { register: () => {
+    }, unregister: () => {
+    } } : new FinalizationRegistry((ptr) => wasm.__wbg_unidirectionalsenderchannel_free(ptr, 1));
     UploadSigningKeysRequestFinalization = typeof FinalizationRegistry === "undefined" ? { register: () => {
     }, unregister: () => {
     } } : new FinalizationRegistry((ptr) => wasm.__wbg_uploadsigningkeysrequest_free(ptr, 1));
@@ -53199,7 +54477,7 @@ var init_matrix_sdk_crypto_wasm_bg = __esm({
     cachedDataViewMemory0 = null;
     cachedUint16ArrayMemory0 = null;
     cachedUint8ArrayMemory0 = null;
-    cachedTextDecoder = new TextDecoder("utf-8", { ignoreBOM: true, fatal: true });
+    cachedTextDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
     cachedTextDecoder.decode();
     MAX_SAFARI_DECODE_BYTES = 2146435072;
     numBytesDecoded = 0;
@@ -54213,23 +55491,30 @@ var init_CrossSigningIdentity = __esm({
       /** Reset our cross-signing keys
        *
        * This method will:
-       *   * Tell the OlmMachine to create new keys
-       *   * Upload the new public keys and the device signature to the server
-       *   * Upload the private keys to SSSS, if it is set up
+       *   1. Tell the OlmMachine to create new keys, without storing them
+       *   2. Upload the new public keys to the server
+       *   3. Store the new keys, and upload the device signature to the server
+       *   4. Upload the private keys to SSSS, if it is set up and `exportToSecretStorage` is set
+       *
+       * @param authUploadDeviceSigningKeys - Callback to authenticate the upload of the new public keys.
+       * @param opts.exportToSecretStorage - Whether to save the new private keys in secret storage. Defaults to true.
        */
-      async resetCrossSigning(authUploadDeviceSigningKeys) {
-        const outgoingRequests = await this.olmMachine.bootstrapCrossSigning(true);
+      async resetCrossSigning(authUploadDeviceSigningKeys, {
+        exportToSecretStorage = true
+      } = {}) {
+        const reset = await this.olmMachine.resetCrossSigning();
+        this.logger.debug("resetCrossSigning: publishing public keys to server");
+        await this.outgoingRequestProcessor.makeOutgoingRequest(reset.uploadSigningKeysRequest, authUploadDeviceSigningKeys);
+        const uploadSignaturesRequest = await reset.commit();
+        await this.outgoingRequestProcessor.makeOutgoingRequest(uploadSignaturesRequest);
+        if (!exportToSecretStorage) {
+          return;
+        }
         if (!await this.secretStorage.hasKey()) {
           this.logger.warn("resetCrossSigning: Secret storage is not yet set up; not exporting keys to secret storage yet.");
         } else {
           this.logger.debug("resetCrossSigning: exporting private keys to secret storage");
           await this.exportCrossSigningKeysToStorage();
-        }
-        this.logger.debug("resetCrossSigning: publishing public keys to server");
-        for (const req of [outgoingRequests.uploadKeysRequest, outgoingRequests.uploadSigningKeysRequest, outgoingRequests.uploadSignaturesRequest]) {
-          if (req) {
-            await this.outgoingRequestProcessor.makeOutgoingRequest(req, authUploadDeviceSigningKeys);
-          }
         }
       }
       /**
@@ -54943,6 +56228,7 @@ var init_backup = __esm({
     init_utils();
     init_utils();
     init_crypto_api();
+    init_errors2();
     RustBackupManager = class _RustBackupManager extends TypedEventEmitter {
       constructor(logger3, olmMachine, http, outgoingRequestProcessor) {
         super();
@@ -54967,10 +56253,23 @@ var init_backup = __esm({
         this.stopped = true;
       }
       /**
+       * Return the OlmMachine only if {@link RustBackupManager#stop} has not been called.
+       *
+       * This allows us to better handle race conditions where the client is stopped before or during a crypto API call.
+       *
+       * @throws ClientStoppedError if {@link RustBackupManager#stop} has been called.
+       */
+      getOlmMachineOrThrow() {
+        if (this.stopped) {
+          throw new ClientStoppedError();
+        }
+        return this.olmMachine;
+      }
+      /**
        * Get the backup version we are currently backing up to, if any
        */
       async getActiveBackupVersion() {
-        if (!await this.olmMachine.isBackupEnabled()) return null;
+        if (!await this.getOlmMachineOrThrow().isBackupEnabled()) return null;
         return this.activeBackupVersion;
       }
       /**
@@ -54991,8 +56290,8 @@ var init_backup = __esm({
        * @param info - key backup info dict from {@link CryptoApi.getKeyBackupInfo}.
        */
       async isKeyBackupTrusted(info) {
-        const signatureVerification = await this.olmMachine.verifyBackup(info);
-        const backupKeys = await this.olmMachine.getBackupKeys();
+        const signatureVerification = await this.getOlmMachineOrThrow().verifyBackup(info);
+        const backupKeys = await this.getOlmMachineOrThrow().getBackupKeys();
         const decryptionKey = backupKeys?.decryptionKey;
         const backupMatchesSavedPrivateKey = !!decryptionKey && this.backupInfoMatchesBackupDecryptionKey(info, decryptionKey);
         return {
@@ -55064,12 +56363,13 @@ var init_backup = __esm({
           await this.keyBackupCheckInProgress;
           return true;
         } catch (e) {
+          if (e instanceof ClientStoppedError) throw e;
           this.logger.warn("handleBackupSecretReceived: Unable to validate backup decryption key", e);
         }
         return false;
       }
       async saveBackupDecryptionKey(backupDecryptionKey, version) {
-        await this.olmMachine.saveBackupDecryptionKey(backupDecryptionKey, version);
+        await this.getOlmMachineOrThrow().saveBackupDecryptionKey(backupDecryptionKey, version);
         this.emit(CryptoEvent.KeyBackupDecryptionKeyCached, version);
       }
       /**
@@ -55091,7 +56391,7 @@ var init_backup = __esm({
        * @returns a promise which resolves once the keys have been imported
        */
       async importRoomKeysAsJson(jsonKeys, opts) {
-        await this.olmMachine.importExportedRoomKeys(jsonKeys, (progress, total) => {
+        await this.getOlmMachineOrThrow().importExportedRoomKeys(jsonKeys, (progress, total) => {
           const importOpt = {
             total: Number(total),
             successes: Number(progress),
@@ -55113,7 +56413,7 @@ var init_backup = __esm({
           }
           keysByRoom.get(roomId).set(key.session_id, key);
         }
-        await this.olmMachine.importBackedUpRoomKeys(keysByRoom, (progress, total, failures) => {
+        await this.getOlmMachineOrThrow().importBackedUpRoomKeys(keysByRoom, (progress, total, failures) => {
           const importOpt = {
             total: Number(total),
             successes: Number(progress),
@@ -55196,7 +56496,7 @@ var init_backup = __esm({
        * a {@link CryptoEvent.KeyBackupStatus} event.
        */
       async enableKeyBackup(backupInfo) {
-        await this.olmMachine.enableBackupV1(backupInfo.auth_data.public_key, backupInfo.version);
+        await this.getOlmMachineOrThrow().enableBackupV1(backupInfo.auth_data.public_key, backupInfo.version);
         this.activeBackupVersion = backupInfo.version;
         this.emit(CryptoEvent.KeyBackupStatus, true);
         this.backupKeysLoop();
@@ -55212,7 +56512,7 @@ var init_backup = __esm({
         }
       }
       async disableKeyBackup() {
-        await this.olmMachine.disableBackup();
+        await this.getOlmMachineOrThrow().disableBackup();
         this.activeBackupVersion = null;
         this.emit(CryptoEvent.KeyBackupStatus, false);
       }
@@ -55233,7 +56533,7 @@ var init_backup = __esm({
           while (!this.stopped) {
             let request;
             try {
-              request = await this.olmMachine.backupRoomKeys();
+              request = await this.getOlmMachineOrThrow().backupRoomKeys();
               if (request) {
                 logger3.debug("Got keys to back up from crypto-sdk");
               } else {
@@ -55259,7 +56559,7 @@ var init_backup = __esm({
               if (this.stopped) break;
               if (!isFirstIteration && remainingToUploadCount === null) {
                 try {
-                  const keyCount = await this.olmMachine.roomKeyCounts();
+                  const keyCount = await this.getOlmMachineOrThrow().roomKeyCounts();
                   remainingToUploadCount = keyCount.total - keyCount.backedUp;
                 } catch (err) {
                   logger3.error("Failed to get key counts from rust crypto-sdk", err);
@@ -55271,6 +56571,7 @@ var init_backup = __esm({
                 remainingToUploadCount = Math.max(remainingToUploadCount - keysCountInBatch, 0);
               }
             } catch (err) {
+              if (this.stopped) break;
               numFailures++;
               logger3.error("Error processing backup request for rust crypto-sdk", err);
               if (err instanceof MatrixError) {
@@ -55284,7 +56585,13 @@ var init_backup = __esm({
                   }
                   this.emit(CryptoEvent.KeyBackupFailed, err.data.errcode);
                   this.backupKeysLoopRunning = false;
-                  this.checkKeyBackupAndEnable(true);
+                  void this.checkKeyBackupAndEnable(true).catch((e) => {
+                    if (e instanceof ClientStoppedError) {
+                      logger3.debug("Key backup check aborted by stop", e);
+                    } else {
+                      logger3.error("Error checking key backup", e);
+                    }
+                  });
                   return;
                 } else if (err.isRateLimitError()) {
                   try {
@@ -55356,6 +56663,7 @@ var init_backup = __esm({
           public_key: pubKey.publicKeyBase64
         };
         await signObject(authData);
+        if (this.stopped) throw new ClientStoppedError();
         const backupData = {
           algorithm: pubKey.algorithm,
           auth_data: authData
@@ -55400,6 +56708,7 @@ var init_backup = __esm({
        * @param version - The backup version to delete.
        */
       async deleteKeyBackupVersion(version) {
+        if (this.stopped) throw new ClientStoppedError();
         this.logger.debug(`deleteKeyBackupVersion v:${version}`);
         const path = encodeUri("/room_keys/version/$version", {
           $version: version
@@ -55440,7 +56749,7 @@ var init_backup = __esm({
         const {
           backupVersion,
           decryptionKey
-        } = await this.olmMachine.getBackupKeys();
+        } = await this.getOlmMachineOrThrow().getBackupKeys();
         if (!backupVersion || !decryptionKey) {
           this.logger.warn(`downloadLatestRoomKeyBackup: Could not download backup (backupVersion=${backupVersion}, hasDecryptionKey=${!!decryptionKey})`);
           return;
@@ -55704,6 +57013,7 @@ var init_PerSessionKeyBackupDownloader = __esm({
     init_crypto_api();
     init_http_api();
     init_utils();
+    init_errors2();
     KEY_BACKUP_BACKOFF = 5e3;
     KeyDownloadErrorCode = /* @__PURE__ */ (function(KeyDownloadErrorCode2) {
       KeyDownloadErrorCode2["MISSING_DECRYPTION_KEY"] = "MISSING_DECRYPTION_KEY";
@@ -55746,9 +57056,15 @@ var init_PerSessionKeyBackupDownloader = __esm({
         _defineProperty(this, "onBackupStatusChanged", () => {
           this.hasConfigurationProblem = false;
           this.configuration = null;
-          this.getOrCreateBackupConfiguration().then((configuration) => {
+          void this.getOrCreateBackupConfiguration().then((configuration) => {
             if (configuration) {
               this.downloadKeysLoop();
+            }
+          }).catch((e) => {
+            if (e instanceof ClientStoppedError) {
+              this.logger.debug("Backup configuration check aborted by stop", e);
+            } else {
+              this.logger.error("Error checking key backup configuration", e);
             }
           });
         });
@@ -55807,6 +57123,19 @@ var init_PerSessionKeyBackupDownloader = __esm({
         this.backupManager.off(CryptoEvent.KeyBackupFailed, this.onBackupStatusChanged);
         this.backupManager.off(CryptoEvent.KeyBackupDecryptionKeyCached, this.onBackupStatusChanged);
       }
+      /**
+       * Return the OlmMachine only if {@link PerSessionKeyBackupDownloader#stop} has not been called.
+       *
+       * This allows us to better handle race conditions where the client is stopped before or during a crypto API call.
+       *
+       * @throws ClientStoppedError if {@link PerSessionKeyBackupDownloader#stop} has been called.
+       */
+      getOlmMachineOrThrow() {
+        if (this.stopped) {
+          throw new ClientStoppedError();
+        }
+        return this.olmMachine;
+      }
       /** Returns true if the megolm session is already queued for download. */
       isAlreadyInQueue(roomId, megolmSessionId) {
         return this.queuedRequests.some((info) => {
@@ -55834,8 +57163,9 @@ var init_PerSessionKeyBackupDownloader = __esm({
         return Math.max(Date.now() - lastCheck, 0) < KEY_BACKUP_BACKOFF;
       }
       async getBackupDecryptionKey() {
+        const olmMachine = this.getOlmMachineOrThrow();
         try {
-          return await this.olmMachine.getBackupKeys();
+          return await olmMachine.getBackupKeys();
         } catch {
           return null;
         }
@@ -55863,7 +57193,7 @@ var init_PerSessionKeyBackupDownloader = __esm({
         if (this.hasConfigurationProblem) return;
         this.downloadLoopRunning = true;
         try {
-          while (this.queuedRequests.length > 0) {
+          while (!this.stopped && this.queuedRequests.length > 0) {
             const request = this.queuedRequests[0];
             try {
               const configuration = await this.getOrCreateBackupConfiguration();
@@ -55878,6 +57208,7 @@ var init_PerSessionKeyBackupDownloader = __esm({
               try {
                 await this.decryptAndImport(request, result, configuration);
               } catch (e) {
+                if (e instanceof ClientStoppedError) return;
                 this.logger.error(`Error while decrypting and importing key backup for session ${request.megolmSessionId}`, e);
               }
               this.queuedRequests.shift();
@@ -55983,6 +57314,7 @@ var init_PerSessionKeyBackupDownloader = __esm({
         try {
           currentServerVersion = await this.backupManager.getServerBackupInfo();
         } catch (e) {
+          if (e instanceof ClientStoppedError) throw e;
           this.logger.debug(`Backup: error while checking server version: ${e}`);
           this.hasConfigurationProblem = true;
           return null;
@@ -56182,7 +57514,13 @@ var init_rust_crypto = __esm({
         this.reemitter.reEmit(this.backupManager, [CryptoEvent.KeyBackupStatus, CryptoEvent.KeyBackupSessionsRemaining, CryptoEvent.KeyBackupFailed, CryptoEvent.KeyBackupDecryptionKeyCached]);
         this.reemitter.reEmit(this.dehydratedDeviceManager, [CryptoEvent.DehydratedDeviceCreated, CryptoEvent.DehydratedDeviceUploaded, CryptoEvent.RehydrationStarted, CryptoEvent.RehydrationProgress, CryptoEvent.RehydrationCompleted, CryptoEvent.RehydrationError, CryptoEvent.DehydrationKeyCached, CryptoEvent.DehydratedDeviceRotationError]);
         this.crossSigningIdentity = new CrossSigningIdentity(logger3, olmMachine, this.outgoingRequestProcessor, secretStorage);
-        this.checkKeyBackupAndEnable();
+        void this.checkKeyBackupAndEnable().catch((e) => {
+          if (e instanceof ClientStoppedError) {
+            this.logger.debug("Key backup check aborted by stop", e);
+          } else {
+            this.logger.error("Error checking key backup", e);
+          }
+        });
       }
       /**
        * Return the OlmMachine only if {@link RustCrypto#stop} has not been called.
@@ -57063,7 +58401,7 @@ var init_rust_crypto = __esm({
         delete obj.unsigned;
         const userSignatures = sigs.get(this.userId) || {};
         const canonalizedJson = import_another_json.default.stringify(obj);
-        const signatures = await this.olmMachine.sign(canonalizedJson);
+        const signatures = await this.getOlmMachineOrThrow().sign(canonalizedJson);
         const map = JSON.parse(signatures.asJSON());
         sigs.set(this.userId, _objectSpread2(_objectSpread2({}, userSignatures), map[this.userId]));
         if (unsigned !== void 0) obj.unsigned = unsigned;
@@ -57171,13 +58509,12 @@ var init_rust_crypto = __esm({
        */
       async resetEncryption(authUploadDeviceSigningKeys) {
         this.logger.debug("resetEncryption: resetting encryption");
+        await this.crossSigningIdentity.resetCrossSigning(authUploadDeviceSigningKeys, {
+          exportToSecretStorage: false
+        });
         void this.dehydratedDeviceManager.delete();
         await this.backupManager.deleteAllKeyBackupVersions();
         await this.deleteSecretStorage();
-        await this.crossSigningIdentity.bootstrapCrossSigning({
-          setupNewCrossSigning: true,
-          authUploadDeviceSigningKeys
-        });
         await this.resetKeyBackup();
         this.logger.debug("resetEncryption: ended");
       }
@@ -57534,13 +58871,13 @@ var init_rust_crypto = __esm({
        * @param name - The name of the secret received.
        */
       async checkSecrets(name) {
-        const pendingValues = await this.olmMachine.getSecretsFromInbox(name);
+        const pendingValues = await this.getOlmMachineOrThrow().getSecretsFromInbox(name);
         for (const value of pendingValues) {
           if (await this.handleSecretReceived(name, value)) {
             break;
           }
         }
-        await this.olmMachine.deleteSecretsFromInbox(name);
+        await this.getOlmMachineOrThrow().deleteSecretsFromInbox(name);
       }
       /**
        * Handle a live event received via /sync.
@@ -57620,7 +58957,7 @@ var init_rust_crypto = __esm({
       async pushSecretToVerifiedDevices(name) {
         const logger3 = new LogSpan(this.logger, "pushSecretToVerifiedDevices");
         await this.keyClaimManager.ensureSessionsForUsers(logger3, [new UserId(this.userId)]);
-        await this.olmMachine.pushSecretToVerifiedDevices(name);
+        await this.getOlmMachineOrThrow().pushSecretToVerifiedDevices(name);
         this.outgoingRequestsManager.doProcessOutgoingRequests().catch((e) => {
           logger3.warn("pushSecretToVerifiedDevices: Error processing outgoing requests", e);
         });
@@ -59340,11 +60677,18 @@ async function initOlmMachine({
   olmMachine.registerRoomKeysWithheldCallback((withheld) => rustCrypto.onRoomKeysWithheld(withheld));
   olmMachine.registerUserIdentityUpdatedCallback((userId2) => rustCrypto.onUserIdentityUpdated(userId2));
   olmMachine.registerDevicesUpdatedCallback((userIds) => rustCrypto.onDevicesUpdated(userIds));
-  void rustCrypto.checkSecrets("m.megolm_backup.v1");
+  const checkSecrets = (name) => rustCrypto.checkSecrets(name).catch((e) => {
+    if (e instanceof ClientStoppedError) {
+      logger3.debug("Secret check aborted by stop", e);
+    } else {
+      logger3.error("Error checking secrets", e);
+    }
+  });
+  void checkSecrets("m.megolm_backup.v1");
   olmMachine.registerReceiveSecretCallback((name, _value) => (
     // Instead of directly checking the secret value, we poll the inbox to get all values for that secret type.
     // Once we have all the values, we can safely clear the secret inbox.
-    rustCrypto.checkSecrets(name)
+    checkSecrets(name)
   ));
   await olmMachine.outgoingRequests();
   if (legacyCryptoStore && await legacyCryptoStore.containsData()) {
@@ -59390,6 +60734,7 @@ var init_rust_crypto2 = __esm({
     init_rust_crypto();
     init_base();
     init_libolm_migration();
+    init_errors2();
   }
 });
 
@@ -59621,6 +60966,7 @@ var init_client = __esm({
         _defineProperty(this, "mediaHandler", new MediaHandler(this));
         _defineProperty(this, "sessionId", void 0);
         _defineProperty(this, "eventsBeingEncrypted", /* @__PURE__ */ new Set());
+        _defineProperty(this, "queuedEventCancelResolvers", /* @__PURE__ */ new Map());
         _defineProperty(this, "useE2eForGroupCall", true);
         _defineProperty(this, "toDeviceMessageQueue", void 0);
         _defineProperty(this, "livekitServiceURL", void 0);
@@ -59705,15 +61051,13 @@ var init_client = __esm({
         this.scheduler = opts.scheduler;
         if (this.scheduler) {
           this.scheduler.setProcessFunction(async (eventToSend) => {
+            if (eventToSend.status === EventStatus.CANCELLED) return {};
             const room = this.getRoom(eventToSend.getRoomId());
             if (eventToSend.status !== EventStatus.SENDING) {
               this.updatePendingEventStatus(room, eventToSend, EventStatus.SENDING);
             }
-            const res = await this.sendEventHttpRequest(eventToSend);
-            if (room) {
-              room.updatePendingEvent(eventToSend, EventStatus.SENT, res.event_id);
-            }
-            return res;
+            const res = await this.encryptAndSendEventHttpRequest(room, eventToSend);
+            return res ?? {};
           });
         }
         this.disableVoip = opts.disableVoip ?? false;
@@ -60646,19 +61990,29 @@ var init_client = __esm({
       /**
        * Cancel a queued or unsent event.
        *
+       * Pending events which relate to, or redact, the event (such as edits of it) are cancelled too, as they can no
+       * longer be sent. Cancelling an event which has already been cancelled does nothing.
+       *
        * @param event -   Event to cancel
-       * @throws Error if the event is not in QUEUED, NOT_SENT or ENCRYPTING state
+       * @throws Error if the event is not in QUEUED, NOT_SENT, ENCRYPTING or CANCELLED state
        */
       cancelPendingEvent(event) {
-        if (![EventStatus.QUEUED, EventStatus.NOT_SENT, EventStatus.ENCRYPTING].includes(event.status)) {
+        if (event.status === EventStatus.CANCELLED) return;
+        const cancellableStatuses = [EventStatus.QUEUED, EventStatus.NOT_SENT, EventStatus.ENCRYPTING];
+        if (!cancellableStatuses.includes(event.status)) {
           throw new Error("cannot cancel an event with status " + event.status);
+        }
+        const room = this.getRoom(event.getRoomId());
+        for (const dependent of room?.getPendingAssociations(event.getId()) ?? []) {
+          if (cancellableStatuses.includes(dependent.status)) this.cancelPendingEvent(dependent);
         }
         if (event.status === EventStatus.ENCRYPTING) {
           this.eventsBeingEncrypted.delete(event.getId());
-        } else if (this.scheduler && event.status === EventStatus.QUEUED) {
-          this.scheduler.removeEventFromQueue(event);
         }
-        const room = this.getRoom(event.getRoomId());
+        if (event.status === EventStatus.QUEUED || event.status === EventStatus.ENCRYPTING) {
+          this.scheduler?.removeEventFromQueue(event);
+          this.queuedEventCancelResolvers.get(event.getId())?.();
+        }
         this.updatePendingEventStatus(room, event, EventStatus.CANCELLED);
       }
       /**
@@ -60898,13 +62252,6 @@ var init_client = __esm({
           this.reEmitter.reEmit(localEvent, [MatrixEventEvent.Replaced, MatrixEventEvent.VisibilityChange]);
           room?.reEmitter.reEmit(localEvent, [MatrixEventEvent.BeforeRedaction]);
         }
-        const targetId = localEvent.getAssociatedId();
-        if (targetId?.startsWith("~")) {
-          const target = room?.getPendingEvents().find((e) => e.getId() === targetId);
-          target?.once(MatrixEventEvent.LocalEventIdReplaced, () => {
-            localEvent.updateAssociatedId(target.getId());
-          });
-        }
         const type = localEvent.getType();
         this.logger.debug(`sendEvent of type ${type} in ${roomId} with txnId ${txnId}${delayMs !== void 0 ? " (delayed event)" : ""}${queryDict ? " query params: " + JSON.stringify(queryDict) : ""}`);
         localEvent.setTxnId(txnId);
@@ -60937,41 +62284,28 @@ var init_client = __esm({
        */
       async encryptAndSendEvent(room, event, delayOrQueryDict, queryDict) {
         if (this.isDelayMsOrOpts(delayOrQueryDict)) {
+          this.assertNoLocalEchoReference(event);
           await this.encryptEventIfNeeded(event, room ?? void 0, false);
           return this.sendDelayedEventHttpRequest(event, this.getDelayMsFromArg(delayOrQueryDict), queryDict);
         }
         queryDict = delayOrQueryDict;
         try {
-          let cancelled;
-          this.eventsBeingEncrypted.add(event.getId());
-          try {
-            await this.encryptEventIfNeeded(event, room ?? void 0);
-          } finally {
-            cancelled = !this.eventsBeingEncrypted.delete(event.getId());
-          }
-          if (cancelled) {
-            return {};
-          }
-          if (event.status === EventStatus.ENCRYPTING) {
-            this.updatePendingEventStatus(room, event, EventStatus.SENDING);
-          }
-          let promise = null;
-          if (this.scheduler) {
-            promise = this.scheduler.queueEvent(event);
-            if (promise && this.scheduler.getQueueForEvent(event).length > 1) {
-              this.updatePendingEventStatus(room, event, EventStatus.QUEUED);
+          const queuedPromise = this.scheduler?.queueEvent(event);
+          if (queuedPromise) {
+            const localEventId = event.getId();
+            const cancelled = Promise.withResolvers();
+            this.queuedEventCancelResolvers.set(localEventId, () => cancelled.resolve({}));
+            try {
+              if (this.scheduler.getQueueForEvent(event).length > 1) {
+                this.updatePendingEventStatus(room, event, EventStatus.QUEUED);
+              }
+              return await Promise.race([queuedPromise, cancelled.promise]);
+            } finally {
+              this.queuedEventCancelResolvers.delete(localEventId);
             }
           }
-          if (!promise) {
-            promise = this.sendEventHttpRequest(event, queryDict);
-            if (room) {
-              promise = promise.then((res) => {
-                room.updatePendingEvent(event, EventStatus.SENT, res["event_id"]);
-                return res;
-              });
-            }
-          }
-          return await promise;
+          const res = await this.encryptAndSendEventHttpRequest(room, event, queryDict);
+          return res ?? {};
         } catch (err) {
           this.logger.error("Error sending event", err);
           try {
@@ -60984,6 +62318,44 @@ var init_client = __esm({
             err.event = event;
           }
           throw err;
+        }
+      }
+      /**
+       * Encrypts the event if necessary, sends it, and marks the pending event as sent.
+       *
+       * @returns the result of the send request, or `null` if the event was cancelled (via
+       *     {@link MatrixClient#cancelPendingEvent}) whilst it was being encrypted.
+       */
+      async encryptAndSendEventHttpRequest(room, event, queryDict) {
+        this.assertNoLocalEchoReference(event);
+        let cancelled;
+        this.eventsBeingEncrypted.add(event.getId());
+        try {
+          await this.encryptEventIfNeeded(event, room ?? void 0);
+        } finally {
+          cancelled = !this.eventsBeingEncrypted.delete(event.getId());
+        }
+        if (cancelled) {
+          return null;
+        }
+        if (event.status === EventStatus.ENCRYPTING) {
+          this.updatePendingEventStatus(room, event, EventStatus.SENDING);
+        }
+        const res = await this.sendEventHttpRequest(event, queryDict);
+        room?.updatePendingEvent(event, EventStatus.SENT, res.event_id);
+        return res;
+      }
+      /**
+       * Throws if the event relates to, or redacts, a local echo which has not been sent yet.
+       *
+       * The local echo's placeholder id (starting with `~`) means nothing to other clients, so it must never be sent.
+       * This can happen if the event is sent before its target, for example if it is resent first after both failed,
+       * or if its target was cancelled.
+       */
+      assertNoLocalEchoReference(event) {
+        const localId = [event.getAssociatedId(), event.getRelation()?.event_id].find((id) => id?.startsWith("~"));
+        if (localId) {
+          throw new Error(`Cannot send event ${event.getId()} as it refers to unsent local echo ${localId}`);
         }
       }
       /**
@@ -62672,7 +64044,8 @@ var init_client = __esm({
             const matrixEvents = res.chunk.filter(noUnsafeEventProps).map(this.getEventMapper());
             const timelineSet = eventTimeline.getTimelineSet();
             const [timelineEvents, , unknownRelations] = room.partitionThreadedEvents(matrixEvents);
-            timelineSet.addEventsToTimeline(timelineEvents, backwards, false, eventTimeline, token2);
+            const eventsToAdd = timelineSet.includeThreadedEvents ? matrixEvents.filter((ev) => !unknownRelations.includes(ev)) : timelineEvents;
+            timelineSet.addEventsToTimeline(eventsToAdd, backwards, false, eventTimeline, token2);
             this.processAggregatedTimelineEvents(room, timelineEvents);
             this.processThreadRoots(room, timelineEvents.filter((it) => it.getServerAggregatedRelation(THREAD_RELATION_TYPE.name)), false);
             unknownRelations.forEach((event) => room.relations.aggregateChildEvent(event));
@@ -63457,16 +64830,6 @@ var init_client = __esm({
         }
       }
       /**
-       * Returns a set of configured RTC transports supported by the homeserver.
-       * Requires the homeserver to advertise `org.matrix.msc4143` or
-       * `org.matrix.msc4143.stable` in `/versions`.
-       * @throws A M_UNRECOGNIZED error if not supported by the homeserver.
-       * @deprecated Use {@link getRTCTransports} instead.
-       */
-      async _unstable_getRTCTransports() {
-        return this.getRTCTransports();
-      }
-      /**
        * Requests a token to authenticate against a LiveKit SFU with (MSC4195).
        *
        * The homeserver checks that we are joined to `room_id` before obtaining a token from the SFU. If
@@ -63555,7 +64918,7 @@ var init_client = __esm({
         });
         const serverVersions = await this.serverVersionsPromise;
         this.canSupport = await buildFeatureSupportMap(serverVersions);
-        return this.serverVersionsPromise;
+        return serverVersions;
       }
       /**
        * Check if a particular spec version is supported by the server.
@@ -75400,15 +76763,94 @@ var RoomWidgetClient = class extends MatrixClient {
     };
   }
   /**
-   * @experimental This currently relies on an unstable MSC (MSC4140).
+   * Sends a delayed timeline event through the widget API.
+   *
+   * @throws {@link UnsupportedDelayedEventsEndpointError} if the host didn't grant the capability or its homeserver
+   *   doesn't support delayed events.
+   * @throws {@link ConnectionError} if the widget API timed out.
+   * @experimental Part of [MSC4140](https://github.com/matrix-org/matrix-spec-proposals/pull/4140).
+   */
+  async _unstable_sendDelayedEvent(roomId, delayMsOrOpts, threadId, eventType, content, txnId) {
+    const delayMs = this.getDelayMsFromArg(delayMsOrOpts);
+    this.addThreadRelationIfNeeded(content, threadId, roomId);
+    return this.delayedEventRequest("sendDelayedEvent", import_matrix_widget_api.MatrixCapabilities.MSC4157SendDelayedEvent, () => this.sendCompleteEvent({
+      roomId,
+      threadId,
+      eventObject: {
+        type: eventType,
+        content
+      },
+      delayMs,
+      txnId
+    }));
+  }
+  /**
+   * Sends a delayed state event through the widget API.
+   *
+   * @throws {@link UnsupportedDelayedEventsEndpointError} if the host didn't grant the capability or its homeserver
+   *   doesn't support delayed events.
+   * @throws {@link ConnectionError} if the widget API timed out.
+   * @experimental Part of [MSC4140](https://github.com/matrix-org/matrix-spec-proposals/pull/4140).
    */
   async _unstable_sendDelayedStateEvent(roomId, delayMsOrOpts, eventType, content, stateKey = "") {
-    if (!await this.doesServerSupportUnstableFeature(UNSTABLE_MSC4140_DELAYED_EVENTS)) {
-      throw new UnsupportedDelayedEventsEndpointError("Server does not support the delayed events API", "sendDelayedStateEvent");
+    const delayMs = this.getDelayMsFromArg(delayMsOrOpts);
+    const response = await this.delayedEventRequest("sendDelayedStateEvent", import_matrix_widget_api.MatrixCapabilities.MSC4157SendDelayedEvent, () => this.widgetApi.sendStateEvent(eventType, stateKey, content, roomId, delayMs));
+    return this.validateSendDelayedEventResponse(response);
+  }
+  /**
+   * Runs a delayed event request against the widget API.
+   *
+   * @throws {@link UnsupportedDelayedEventsEndpointError} if the host didn't grant the capability or its homeserver
+   *   doesn't support delayed events.
+   * @throws {@link ConnectionError} if the widget API timed out.
+   */
+  async delayedEventRequest(clientEndpoint, capability, request) {
+    if (!this.widgetApi.hasCapability(capability)) {
+      throw new UnsupportedDelayedEventsEndpointError(`Widget was not granted the capability ${capability}`, clientEndpoint);
+    }
+    try {
+      return await request().catch(timeoutToConnectionError);
+    } catch (error) {
+      if (!(error instanceof MatrixError) || error.httpStatus !== 404 || error.errcode !== "M_UNRECOGNIZED") {
+        throw error;
+      }
+      throw new UnsupportedDelayedEventsEndpointError(`The host's homeserver does not support the delayed events API: ${error.message}`, clientEndpoint, {
+        cause: error
+      });
+    }
+  }
+  /**
+   * Sends a delayed sticky timeline event through the widget API.
+   *
+   * @throws {@link UnsupportedDelayedEventsEndpointError} if the host didn't grant the capability to send delayed
+   *   events or its homeserver doesn't support delayed events.
+   * @throws {@link UnsupportedStickyEventsEndpointError} if the host didn't grant the capability to send sticky events.
+   * @throws {@link ConnectionError} if the widget API timed out.
+   * @experimental Part of [MSC4140](https://github.com/matrix-org/matrix-spec-proposals/pull/4140) and
+   *   [MSC4354](https://github.com/matrix-org/matrix-spec-proposals/pull/4354).
+   */
+  async _unstable_sendStickyDelayedEvent(roomId, stickDuration, delayMsOrOpts, threadId, eventType, content, txnId) {
+    if (!isValidStickyDuration(stickDuration)) {
+      throw new Error("Sticky duration must be a positive integer");
+    }
+    if (!this.widgetApi.hasCapability(import_matrix_widget_api.MatrixCapabilities.MSC4407SendStickyEvent)) {
+      throw new UnsupportedStickyEventsEndpointError("Widget was not granted the capability to send sticky events", "sendStickyEvent");
     }
     const delayMs = this.getDelayMsFromArg(delayMsOrOpts);
-    const response = await this.widgetApi.sendStateEvent(eventType, stateKey, content, roomId, delayMs).catch(timeoutToConnectionError);
-    return this.validateSendDelayedEventResponse(response);
+    this.addThreadRelationIfNeeded(content, threadId, roomId);
+    return this.delayedEventRequest("sendDelayedEvent", import_matrix_widget_api.MatrixCapabilities.MSC4157SendDelayedEvent, () => this.sendCompleteEvent({
+      roomId,
+      threadId,
+      eventObject: {
+        type: eventType,
+        content
+      },
+      queryDict: {
+        "org.matrix.msc4354.sticky_duration_ms": stickDuration
+      },
+      delayMs,
+      txnId
+    }));
   }
   /**
    * Sends a sticky timeline event through the widget API.
@@ -75463,57 +76905,67 @@ var RoomWidgetClient = class extends MatrixClient {
     };
   }
   /**
-   * @experimental This currently relies on an unstable MSC (MSC4140).
+   * Updates a scheduled delayed event through the widget API.
+   *
+   * @throws {@link UnsupportedDelayedEventsEndpointError} if the host didn't grant the capability or its homeserver
+   *   doesn't support delayed events.
+   * @throws {@link ConnectionError} if the widget API timed out.
+   * @experimental Part of [MSC4140](https://github.com/matrix-org/matrix-spec-proposals/pull/4140).
    * @deprecated Instead use one of:
    * - {@link _unstable_cancelScheduledDelayedEvent}
    * - {@link _unstable_restartScheduledDelayedEvent}
    * - {@link _unstable_sendScheduledDelayedEvent}
    */
   async _unstable_updateDelayedEvent(delayId, action2) {
-    if (!await this.doesServerSupportUnstableFeature(UNSTABLE_MSC4140_DELAYED_EVENTS)) {
-      throw new UnsupportedDelayedEventsEndpointError("Server does not support the delayed events API", "updateDelayedEvent");
-    }
-    switch (action2) {
-      case UpdateDelayedEventAction.Cancel:
-        await this.widgetApi.cancelScheduledDelayedEvent(delayId).catch(timeoutToConnectionError);
-        break;
-      case UpdateDelayedEventAction.Restart:
-        await this.widgetApi.restartScheduledDelayedEvent(delayId).catch(timeoutToConnectionError);
-        break;
-      case UpdateDelayedEventAction.Send:
-        await this.widgetApi.sendScheduledDelayedEvent(delayId).catch(timeoutToConnectionError);
-        break;
-    }
+    await this.delayedEventRequest("updateDelayedEvent", import_matrix_widget_api.MatrixCapabilities.MSC4157UpdateDelayedEvent, async () => {
+      switch (action2) {
+        case UpdateDelayedEventAction.Cancel:
+          await this.widgetApi.cancelScheduledDelayedEvent(delayId);
+          break;
+        case UpdateDelayedEventAction.Restart:
+          await this.widgetApi.restartScheduledDelayedEvent(delayId);
+          break;
+        case UpdateDelayedEventAction.Send:
+          await this.widgetApi.sendScheduledDelayedEvent(delayId);
+          break;
+      }
+    });
     return {};
   }
   /**
-   * @experimental This currently relies on an unstable MSC (MSC4140).
+   * Cancels a scheduled delayed event through the widget API.
+   *
+   * @throws {@link UnsupportedDelayedEventsEndpointError} if the host didn't grant the capability or its homeserver
+   *   doesn't support delayed events.
+   * @throws {@link ConnectionError} if the widget API timed out.
+   * @experimental Part of [MSC4140](https://github.com/matrix-org/matrix-spec-proposals/pull/4140).
    */
   async _unstable_cancelScheduledDelayedEvent(delayId) {
-    if (!await this.doesServerSupportUnstableFeature(UNSTABLE_MSC4140_DELAYED_EVENTS)) {
-      throw new UnsupportedDelayedEventsEndpointError("Server does not support the delayed events API", "cancelScheduledDelayedEvent");
-    }
-    await this.widgetApi.cancelScheduledDelayedEvent(delayId).catch(timeoutToConnectionError);
+    await this.delayedEventRequest("cancelScheduledDelayedEvent", import_matrix_widget_api.MatrixCapabilities.MSC4157UpdateDelayedEvent, () => this.widgetApi.cancelScheduledDelayedEvent(delayId));
     return {};
   }
   /**
-   * @experimental This currently relies on an unstable MSC (MSC4140).
+   * Restarts a scheduled delayed event through the widget API.
+   *
+   * @throws {@link UnsupportedDelayedEventsEndpointError} if the host didn't grant the capability or its homeserver
+   *   doesn't support delayed events.
+   * @throws {@link ConnectionError} if the widget API timed out.
+   * @experimental Part of [MSC4140](https://github.com/matrix-org/matrix-spec-proposals/pull/4140).
    */
   async _unstable_restartScheduledDelayedEvent(delayId) {
-    if (!await this.doesServerSupportUnstableFeature(UNSTABLE_MSC4140_DELAYED_EVENTS)) {
-      throw new UnsupportedDelayedEventsEndpointError("Server does not support the delayed events API", "restartScheduledDelayedEvent");
-    }
-    await this.widgetApi.restartScheduledDelayedEvent(delayId).catch(timeoutToConnectionError);
+    await this.delayedEventRequest("restartScheduledDelayedEvent", import_matrix_widget_api.MatrixCapabilities.MSC4157UpdateDelayedEvent, () => this.widgetApi.restartScheduledDelayedEvent(delayId));
     return {};
   }
   /**
-   * @experimental This currently relies on an unstable MSC (MSC4140).
+   * Triggers the sending of a scheduled delayed event through the widget API.
+   *
+   * @throws {@link UnsupportedDelayedEventsEndpointError} if the host didn't grant the capability or its homeserver
+   *   doesn't support delayed events.
+   * @throws {@link ConnectionError} if the widget API timed out.
+   * @experimental Part of [MSC4140](https://github.com/matrix-org/matrix-spec-proposals/pull/4140).
    */
   async _unstable_sendScheduledDelayedEvent(delayId) {
-    if (!await this.doesServerSupportUnstableFeature(UNSTABLE_MSC4140_DELAYED_EVENTS)) {
-      throw new UnsupportedDelayedEventsEndpointError("Server does not support the delayed events API", "sendScheduledDelayedEvent");
-    }
-    await this.widgetApi.sendScheduledDelayedEvent(delayId).catch(timeoutToConnectionError);
+    await this.delayedEventRequest("sendScheduledDelayedEvent", import_matrix_widget_api.MatrixCapabilities.MSC4157UpdateDelayedEvent, () => this.widgetApi.sendScheduledDelayedEvent(delayId));
     return {};
   }
   /**
@@ -75687,6 +77139,7 @@ init_objectSpread2();
 init_logger();
 init_utils();
 init_event2();
+init_event();
 init_sync();
 
 // node_modules/matrix-js-sdk/lib/receipt-accumulator.js
@@ -76021,30 +77474,48 @@ var SyncAccumulator = class {
     data.state?.events?.forEach((e) => {
       setState(currentData._currentState, e);
     });
-    data["org.matrix.msc4222.state_after"]?.events?.forEach((e) => {
+    data["state_after"]?.events?.forEach((e) => {
       setState(currentData._currentState, e);
     });
+    const newStickyEvents = [];
+    const redactedEventIds = /* @__PURE__ */ new Set();
     data.timeline?.events?.forEach((e, index) => {
-      if (!data["org.matrix.msc4222.state_after"]) {
+      if (!data["state_after"]) {
         setState(currentData._currentState, e);
       }
+      const event = fromDatabase ? e : tagEvent(e, now);
       currentData._timeline.push({
-        event: fromDatabase ? e : tagEvent(e, now),
+        event,
         token: index === 0 ? data.timeline.prev_batch ?? null : null
       });
+      if (isStickyEvent(event)) {
+        newStickyEvents.push(event);
+      }
+      if (event.type === EventType.RoomRedaction && event.redacts) {
+        redactedEventIds.add(event.redacts);
+      }
     });
-    if (data.msc4354_sticky?.events) {
-      currentData._stickyEvents = currentData._stickyEvents.concat(data.msc4354_sticky.events.filter((e) => isStickyEvent(e)).map((e) => {
-        const event = fromDatabase ? e : tagEvent(e, now);
-        return {
+    data.msc4354_sticky?.events?.forEach((e) => {
+      if (!isStickyEvent(e)) return;
+      newStickyEvents.push(fromDatabase ? e : tagEvent(e, now));
+    });
+    if (newStickyEvents.length) {
+      const knownStickyEventIds = new Set(currentData._stickyEvents.map(({
+        event
+      }) => event.event_id));
+      for (const event of newStickyEvents) {
+        if (knownStickyEventIds.has(event.event_id)) continue;
+        knownStickyEventIds.add(event.event_id);
+        currentData._stickyEvents.push({
           event,
           expiresTs: computeStickyExpiresTs(event, now)
-        };
-      }));
+        });
+      }
     }
     currentData._stickyEvents = currentData._stickyEvents.filter(({
+      event,
       expiresTs
-    }) => expiresTs > now);
+    }) => expiresTs > now && !redactedEventIds.has(event.event_id));
     if (currentData._timeline.length > this.opts.maxTimelineEntries) {
       const startIndex = currentData._timeline.length - this.opts.maxTimelineEntries;
       for (let i = startIndex; i < currentData._timeline.length; i++) {
@@ -76097,34 +77568,26 @@ var SyncAccumulator = class {
     });
     Object.keys(this.joinRooms).forEach((roomId) => {
       const roomData = this.joinRooms[roomId];
-      const stickyEvents = roomData._stickyEvents.filter(({
-        expiresTs
-      }) => expiresTs > now).map(({
-        event
-      }) => forDatabase ? event : untagEvent(event, now));
       const roomJson = {
-        "ephemeral": {
+        ephemeral: {
           events: []
         },
-        "account_data": {
+        account_data: {
           events: []
         },
-        "state": {
+        state: {
           events: []
         },
-        "org.matrix.msc4222.state_after": {
+        state_after: {
           events: []
         },
-        "timeline": {
+        timeline: {
           events: [],
           prev_batch: null
         },
-        "unread_notifications": roomData._unreadNotifications,
-        "unread_thread_notifications": roomData._unreadThreadNotifications,
-        "summary": roomData._summary,
-        "msc4354_sticky": stickyEvents.length ? {
-          events: stickyEvents
-        } : void 0
+        unread_notifications: roomData._unreadNotifications,
+        unread_thread_notifications: roomData._unreadThreadNotifications,
+        summary: roomData._summary
       };
       Object.keys(roomData._accountData).forEach((evType) => {
         roomJson.account_data.events.push(roomData._accountData[evType]);
@@ -76142,6 +77605,20 @@ var SyncAccumulator = class {
         }
         roomJson.timeline.events.push(forDatabase ? msgData.event : untagEvent(msgData.event, now));
       });
+      if (roomData._stickyEvents.length) {
+        const timelineEventIds = new Set(roomJson.timeline.events.map((e) => e.event_id));
+        const stickyEvents = roomData._stickyEvents.filter(({
+          event,
+          expiresTs
+        }) => expiresTs > now && !timelineEventIds.has(event.event_id)).map(({
+          event
+        }) => forDatabase ? event : untagEvent(event, now));
+        if (stickyEvents.length) {
+          roomJson.msc4354_sticky = {
+            events: stickyEvents
+          };
+        }
+      }
       const rollBackState = /* @__PURE__ */ Object.create(null);
       for (let i = roomJson.timeline.events.length - 1; i >= 0; i--) {
         const timelineEvent = roomJson.timeline.events[i];
@@ -76162,7 +77639,7 @@ var SyncAccumulator = class {
       Object.keys(roomData._currentState).forEach((evType) => {
         Object.keys(roomData._currentState[evType]).forEach((stateKey) => {
           let ev = roomData._currentState[evType][stateKey];
-          roomJson["org.matrix.msc4222.state_after"].events.push(ev);
+          roomJson["state_after"].events.push(ev);
           if (rollBackState[evType] && rollBackState[evType][stateKey]) {
             ev = rollBackState[evType][stateKey];
           }
@@ -77089,6 +78566,9 @@ var LocalIndexedDBStoreBackend = class {
    * @returns Promise which resolves if successfully connected.
    */
   connect(onClose) {
+    return this.connectInternal(onClose, true);
+  }
+  connectInternal(onClose, clearOnLoadFailure) {
     if (!this.disconnected) {
       logger.log(`LocalIndexedDBStoreBackend.connect: already connected or connecting`);
       return Promise.resolve();
@@ -77124,7 +78604,16 @@ var LocalIndexedDBStoreBackend = class {
         this.db = void 0;
         onClose?.();
       };
-      await this.init();
+      try {
+        await this.init();
+      } catch (e) {
+        if (!clearOnLoadFailure) throw e;
+        logger.warn("LocalIndexedDBStoreBackend: failed to load data, clearing the database and retrying", e);
+        await this.clearDatabase();
+        this.db = void 0;
+        this.disconnected = true;
+        return this.connectInternal(onClose, false);
+      }
     });
   }
   /** @returns whether or not the database was newly created in this session. */
@@ -77285,75 +78774,75 @@ var LocalIndexedDBStoreBackend = class {
       return this.syncToDatabasePromise;
     }
     userTuples.unshift(...this.pendingUserPresenceData);
-    this.syncToDatabasePromise = this.doSyncToDatabase(userTuples);
-    return this.syncToDatabasePromise;
+    const promise = this.doSyncToDatabase(userTuples).finally(() => {
+      if (this.syncToDatabasePromise === promise) {
+        this.syncToDatabasePromise = void 0;
+      }
+    });
+    this.syncToDatabasePromise = promise;
+    return promise;
   }
   async doSyncToDatabase(userTuples) {
+    const syncData = this.syncAccumulator.getJSON(true);
+    const txn = this.db.transaction(["users", "accountData", "sync"], "readwrite");
     try {
-      const syncData = this.syncAccumulator.getJSON(true);
-      await Promise.all([this.persistUserPresenceEvents(userTuples), this.persistAccountData(syncData.accountData), this.persistSyncData(syncData.nextBatch, syncData.roomsData)]);
-    } finally {
-      this.syncToDatabasePromise = void 0;
+      this.persistUserPresenceEvents(txn, userTuples);
+      this.persistAccountData(txn, syncData.accountData);
+      this.persistSyncData(txn, syncData.nextBatch, syncData.roomsData);
+    } catch (e) {
+      try {
+        txn.abort();
+      } catch {
+      }
+      throw e;
     }
+    await txnAsPromise(txn);
+    logger.log("Persisted sync data up to", syncData.nextBatch);
   }
   /**
    * Persist rooms /sync data along with the next batch token.
+   * @param txn - The transaction of the save.
    * @param nextBatch - The next_batch /sync value.
    * @param roomsData - The 'rooms' /sync data from a SyncAccumulator
-   * @returns Promise which resolves if the data was persisted.
    */
-  persistSyncData(nextBatch, roomsData) {
+  persistSyncData(txn, nextBatch, roomsData) {
     logger.log("Persisting sync data up to", nextBatch);
-    return promiseTry(() => {
-      const txn = this.db.transaction(["sync"], "readwrite");
-      const store = txn.objectStore("sync");
-      store.put({
-        clobber: "-",
-        // constant key so will always clobber
-        nextBatch,
-        roomsData
-      });
-      return txnAsPromise(txn).then(() => {
-        logger.log("Persisted sync data up to", nextBatch);
-      });
+    const store = txn.objectStore("sync");
+    store.put({
+      clobber: "-",
+      // constant key so will always clobber
+      nextBatch,
+      roomsData
     });
   }
   /**
    * Persist a list of account data events. Events with the same 'type' will
    * be replaced.
+   * @param txn - The transaction of the save.
    * @param accountData - An array of raw user-scoped account data events
-   * @returns Promise which resolves if the events were persisted.
    */
-  persistAccountData(accountData) {
-    return promiseTry(() => {
-      const txn = this.db.transaction(["accountData"], "readwrite");
-      const store = txn.objectStore("accountData");
-      for (const event of accountData) {
-        store.put(event);
-      }
-      return txnAsPromise(txn).then();
-    });
+  persistAccountData(txn, accountData) {
+    const store = txn.objectStore("accountData");
+    for (const event of accountData) {
+      store.put(event);
+    }
   }
   /**
    * Persist a list of [user id, presence event] they are for.
    * Users with the same 'userId' will be replaced.
    * Presence events should be the event in its raw form (not the Event
    * object)
+   * @param txn - The transaction of the save.
    * @param tuples - An array of [userid, event] tuples
-   * @returns Promise which resolves if the users were persisted.
    */
-  persistUserPresenceEvents(tuples) {
-    return promiseTry(() => {
-      const txn = this.db.transaction(["users"], "readwrite");
-      const store = txn.objectStore("users");
-      for (const tuple of tuples) {
-        store.put({
-          userId: tuple[0],
-          event: tuple[1]
-        });
-      }
-      return txnAsPromise(txn).then();
-    });
+  persistUserPresenceEvents(txn, tuples) {
+    const store = txn.objectStore("users");
+    for (const tuple of tuples) {
+      store.put({
+        userId: tuple[0],
+        event: tuple[1]
+      });
+    }
   }
   /**
    * Load all user presence events from the database. This is not cached.
@@ -77485,7 +78974,10 @@ var LocalIndexedDBStoreBackend = class {
     try {
       this.syncAccumulator.removeEventsFromRoom(roomId, eventIds);
       const syncData = this.syncAccumulator.getJSON(true);
-      await this.persistSyncData(syncData.nextBatch, syncData.roomsData);
+      const txn = this.db.transaction(["sync"], "readwrite");
+      this.persistSyncData(txn, syncData.nextBatch, syncData.roomsData);
+      await txnAsPromise(txn);
+      logger.log("Persisted sync data up to", syncData.nextBatch);
     } finally {
       this.syncToDatabasePromise = void 0;
     }
