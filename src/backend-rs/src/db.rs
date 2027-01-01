@@ -94,6 +94,17 @@ const COLUMN_UPGRADES: &[(&str, &[(&str, &str)])] = &[
     ("scheduled_messages", &[("member_keys", "TEXT")]),
     // ML-KEM ciphertext of a key shared post-quantum.
     ("message_key_shares", &[("kem", "TEXT")]),
+    // Commit-then-reveal SAS handshake fields for device linking (#65).
+    (
+        "device_links",
+        &[
+            ("sas_commit", "TEXT"),
+            ("main_nonce", "TEXT"),
+            ("main_pub", "TEXT"),
+            ("device_nonce", "TEXT"),
+            ("claim_mac", "TEXT"),
+        ],
+    ),
 ];
 
 /// Statements of a MariaDB migration file (separated by "$$" lines).
@@ -290,6 +301,10 @@ pub async fn connect(path: &Path) -> Result<Db> {
     )
     .execute(&pool)
     .await?;
+    // Linking a new device by QR code, link or code (see api/devices.rs).
+    // Created before COLUMN_UPGRADES so fresh SQLite databases don't fail on ALTER TABLE.
+    crate::database::query("CREATE TABLE IF NOT EXISTS device_links (token_hash TEXT PRIMARY KEY, code TEXT NOT NULL UNIQUE, pub TEXT NOT NULL, user_agent TEXT, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, user_id TEXT, sealed TEXT, state TEXT NOT NULL DEFAULT 'waiting', sas_commit TEXT, main_nonce TEXT, main_pub TEXT, device_nonce TEXT, claim_mac TEXT)")
+        .execute(&pool).await?;
     for (table, columns) in COLUMN_UPGRADES {
         ensure_columns(&pool, table, columns).await?;
     }
@@ -354,9 +369,6 @@ pub async fn connect(path: &Path) -> Result<Db> {
     )
     .execute(&pool)
     .await?;
-    // Linking a new device by QR code, link or code (see api/devices.rs).
-    crate::database::query("CREATE TABLE IF NOT EXISTS device_links (token_hash TEXT PRIMARY KEY, code TEXT NOT NULL UNIQUE, pub TEXT NOT NULL, user_agent TEXT, created_at TEXT NOT NULL, expires_at TEXT NOT NULL, user_id TEXT, sealed TEXT, state TEXT NOT NULL DEFAULT 'waiting')")
-        .execute(&pool).await?;
     // Web push: one subscription per device, tied to the device's session.
     crate::database::query("CREATE TABLE IF NOT EXISTS push_subscriptions (endpoint TEXT PRIMARY KEY, user_id TEXT NOT NULL, session_hash TEXT NOT NULL, p256dh TEXT NOT NULL, auth TEXT NOT NULL, created_at TEXT NOT NULL)")
         .execute(&pool).await?;

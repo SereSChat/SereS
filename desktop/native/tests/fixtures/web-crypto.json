@@ -72,12 +72,25 @@
       "iv": "fSwPgeoVB06Fouc5",
       "ct": "hfQJ2IibdsYiw6+F1RPevsNdI89JKp4UoYuwrzEueTeGrwa5fYlddL863vLI8ZNro0Xm6FDrevQTHtUeEih1tzroslHeFNidAOuzdWl7OIl5N8Z1mLQ/mLCj9lveIKbUfUyAuiuXsBdz9p4CHe0olVMYpxEZBRRL57l6ubvKSDC5NsnozMQF6r6XeA80Iuek3cXiFbYLF6WYvk0C/8C5o+mEcDTJ1zUO1SAW2UHmVPGH55XSDnEpF+reqmiCMdDX3mjAoIcRKaiLhVczToP1C2m5H7jSuVSNgCZnIb2BWMZNp/tARwme9deoU94uOU5vIAUY0M0hQddTcZGj8OJc4XB0qhnGYug3d5drJXe2Ja4nCFoWFLpJKSC18vwGc8rNu0FQ6lnBDc1wGeSrKFbIldv9bSXjvbN5oE+hyjZm0+s6OvdS+Y2sUF2UCwDsHgYv1/RpMs0Fp+TrPaf4D0Me33ACbqAgSev3Nbn5X8V9ZnhB4uLxZ9ZEA3YQs+gdq5MUNEQ0Mv5qTj3zulBoxbnLjPmCilM9"
     },
-    "check_code": "373 893",
-    "check_code_long": "373 893 854 666",
+    "pub_hash": "Y18OUjOg-dJRtbkeHDM9i7CllJswd-H6ESDmIEi96JQ",
+    "device_nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+    "main_nonce": "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
+    "sas_commit": "mdyw6bYQYA3UUiMdQ_yNJ9x_GuznAgKrCCX4uBjvdcw",
+    "sas_code": "491 440 416 422",
+    "sas_binding": "NOGBsajy5jernTcp_TSEB2fuK-MKczKbLNxEEEZG2i8",
+    "offer_token": "test-offer-token-0123456789abcdef",
+    "offer_key": "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8",
+    "offer_claim_mac": "XzS2dRl0IL64bBvtJGQlxw-OMFzCwrJ7YtbKtd2hZ4I",
+    "offer_binding": "g3qjxRJ7fJ6t9LlbB098KJC29nNhrccj9yyrUkTtWVg",
     "sealed_v2": {
       "epub": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEWRv1hxKCXfEZWu3UMnQwCY1VqcydAQ54MywmBL8F0JHm0wlXUzz/AhC+iRuutCAAdz7FLnC/7ohYYNsh4izqTw==",
       "iv": "KhndyNr+EMvcGJDl",
       "ct": "a6C0mY1hRioHLwCiJ88lDdiFbScTLk6AFZjhHxWqQT/zARXPcnEyua25m9lklRdfDURsnMh/8BHTzprvhcXF4fY6EPG+hr9VI87zH57Dc74fdF9hQjqKqP1EbFP8j9YTj6IheOVQWxG63BmbhKzHn7kD8yeB8jog7FAHBdWvVjUQVDhzjVTX1d/LgsmFyGlVJ9NccwKeIJnTkWfs/SL2hCnkfUcnLqwT+sG9VmWFaJUhQ81VJbLv4Nizsa1dbv0ItOnn2JBKT19o9ayFRNFLqtoZ6RHzTT1OIs+1+dtGHWjtXccThGeWIbbYZ8Mev1YQX5jk9vxFftE9sZ6f/6omMvsyIvxTrBW6W9FQu0w0bmmumO1O+gtzE7x8rT02+WG+TRVq8DJHfDpD1S5lOp/d0aKxflZQg2WJxF8/OXfFhOiLdb90AsT20VtPf0GEQzGVohWLzVKaP7Km8ckumYugMBsxNSdQ8NG+GqOD67XF2oDTBN/Afg1QWFR/97INWsGIEiz7ZXhjhIjElMsm5IXke+FDVOZZFTefFUdnHztxwl0eBMVYoIOuzojX3Ve0PQxBTSPMF3s4mdGHmlpDHK/UVjgx2LAaaeMzN7Y9sb9/5hzstCDD3lLUqdsvSMXrXmZ66j2gACpeP//1pFd+okmRYiO6UUqXJnJgQzJr3w=="
+    },
+    "sealed_v3": {
+      "epub": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAESJfx+eabSxAkH1B3tm4K8EOBz9P5LBNo+m9XDjrb6A8g9ZYMFpHlzEqraX3PxltZAIbQuhNRfeOy+5f1Gw7Fag==",
+      "iv": "0lG6fhkvismv/M9y",
+      "ct": "K3Mzx2mPppRh3XhuiSz0caymYT2p1lQ0K9GnD9yc+fYE97lNV8xgJxUclLVTTL7Ijv7l7GAR+NkSP60NDkrDFTjprk30J9OHl5/d76eW36ICh2WQ/GAhgdCEuB+Kkwi6WruqNdtlwAvOmON+jZwuo+M3BEEXOhPpkxGObz7wye9HOYDZ5Z/PouAYoAnJ/QDFNYFNgNAxe01D6tzGd1k8CZBUocYcK/pJLWrjgl81Eb1HbbE2bEsHImNiCaEQnO0HTmsBvanAaT5lchLQAfcxu7Juq8Gx5eiK21f2OIg8OeohKNWEuv4Sbbaws198ZRoNb4I0kuPxLyoIa3eiALg3rQUQeMVQPbQ05esLgpmuNPvQ0ySJ2wJxle5ucwv3BaDijctKhYm7ehh029PSPASHKKpggqqCahv7VU3+K2bFxvdJal6seuF3CYczn/aSrVtxFG865PdttwLte78FN/lAecDPSiLl8adEfsFxTSK0zxIrroBK6LxmaU41+/xxuFxVvDMzlrdDQAexHsdyuST3MUfzIn746Sq5wk3WPANN4M0dNFTkg2qdOJPo9tM8imwesRLughniW9+QcB6+OSvpfayc2yIpUeGzzUCYpUhUV+VF9m8xtKnZxOr4xtvbJskGoJ231dyMHXV4Qw9yTfIzNMajiQrV3HA+DTQNuw=="
     }
   },
   "file": {
