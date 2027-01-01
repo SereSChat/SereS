@@ -672,31 +672,74 @@
    * This device asks to be linked by the main device: it shows a QR code, a
    * link and a short code, then waits for the account keys sealed for it.
    */
+  /** Updates the check-number box; waiting hints use muted body styling while SAS codes keep monospace digits. */
+  function setLinkCheck(text: string, isCode = false) {
+    const node = el("link-check");
+    node.textContent = text;
+    if (isCode) {
+      node.style.fontFamily = "";
+      node.style.fontSize = "";
+      node.style.fontWeight = "";
+      node.style.letterSpacing = "";
+      node.style.opacity = "";
+    } else {
+      node.style.fontFamily = "inherit";
+      node.style.fontSize = "0.9rem";
+      node.style.fontWeight = "400";
+      node.style.letterSpacing = "normal";
+      node.style.opacity = "0.8";
+    }
+  }
+
   /** Shows the parts of the link panel for showing a QR code, or only the check number after scanning one. */
   function linkPanelMode(scanned: boolean) {
     showPanel("link");
     el("link-warning").textContent = "";
     el("link-qr").textContent = "";
     el("link-code").textContent = "";
-    el("link-check").textContent = "";
+    setLinkCheck("", true);
     for (const id of ["link-qr", "link-code-label", "link-code", "link-url-box", "link-copy"]) {
       el(id).classList.toggle("modal-hidden", scanned);
     }
+    // After scanning, the QR code's secret proves this device: no digits to compare.
+    el("link-check").parentElement?.classList.toggle("modal-hidden", scanned);
     const hint = scanned ? "offer.scannedHint" : "link.hint";
     el("link-hint").dataset.i18n = hint;
     el("link-hint").textContent = t(hint);
   }
 
+  interface LinkOfferParams {
+    offer: string;
+    offerKey: string | null;
+  }
+
+  /** Reads offer and optional secret key k from a hash or query string (hash takes precedence). */
+  function readOfferParams(hash: string, search: string): LinkOfferParams | null {
+    const hashParams = new URLSearchParams(hash.replace(/^#/, ""));
+    const searchParams = new URLSearchParams(search);
+    const offer = hashParams.get("offer") || searchParams.get("offer");
+    if (!offer) return null;
+    const offerKey = hashParams.get("k") ?? searchParams.get("k") ?? null;
+    return { offer, offerKey };
+  }
+
   async function startLinking() {
+    stopLinking();
     linkPanelMode(false);
+    const session = { token: "", stop: false };
+    linking = session;
     const keys = await SeresCrypto.newLinkKeyPair();
-    const res = await postJson("/api/link/start", { pub: keys.pub });
+    if (session.stop) return;
+    const deviceNonce = SeresCrypto.newLinkNonce();
+    const sasCommit = await SeresCrypto.linkSasCommit(keys.pub, deviceNonce);
+    if (session.stop) return;
+    const res = await postJson("/api/link/start", { pub: keys.pub, sas_commit: sasCommit });
+    if (session.stop) return;
     if (!res.ok) {
       el("link-warning").textContent = res.data.message || t("common.requestFailed");
       return;
     }
-    const session = { token: res.data.token as string, stop: false };
-    linking = session;
+    session.token = res.data.token as string;
     const pubHash = await SeresCrypto.linkPubHash(keys.pub);
     const url = `${window.location.origin}/?link=${encodeURIComponent(session.token)}#k=${pubHash}`;
     // The QR code uses the app's own link (seres://), so the iPhone camera
@@ -706,17 +749,24 @@
     el<HTMLInputElement>("link-url").value = url;
     const code = String(res.data.code);
     el("link-code").textContent = code.slice(0, 4) + "-" + code.slice(4);
-    // Twelve digits, made from this device's key: a browser as main device
-    // shows all of them, the app the first six.
-    el("link-check").textContent = await SeresCrypto.linkCheckCodeLong(keys.pub);
-    await waitForKeys(session, keys, Date.now() + Number(res.data.expires_in ?? 600) * 1000);
+    setLinkCheck(t("link.waitingCheck"), false);
+    await waitForKeys(
+      session,
+      keys,
+      Date.now() + Number(res.data.expires_in ?? 600) * 1000,
+      { deviceNonce },
+    );
   }
 
   /**
-   * This phone scanned the QR code its main device shows (login.html?offer=…):
-   * it answers with its own key, shows the check number and waits for the keys.
+   * This phone scanned the QR code its main device shows (login.html#offer=…&k=…):
+   * it proves knowledge of k via HMAC, commits a fresh SAS nonce, and waits for the keys.
    */
-  async function claimOffer(offer: string) {
+  async function claimOffer(offer: string, offerKey: string) {
+    if (!offerKey || !SeresCrypto.isValidLinkParam(offerKey)) {
+      setWarning(t("link.missingKey"));
+      return;
+    }
     stopLinking();
     linkPanelMode(true);
     // Cancellable from the start: "Back" during the requests below ends it.
@@ -724,26 +774,40 @@
     linking = session;
     const keys = await SeresCrypto.newLinkKeyPair();
     if (session.stop) return;
-    const res = await postJson("/api/link/claim", { offer, pub: keys.pub });
+    const deviceNonce = SeresCrypto.newLinkNonce();
+    const sasCommit = await SeresCrypto.linkSasCommit(keys.pub, deviceNonce);
+    const claimMac = await SeresCrypto.linkOfferClaimMac(offerKey, offer, keys.pub);
+    if (session.stop) return;
+    const res = await postJson("/api/link/claim", {
+      offer,
+      pub: keys.pub,
+      sas_commit: sasCommit,
+      claim_mac: claimMac,
+    });
     if (session.stop) return;
     if (!res.ok) {
       el("link-warning").textContent = res.status === 404 ? t("offer.invalid") : res.data.message || t("common.requestFailed");
       return;
     }
     session.token = res.data.token as string;
-    el("link-check").textContent = await SeresCrypto.linkCheckCodeLong(keys.pub);
-    await waitForKeys(session, keys, Date.now() + Number(res.data.expires_in ?? 600) * 1000);
+    await waitForKeys(
+      session,
+      keys,
+      Date.now() + Number(res.data.expires_in ?? 600) * 1000,
+      { deviceNonce, offer, offerKey },
+    );
   }
 
   /**
-   * Reads the offer from a QR code the main device shows: …/login.html#offer=…
-   * of this server (older codes: ?offer=…) or seres://login?offer=….
+   * Reads the offer and secret key from a QR code the main device shows:
+   * …/login.html#offer=…&k=… of this server (older codes: ?offer=…) or
+   * seres://login?offer=…&k=….
    */
-  function offerFromQr(text: string): string | null {
+  function offerFromQr(text: string): LinkOfferParams | null {
     try {
       const url = new URL(text.trim());
       if (url.origin !== window.location.origin && url.protocol !== "seres:") return null;
-      return new URLSearchParams(url.hash.replace(/^#/, "")).get("offer") || url.searchParams.get("offer") || null;
+      return readOfferParams(url.hash, url.search);
     } catch {
       return null;
     }
@@ -752,22 +816,35 @@
   async function scanOffer() {
     const text = await SeresQRScan.scan(t("offer.scanTitle"), t("offer.scanHint"));
     if (!text) return;
-    const offer = offerFromQr(text);
-    if (!offer) {
+    const parsed = offerFromQr(text);
+    if (!parsed) {
       setWarning(t("offer.unknown"));
       return;
     }
-    await claimOffer(offer);
+    if (!parsed.offerKey || !SeresCrypto.isValidLinkParam(parsed.offerKey)) {
+      setWarning(t("link.missingKey"));
+      return;
+    }
+    await claimOffer(parsed.offer, parsed.offerKey);
   }
 
-  /** Waits until the main device sent the sealed keys, then opens the chats. */
+  interface WaitForKeysContext {
+    deviceNonce: string;
+    offer?: string;
+    offerKey?: string;
+  }
+
+  /** Waits until the main device sent the sealed keys, handling SAS challenge/reveal, then opens the chats. */
   async function waitForKeys(
     session: { token: string; stop: boolean },
     keys: Awaited<ReturnType<typeof SeresCrypto.newLinkKeyPair>>,
     until: number,
+    ctx: WaitForKeysContext,
   ) {
+    let revealed = false;
+    let sasState: { mainPub: string; mainNonce: string; sasCode: string; binding: string } | null = null;
     while (!session.stop) {
-      await sleep(2000);
+      await sleep(1000);
       if (session.stop) return;
       if (Date.now() > until) {
         el("link-warning").textContent = t("link.expired");
@@ -790,16 +867,73 @@
         el("link-warning").textContent = t("link.denied");
         return;
       }
+      if (data?.state === "challenged" && !(ctx.offer && ctx.offerKey)) {
+        const mainNonce = data.main_nonce;
+        const mainPub = data.main_pub;
+        if (!SeresCrypto.isValidLinkParam(mainNonce) || typeof mainPub !== "string" || mainPub.length === 0) {
+          el("link-warning").textContent = t("link.tampered");
+          return;
+        }
+        if (sasState) {
+          if (!SeresCrypto.ctEqual(mainNonce, sasState.mainNonce) || !SeresCrypto.ctEqual(mainPub, sasState.mainPub)) {
+            el("link-warning").textContent = t("link.tampered");
+            return;
+          }
+          if (revealed) continue;
+        } else {
+          // Latch the first challenge before revealing deviceNonce so a malicious
+          // server cannot fail /api/link/reveal and grind a second main_nonce or
+          // downgrade the session to v2.
+          const [sasCode, binding] = await Promise.all([
+            SeresCrypto.linkSasCode(keys.pub, ctx.deviceNonce, mainPub, mainNonce),
+            SeresCrypto.linkSasBinding(mainPub, mainNonce, ctx.deviceNonce),
+          ]);
+          if (session.stop) return;
+          sasState = { mainPub, mainNonce, sasCode, binding };
+        }
+        const res = await fetch("/api/link/reveal", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          credentials: "include",
+          body: JSON.stringify({ token: session.token, nonce: ctx.deviceNonce }),
+        }).catch(() => null);
+        if (session.stop) return;
+        if (res && res.ok) {
+          revealed = true;
+          setLinkCheck(sasState.sasCode, true);
+        }
+        continue;
+      }
+      if (data?.state === "revealed") {
+        if (sasState && !revealed) {
+          revealed = true;
+          setLinkCheck(sasState.sasCode, true);
+        }
+        continue;
+      }
       if (data?.state === "approved") {
         try {
           const user = data.user;
+          let binding: string | undefined;
+          // Reverse-QR offers always bind to offerKey so an injected SAS challenge cannot downgrade them.
+          if (ctx.offer && ctx.offerKey) {
+            binding = await SeresCrypto.linkOfferBinding(ctx.offerKey, ctx.offer, keys.pub);
+          } else if (sasState) {
+            // Confirm the approved account key matches the main device committed during SAS to block account substitution.
+            if (!SeresCrypto.ctEqual(user?.pub_sign, sasState.mainPub)) {
+              await fetch("/api/logout", { method: "POST", credentials: "include" }).catch(() => {});
+              el("link-warning").textContent = t("link.tampered");
+              return;
+            }
+            binding = sasState.binding;
+          }
           const identity = await SeresCrypto.openSealedIdentity(
             user.id,
             keys.privateKey,
             data.sealed,
             user.pub_ecdh,
             user.pub_sign,
-            keys.pub,
+            { devicePub: keys.pub, binding },
           );
           await SeresCrypto.clearIdentities();
           await SeresCrypto.saveIdentity(identity);
@@ -1168,17 +1302,22 @@
     if (params.get("invite")) setWarning(t("invite.loginHint"));
     if (params.get("join")) setWarning(t("groupInvite.loginHint"));
     if (params.get("link")) setWarning(t("link.openOnMain"));
-    // Opened from the main device's QR code with the phone camera (#offer=…, older ?offer=…).
-    const openOffer = (offer: string | null) => {
-      if (!offer) return;
-      // The offer is used once: keep it out of the address bar and history.
+    // Opened from the main device's QR code with the phone camera (#offer=…&k=…, older ?offer=…).
+    const openOffer = (parsed: LinkOfferParams | null) => {
+      if (!parsed) return;
+      // The offer is used once: keep it and its secret key out of the address bar and history.
       window.history.replaceState({}, document.title, window.location.pathname);
-      claimOffer(offer).catch(() => (el("link-warning").textContent = t("common.requestFailed")));
+      if (!parsed.offerKey || !SeresCrypto.isValidLinkParam(parsed.offerKey)) {
+        setWarning(t("link.missingKey"));
+        return;
+      }
+      claimOffer(parsed.offer, parsed.offerKey).catch(
+        () => (el("link-warning").textContent = t("common.requestFailed")),
+      );
     };
-    const hashOffer = () => new URLSearchParams(window.location.hash.replace(/^#/, "")).get("offer");
-    openOffer(hashOffer() || params.get("offer"));
+    openOffer(readOfferParams(window.location.hash, window.location.search));
     // Login page already open in this tab: the link only changes the #fragment.
-    window.addEventListener("hashchange", () => openOffer(hashOffer()));
+    window.addEventListener("hashchange", () => openOffer(readOfferParams(window.location.hash, "")));
     if (reason === "keys") {
       setWarning(t("login.reloginKeys"));
     }

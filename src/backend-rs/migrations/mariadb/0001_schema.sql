@@ -306,7 +306,12 @@ CREATE TABLE IF NOT EXISTS device_links (
     expires_at LONGTEXT NOT NULL,
     user_id VARCHAR(191),
     sealed LONGTEXT,
-    state VARCHAR(32) NOT NULL DEFAULT 'waiting'
+    state VARCHAR(32) NOT NULL DEFAULT 'waiting',
+    sas_commit LONGTEXT,
+    main_nonce LONGTEXT,
+    main_pub LONGTEXT,
+    device_nonce LONGTEXT,
+    claim_mac LONGTEXT
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_nopad_bin
 $$
 CREATE TABLE IF NOT EXISTS push_subscriptions (

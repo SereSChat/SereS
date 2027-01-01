@@ -44,6 +44,9 @@ pub fn router() -> Router<AppState> {
         .route("/api/link/start", post(link_start))
         .route("/api/link/status", post(link_status))
         .route("/api/link/find", post(link_find))
+        .route("/api/link/challenge", post(link_challenge))
+        .route("/api/link/challenge/status", post(link_challenge_status))
+        .route("/api/link/reveal", post(link_reveal))
         .route("/api/link/approve", post(link_approve))
         .route("/api/link/deny", post(link_deny))
         .route("/api/link/offer", post(link_offer))
@@ -425,6 +428,43 @@ fn new_code() -> String {
         .collect()
 }
 
+fn too_many_attempts() -> ApiError {
+    ApiError::new(
+        "Too many attempts, please try again later",
+        StatusCode::TOO_MANY_REQUESTS,
+    )
+}
+
+/// Validates an unpadded base64url-encoded 32-byte value (exactly 43 chars of `[A-Za-z0-9_-]`).
+fn is_b64url_32(value: &str) -> bool {
+    value.len() == 43
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn b64url_32_field<'a>(body: &'a Value, name: &str) -> ApiResult<&'a str> {
+    let value = str_field(body, name, 43)?;
+    if !is_b64url_32(value) {
+        return Err(ApiError::new(
+            format!("Invalid encoding of '{name}'"),
+            StatusCode::BAD_REQUEST,
+        ));
+    }
+    Ok(value)
+}
+
+fn opt_b64url_32_field<'a>(body: &'a Value, name: &str) -> ApiResult<Option<&'a str>> {
+    match body.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if is_b64url_32(s) => Ok(Some(s.as_str())),
+        Some(_) => Err(ApiError::new(
+            format!("Invalid encoding of '{name}'"),
+            StatusCode::BAD_REQUEST,
+        )),
+    }
+}
+
 /// A new device asks to be linked: it gets a secret token (for the QR code and
 /// the link) and a short code to type in on the main device.
 async fn link_start(
@@ -435,12 +475,10 @@ async fn link_start(
 ) -> ApiResult<Response> {
     let ip = super::client_ip(&headers, peer);
     if state.rate_limited(format!("link-start:{ip}"), 10, 600) {
-        return Err(ApiError::new(
-            "Too many attempts, please try again later",
-            StatusCode::TOO_MANY_REQUESTS,
-        ));
+        return Err(too_many_attempts());
     }
     let public = b64_field(&body, "pub", 200)?;
+    let sas_commit = opt_b64url_32_field(&body, "sas_commit")?;
     forget_old_requests(&state.db).await;
     let token = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
     let expires = (chrono::Utc::now() + chrono::Duration::seconds(LINK_SECONDS))
@@ -450,7 +488,7 @@ async fn link_start(
     for _ in 0..5 {
         let code = new_code();
         let inserted = crate::database::query(
-            "INSERT OR IGNORE INTO device_links(token_hash,code,pub,user_agent,created_at,expires_at) VALUES(?,?,?,?,?,?)",
+            "INSERT OR IGNORE INTO device_links(token_hash,code,pub,user_agent,created_at,expires_at,sas_commit) VALUES(?,?,?,?,?,?,?)",
         )
         .bind(hash_token(&token))
         .bind(&code)
@@ -458,6 +496,7 @@ async fn link_start(
         .bind(user_agent(&headers))
         .bind(now_iso())
         .bind(&expires)
+        .bind(sas_commit)
         .execute(&state.db)
         .await
         .map_err(|_| db_error())?;
@@ -480,10 +519,7 @@ async fn link_status(
 ) -> ApiResult<Response> {
     let ip = super::client_ip(&headers, peer);
     if state.rate_limited(format!("link-status:{ip}"), 60, 60) {
-        return Err(ApiError::new(
-            "Too many attempts, please try again later",
-            StatusCode::TOO_MANY_REQUESTS,
-        ));
+        return Err(too_many_attempts());
     }
     let token = str_field(&body, "token", 256)?;
     let gone = || ApiError::new("This code has expired", StatusCode::GONE);
@@ -532,6 +568,12 @@ async fn link_status(
                 .await;
             Ok(json_ok(json!({"state": "denied"})))
         }
+        "challenged" => Ok(json_ok(json!({
+            "state": "challenged",
+            "main_nonce": row.try_get::<Option<String>, _>("main_nonce").ok().flatten(),
+            "main_pub": row.try_get::<Option<String>, _>("main_pub").ok().flatten(),
+        }))),
+        "revealed" => Ok(json_ok(json!({"state": "revealed"}))),
         _ => Ok(json_ok(json!({"state": "waiting"}))),
     }
 }
@@ -548,12 +590,10 @@ async fn link_find(
         return Err(main_only());
     }
     if state.rate_limited(format!("link-find:{}", me.id), 20, 600) {
-        return Err(ApiError::new(
-            "Too many attempts, please try again later",
-            StatusCode::TOO_MANY_REQUESTS,
-        ));
+        return Err(too_many_attempts());
     }
-    let row = if let Some(token) = body.get("token").and_then(Value::as_str) {
+    let row = if body.get("token").is_some_and(|v| !v.is_null()) {
+        let token = str_field(&body, "token", 256)?;
         crate::database::query(
             "SELECT * FROM device_links WHERE token_hash=? AND expires_at>? AND state='waiting' AND (user_id IS NULL OR user_id=?)",
         )
@@ -581,7 +621,114 @@ async fn link_find(
         "pub": row.try_get::<String, _>("pub").unwrap_or_default(),
         "user_agent": row.try_get::<Option<String>, _>("user_agent").ok().flatten(),
         "created_at": row.try_get::<String, _>("created_at").unwrap_or_default(),
+        "sas_commit": row.try_get::<Option<String>, _>("sas_commit").ok().flatten(),
     })))
+}
+
+/// The main device posts its fresh nonce and ephemeral public key after reading
+/// the new device's commitment. Single-use (`main_nonce IS NULL`) so the main
+/// device cannot be induced to grind or replay challenges.
+async fn link_challenge(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiResult<Response> {
+    let me = me(&state, &headers).await?;
+    if !me.is_main() {
+        return Err(main_only());
+    }
+    if state.rate_limited(format!("link-challenge:{}", me.id), 20, 600) {
+        return Err(too_many_attempts());
+    }
+    let id = str_field(&body, "id", 128)?;
+    let main_nonce = b64url_32_field(&body, "main_nonce")?;
+    let main_pub = b64_field(&body, "main_pub", 200)?;
+    let done = crate::database::query(
+        "UPDATE device_links SET main_nonce=?, main_pub=?, user_id=?, state='challenged' WHERE token_hash=? AND state='waiting' AND sas_commit IS NOT NULL AND main_nonce IS NULL AND expires_at>? AND (user_id IS NULL OR user_id=?)",
+    )
+    .bind(main_nonce)
+    .bind(main_pub)
+    .bind(&me.id)
+    .bind(id)
+    .bind(now_iso())
+    .bind(&me.id)
+    .execute(&state.db)
+    .await
+    .map_err(|_| db_error())?;
+    if done.rows_affected() == 0 {
+        return Err(ApiError::new(
+            "This code is wrong or has expired",
+            StatusCode::NOT_FOUND,
+        ));
+    }
+    Ok(json_ok(json!({})))
+}
+
+/// Asked by the main device while waiting for the new device to reveal its
+/// committed SAS nonce.
+async fn link_challenge_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiResult<Response> {
+    let me = me(&state, &headers).await?;
+    if !me.is_main() {
+        return Err(main_only());
+    }
+    if state.rate_limited(format!("link-challenge-status:{}", me.id), 120, 60) {
+        return Err(too_many_attempts());
+    }
+    let id = str_field(&body, "id", 128)?;
+    let row = crate::database::query(
+        "SELECT state, device_nonce FROM device_links WHERE token_hash=? AND user_id=? AND expires_at>? AND state IN ('challenged','revealed')",
+    )
+    .bind(id)
+    .bind(&me.id)
+    .bind(now_iso())
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|_| db_error())?
+    .ok_or_else(|| ApiError::new("This code has expired", StatusCode::GONE))?;
+    let link_state: String = row.try_get("state").unwrap_or_default();
+    if link_state == "revealed" {
+        return Ok(json_ok(json!({
+            "state": "revealed",
+            "device_nonce": row.try_get::<Option<String>, _>("device_nonce").ok().flatten(),
+        })));
+    }
+    Ok(json_ok(json!({"state": "challenged"})))
+}
+
+/// The new device reveals the nonce matching its earlier `sas_commit` once the
+/// main device has posted its challenge. Single-use (`device_nonce IS NULL`).
+async fn link_reveal(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiResult<Response> {
+    let ip = super::client_ip(&headers, peer);
+    if state.rate_limited(format!("link-reveal:{ip}"), 20, 600) {
+        return Err(too_many_attempts());
+    }
+    let token = str_field(&body, "token", 256)?;
+    let nonce = b64url_32_field(&body, "nonce")?;
+    let done = crate::database::query(
+        "UPDATE device_links SET device_nonce=?, state='revealed' WHERE token_hash=? AND state='challenged' AND device_nonce IS NULL AND expires_at>?",
+    )
+    .bind(nonce)
+    .bind(hash_token(token))
+    .bind(now_iso())
+    .execute(&state.db)
+    .await
+    .map_err(|_| db_error())?;
+    if done.rows_affected() == 0 {
+        return Err(ApiError::new(
+            "This code is wrong or has expired",
+            StatusCode::NOT_FOUND,
+        ));
+    }
+    Ok(json_ok(json!({})))
 }
 
 async fn link_approve(
@@ -593,24 +740,15 @@ async fn link_approve(
     if !me.is_main() {
         return Err(main_only());
     }
+    if state.rate_limited(format!("link-approve:{}", me.id), 20, 600) {
+        return Err(too_many_attempts());
+    }
     let id = str_field(&body, "id", 128)?;
     let bad = || ApiError::new("Invalid keys", StatusCode::BAD_REQUEST);
     let sealed = body.get("sealed").ok_or_else(bad)?;
-    let epub = sealed
-        .get("epub")
-        .and_then(Value::as_str)
-        .filter(|v| !v.is_empty() && v.len() <= 200)
-        .ok_or_else(bad)?;
-    let iv = sealed
-        .get("iv")
-        .and_then(Value::as_str)
-        .filter(|v| !v.is_empty() && v.len() <= 40)
-        .ok_or_else(bad)?;
-    let ct = sealed
-        .get("ct")
-        .and_then(Value::as_str)
-        .filter(|v| !v.is_empty() && v.len() <= 8000)
-        .ok_or_else(bad)?;
+    let epub = b64_field(sealed, "epub", 200).map_err(|_| bad())?;
+    let iv = b64_field(sealed, "iv", 40).map_err(|_| bad())?;
+    let ct = b64_field(sealed, "ct", 8000).map_err(|_| bad())?;
     let mut sanitized_sealed = json!({
         "epub": epub,
         "iv": iv,
@@ -619,21 +757,14 @@ async fn link_approve(
     // Optional (web to web): the main device's contact trust store, sealed and
     // signed for the new device. The server only passes it on.
     if let Some(trust) = sealed.get("trust").filter(|v| !v.is_null()) {
-        let trust_iv = trust
-            .get("iv")
-            .and_then(Value::as_str)
-            .filter(|v| !v.is_empty() && v.len() <= 40)
-            .ok_or_else(bad)?;
-        let trust_ct = trust
-            .get("ct")
-            .and_then(Value::as_str)
-            .filter(|v| !v.is_empty() && v.len() <= MAX_LINK_TRUST_CT)
-            .ok_or_else(bad)?;
+        let trust_iv = b64_field(trust, "iv", 40).map_err(|_| bad())?;
+        let trust_ct = b64_field(trust, "ct", MAX_LINK_TRUST_CT).map_err(|_| bad())?;
         sanitized_sealed["trust"] = json!({"iv": trust_iv, "ct": trust_ct});
     }
+    // Rejects 'challenged' so approval cannot bypass the new device's nonce reveal.
     // A QR code shown by the main device belongs to its account only.
     let done = crate::database::query(
-        "UPDATE device_links SET state='approved', user_id=?, sealed=? WHERE token_hash=? AND state='waiting' AND expires_at>? AND (user_id IS NULL OR user_id=?)",
+        "UPDATE device_links SET state='approved', user_id=?, sealed=? WHERE token_hash=? AND state IN ('waiting','revealed') AND expires_at>? AND (user_id IS NULL OR user_id=?)",
     )
     .bind(&me.id)
     .bind(sanitized_sealed.to_string())
@@ -661,9 +792,12 @@ async fn link_deny(
     if !me.is_main() {
         return Err(main_only());
     }
+    if state.rate_limited(format!("link-deny:{}", me.id), 30, 600) {
+        return Err(too_many_attempts());
+    }
     let id = str_field(&body, "id", 128)?;
     let _ = crate::database::query(
-        "UPDATE device_links SET state='denied' WHERE token_hash=? AND state='waiting' AND (user_id IS NULL OR user_id=?)",
+        "UPDATE device_links SET state='denied' WHERE token_hash=? AND state IN ('waiting','challenged','revealed') AND (user_id IS NULL OR user_id=?)",
     )
     .bind(id)
     .bind(&me.id)
@@ -756,6 +890,8 @@ async fn link_offer_status(
         "pub": row.try_get::<String, _>("pub").unwrap_or_default(),
         "user_agent": row.try_get::<Option<String>, _>("user_agent").ok().flatten(),
         "created_at": row.try_get::<String, _>("created_at").unwrap_or_default(),
+        "sas_commit": row.try_get::<Option<String>, _>("sas_commit").ok().flatten(),
+        "claim_mac": row.try_get::<Option<String>, _>("claim_mac").ok().flatten(),
     })))
 }
 
@@ -770,10 +906,7 @@ async fn link_offer_cancel(
         return Err(main_only());
     }
     if state.rate_limited(format!("link-offer-cancel:{}", me.id), 30, 600) {
-        return Err(ApiError::new(
-            "Too many attempts, please try again later",
-            StatusCode::TOO_MANY_REQUESTS,
-        ));
+        return Err(too_many_attempts());
     }
     let code = str_field(&body, "code", 20)?;
     let _ = crate::database::query(
@@ -796,13 +929,12 @@ async fn link_claim(
 ) -> ApiResult<Response> {
     let ip = super::client_ip(&headers, peer);
     if state.rate_limited(format!("link-start:{ip}"), 10, 600) {
-        return Err(ApiError::new(
-            "Too many attempts, please try again later",
-            StatusCode::TOO_MANY_REQUESTS,
-        ));
+        return Err(too_many_attempts());
     }
     let offer = str_field(&body, "offer", 256)?;
     let public = b64_field(&body, "pub", 200)?;
+    let sas_commit = opt_b64url_32_field(&body, "sas_commit")?;
+    let claim_mac = opt_b64url_32_field(&body, "claim_mac")?;
     let token = URL_SAFE_NO_PAD.encode(rand::random::<[u8; 32]>());
     let row = crate::database::query(
         "SELECT code,expires_at FROM device_links WHERE token_hash=? AND state='offer' AND expires_at>?",
@@ -815,12 +947,14 @@ async fn link_claim(
     let wrong = || ApiError::new("This code is wrong or has expired", StatusCode::NOT_FOUND);
     let row = row.ok_or_else(wrong)?;
     let taken = crate::database::query(
-        "UPDATE device_links SET token_hash=?, pub=?, user_agent=?, created_at=?, state='waiting' WHERE token_hash=? AND state='offer' AND expires_at>?",
+        "UPDATE device_links SET token_hash=?, pub=?, user_agent=?, created_at=?, sas_commit=?, claim_mac=?, state='waiting' WHERE token_hash=? AND state='offer' AND expires_at>?",
     )
     .bind(hash_token(&token))
     .bind(public)
     .bind(user_agent(&headers))
     .bind(now_iso())
+    .bind(sas_commit)
+    .bind(claim_mac)
     .bind(hash_token(offer))
     .bind(now_iso())
     .execute(&state.db)
@@ -1534,5 +1668,474 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(remaining_bob, 1);
+    }
+
+    async fn seed_main_user(state: &AppState, user_id: &str, username: &str, tok: &str) {
+        crate::database::query("INSERT INTO users(id,username,enc_private) VALUES(?,?,'enc')")
+            .bind(user_id)
+            .bind(username)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        crate::database::query("INSERT INTO user_sessions(token_hash,user_id,expires_at,created_at,approved) VALUES(?,?,'2999-01-01T00:00:00Z',?,1)")
+            .bind(hash_token(tok))
+            .bind(user_id)
+            .bind(now_iso())
+            .execute(&state.db)
+            .await
+            .unwrap();
+        crate::database::query("UPDATE users SET main_session=? WHERE id=?")
+            .bind(hash_token(tok))
+            .bind(user_id)
+            .execute(&state.db)
+            .await
+            .unwrap();
+    }
+
+    fn cookie_header(tok: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            format!("sessioncookie={tok}").parse().unwrap(),
+        );
+        headers
+    }
+
+    fn b64url_32(byte: u8) -> String {
+        URL_SAFE_NO_PAD.encode([byte; 32])
+    }
+
+    fn err_status(err: ApiError) -> StatusCode {
+        axum::response::IntoResponse::into_response(err).status()
+    }
+
+    #[tokio::test]
+    async fn sas_commit_reveal_full_flow_and_edge_cases() {
+        let (_fix, state) = Fixture::new().await;
+        seed_main_user(&state, "u1", "alice", "alice-main").await;
+        seed_main_user(&state, "u2", "bob", "bob-main").await;
+        let peer: SocketAddr = "198.51.100.30:1234".parse().unwrap();
+        let alice = cookie_header("alice-main");
+        let bob = cookie_header("bob-main");
+
+        let sas_commit = b64url_32(0x11);
+        let main_nonce = b64url_32(0x22);
+        let device_nonce = b64url_32(0x33);
+        let main_pub = URL_SAFE_NO_PAD.encode([0x44u8; 65]);
+        let dev_pub = URL_SAFE_NO_PAD.encode([0x55u8; 65]);
+
+        // Malformed sas_commit rejected on start.
+        let err = link_start(
+            State(state.clone()),
+            ConnectInfo(peer),
+            HeaderMap::new(),
+            Json(json!({"pub": dev_pub, "sas_commit": "too-short"})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_status(err), StatusCode::BAD_REQUEST);
+
+        // Start with valid sas_commit -> find returns it.
+        let started = body_json(
+            link_start(
+                State(state.clone()),
+                ConnectInfo(peer),
+                HeaderMap::new(),
+                Json(json!({"pub": dev_pub, "sas_commit": sas_commit})),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        let dev_tok = started["token"].as_str().unwrap().to_string();
+        let code = started["code"].as_str().unwrap().to_string();
+
+        // Malformed non-string token rejected on find.
+        let err = link_find(
+            State(state.clone()),
+            alice.clone(),
+            Json(json!({"token": 12345})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_status(err), StatusCode::BAD_REQUEST);
+
+        let found = body_json(
+            link_find(
+                State(state.clone()),
+                alice.clone(),
+                Json(json!({"code": code})),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        let id = found["id"].as_str().unwrap().to_string();
+        assert_eq!(found["sas_commit"], sas_commit.as_str());
+
+        // Cannot reveal before challenge.
+        let err = link_reveal(
+            State(state.clone()),
+            ConnectInfo(peer),
+            HeaderMap::new(),
+            Json(json!({"token": dev_tok, "nonce": device_nonce})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_status(err), StatusCode::NOT_FOUND);
+
+        // Malformed main_nonce rejected on challenge.
+        let err = link_challenge(
+            State(state.clone()),
+            alice.clone(),
+            Json(json!({"id": id, "main_nonce": "bad+char+with+plus+sign+that+is+43+chars+aa", "main_pub": main_pub})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_status(err), StatusCode::BAD_REQUEST);
+
+        // Challenge succeeds once.
+        link_challenge(
+            State(state.clone()),
+            alice.clone(),
+            Json(json!({"id": id, "main_nonce": main_nonce, "main_pub": main_pub})),
+        )
+        .await
+        .unwrap();
+
+        // Cannot challenge a second time (single-use main_nonce).
+        let err = link_challenge(
+            State(state.clone()),
+            alice.clone(),
+            Json(json!({"id": id, "main_nonce": b64url_32(0x99), "main_pub": main_pub})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_status(err), StatusCode::NOT_FOUND);
+
+        // Cross-account isolation on challenge_status, approve, and deny.
+        let err = link_challenge_status(State(state.clone()), bob.clone(), Json(json!({"id": id})))
+            .await
+            .unwrap_err();
+        assert_eq!(err_status(err), StatusCode::GONE);
+        let err = link_approve(
+            State(state.clone()),
+            bob.clone(),
+            Json(json!({"id": id, "sealed": {"epub": "e", "iv": "i", "ct": "c"}})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_status(err), StatusCode::NOT_FOUND);
+        link_deny(State(state.clone()), bob, Json(json!({"id": id})))
+            .await
+            .unwrap();
+
+        // Cannot approve while still in 'challenged' state (before reveal).
+        let err = link_approve(
+            State(state.clone()),
+            alice.clone(),
+            Json(json!({"id": id, "sealed": {"epub": "e", "iv": "i", "ct": "c"}})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_status(err), StatusCode::NOT_FOUND);
+
+        // New device polls status -> sees challenged + main_nonce + main_pub.
+        let st = body_json(
+            link_status(
+                State(state.clone()),
+                ConnectInfo(peer),
+                HeaderMap::new(),
+                Json(json!({"token": dev_tok})),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st["state"], "challenged");
+        assert_eq!(st["main_nonce"], main_nonce.as_str());
+        assert_eq!(st["main_pub"], main_pub.as_str());
+
+        // Main device polls challenge_status -> still challenged.
+        let cs = body_json(
+            link_challenge_status(State(state.clone()), alice.clone(), Json(json!({"id": id})))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(cs["state"], "challenged");
+        assert!(cs.get("device_nonce").is_none());
+
+        // Reveal succeeds once; second reveal rejected.
+        link_reveal(
+            State(state.clone()),
+            ConnectInfo(peer),
+            HeaderMap::new(),
+            Json(json!({"token": dev_tok, "nonce": device_nonce})),
+        )
+        .await
+        .unwrap();
+        let err = link_reveal(
+            State(state.clone()),
+            ConnectInfo(peer),
+            HeaderMap::new(),
+            Json(json!({"token": dev_tok, "nonce": b64url_32(0x77)})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_status(err), StatusCode::NOT_FOUND);
+
+        // New device status -> revealed; main challenge_status -> revealed + device_nonce.
+        let st = body_json(
+            link_status(
+                State(state.clone()),
+                ConnectInfo(peer),
+                HeaderMap::new(),
+                Json(json!({"token": dev_tok})),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st["state"], "revealed");
+        let cs = body_json(
+            link_challenge_status(State(state.clone()), alice.clone(), Json(json!({"id": id})))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(cs["state"], "revealed");
+        assert_eq!(cs["device_nonce"], device_nonce.as_str());
+
+        // Non-base64 sealed rejected with 400.
+        let err = link_approve(
+            State(state.clone()),
+            alice.clone(),
+            Json(json!({"id": id, "sealed": {"epub": "not base64!", "iv": "i", "ct": "c"}})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_status(err), StatusCode::BAD_REQUEST);
+
+        // Valid approve succeeds after reveal; status returns approved + session.
+        link_approve(
+            State(state.clone()),
+            alice,
+            Json(json!({"id": id, "sealed": {"epub": "ZXY", "iv": "aXY", "ct": "Y3Q"}})),
+        )
+        .await
+        .unwrap();
+        let resp = link_status(
+            State(state.clone()),
+            ConnectInfo(peer),
+            HeaderMap::new(),
+            Json(json!({"token": dev_tok})),
+        )
+        .await
+        .unwrap();
+        assert!(resp.headers().contains_key(header::SET_COOKIE));
+        let st = body_json(resp).await;
+        assert_eq!(st["state"], "approved");
+        assert_eq!(st["sealed"]["ct"], "Y3Q");
+    }
+
+    #[tokio::test]
+    async fn sas_challenge_requires_commit_and_deny_works_in_challenged_and_revealed() {
+        let (_fix, state) = Fixture::new().await;
+        seed_main_user(&state, "u1", "alice", "alice-sas-2").await;
+        let peer: SocketAddr = "198.51.100.31:1234".parse().unwrap();
+        let alice = cookie_header("alice-sas-2");
+        let dev_pub = URL_SAFE_NO_PAD.encode([0x12u8; 65]);
+        let main_pub = URL_SAFE_NO_PAD.encode([0x34u8; 65]);
+
+        // Legacy start without sas_commit cannot be challenged.
+        let legacy = body_json(
+            link_start(
+                State(state.clone()),
+                ConnectInfo(peer),
+                HeaderMap::new(),
+                Json(json!({"pub": dev_pub})),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        let legacy_found = body_json(
+            link_find(
+                State(state.clone()),
+                alice.clone(),
+                Json(json!({"code": legacy["code"]})),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert!(legacy_found["sas_commit"].is_null());
+        let err = link_challenge(
+            State(state.clone()),
+            alice.clone(),
+            Json(
+                json!({"id": legacy_found["id"], "main_nonce": b64url_32(1), "main_pub": main_pub}),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_status(err), StatusCode::NOT_FOUND);
+
+        // Deny works from 'challenged'.
+        let s1 = body_json(
+            link_start(
+                State(state.clone()),
+                ConnectInfo(peer),
+                HeaderMap::new(),
+                Json(json!({"pub": dev_pub, "sas_commit": b64url_32(2)})),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        let f1 = body_json(
+            link_find(
+                State(state.clone()),
+                alice.clone(),
+                Json(json!({"code": s1["code"]})),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        link_challenge(
+            State(state.clone()),
+            alice.clone(),
+            Json(json!({"id": f1["id"], "main_nonce": b64url_32(3), "main_pub": main_pub})),
+        )
+        .await
+        .unwrap();
+        link_deny(
+            State(state.clone()),
+            alice.clone(),
+            Json(json!({"id": f1["id"]})),
+        )
+        .await
+        .unwrap();
+        let st1 = body_json(
+            link_status(
+                State(state.clone()),
+                ConnectInfo(peer),
+                HeaderMap::new(),
+                Json(json!({"token": s1["token"]})),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st1["state"], "denied");
+
+        // Deny works from 'revealed'.
+        let s2 = body_json(
+            link_start(
+                State(state.clone()),
+                ConnectInfo(peer),
+                HeaderMap::new(),
+                Json(json!({"pub": dev_pub, "sas_commit": b64url_32(4)})),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        let f2 = body_json(
+            link_find(
+                State(state.clone()),
+                alice.clone(),
+                Json(json!({"code": s2["code"]})),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        link_challenge(
+            State(state.clone()),
+            alice.clone(),
+            Json(json!({"id": f2["id"], "main_nonce": b64url_32(5), "main_pub": main_pub})),
+        )
+        .await
+        .unwrap();
+        link_reveal(
+            State(state.clone()),
+            ConnectInfo(peer),
+            HeaderMap::new(),
+            Json(json!({"token": s2["token"], "nonce": b64url_32(6)})),
+        )
+        .await
+        .unwrap();
+        link_deny(State(state.clone()), alice, Json(json!({"id": f2["id"]})))
+            .await
+            .unwrap();
+        let st2 = body_json(
+            link_status(
+                State(state.clone()),
+                ConnectInfo(peer),
+                HeaderMap::new(),
+                Json(json!({"token": s2["token"]})),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(st2["state"], "denied");
+    }
+
+    #[tokio::test]
+    async fn claim_persists_sas_commit_and_claim_mac_for_offer_status() {
+        let (_fix, state) = Fixture::new().await;
+        seed_main_user(&state, "u1", "alice", "alice-claim-mac").await;
+        let peer: SocketAddr = "198.51.100.32:1234".parse().unwrap();
+        let alice = cookie_header("alice-claim-mac");
+
+        let offer = body_json(
+            link_offer(State(state.clone()), alice.clone())
+                .await
+                .unwrap(),
+        )
+        .await;
+        let offer_tok = offer["offer"].as_str().unwrap();
+        let code = offer["code"].as_str().unwrap();
+        let sas_commit = b64url_32(0xaa);
+        let claim_mac = b64url_32(0xbb);
+
+        // Malformed claim_mac rejected.
+        let err = link_claim(
+            State(state.clone()),
+            ConnectInfo(peer),
+            HeaderMap::new(),
+            Json(json!({"offer": offer_tok, "pub": "cGhvbmUta2V5", "claim_mac": "bad"})),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err_status(err), StatusCode::BAD_REQUEST);
+
+        link_claim(
+            State(state.clone()),
+            ConnectInfo(peer),
+            HeaderMap::new(),
+            Json(json!({
+                "offer": offer_tok,
+                "pub": "cGhvbmUta2V5",
+                "sas_commit": sas_commit,
+                "claim_mac": claim_mac,
+            })),
+        )
+        .await
+        .unwrap();
+
+        let status = body_json(
+            link_offer_status(State(state.clone()), alice, Json(json!({"code": code})))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status["state"], "scanned");
+        assert_eq!(status["sas_commit"], sas_commit.as_str());
+        assert_eq!(status["claim_mac"], claim_mac.as_str());
     }
 }
